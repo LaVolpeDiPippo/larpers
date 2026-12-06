@@ -1,63 +1,64 @@
-# Vesper Launcher (Windows)
+# LARP Launcher (Windows)
 
-A small Windows PowerShell GUI for configuring a local Vesper build, preparing the
-game's shaders and D3D12 pipelines, and launching the title.
+This is a standalone launcher for the LARP AMD 1.1.8 source tree. It does not depend on Vesper.
 
 ## Requirements
 
 - Windows 10/11.
-- A built Vesper executable (normally `target\\release\\vesper.exe`).
-- The game's own executable and extracted game/dump directory.
-- PowerShell 5.1 or newer.
+- Windows PowerShell 5.1 or newer.
+- A built or packaged `larp.exe`.
+- Your own extracted game folder containing `game_scarlett_master.exe`.
 
 ## Start
 
-From the repository root:
+Double-click `Start-Larp.bat` inside this directory, or run:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\launcher\Start-Vesper.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\launcher\Start-Larp.ps1
 ```
 
-The launcher stores the selected paths in the repository-root `vesper.toml`.
-That file is ignored by Git and contains only local paths, not game data.
+The launcher stores its settings outside the repository in `%APPDATA%\LarpLauncher\settings.json`.
 
-## Paths
+## Automatic path detection
 
-- **Vesper executable**: the built `vesper.exe`.
-- **Game executable**: exact title executable; used by `warm --title-exe` and `run`.
-- **Game folder / dump**: folder scanned by `vesper shaders` and used as
-  `[paths].game_dir`.
-- **Profile folder**: optional folder containing the game's `profile.toml`
-  and its verified pipeline table. If left blank, Vesper performs its normal
-  profile discovery beside the title and in its profile caches.
-- **Shader/pipeline cache**: Vesper's derived cache directory.
-- **Data/saves**: persistent title data directory, kept separate from disposable cache.
-- **AMD FidelityFX**: optional SDK DLL directory for features that require it.
+On startup it tries to find `larp.exe` in:
 
-All cache and data paths should remain outside the source repository, matching
-Vesper's asset policy.
+- `bin\larp.exe`
+- `target\release\larp.exe`
+- `target\debug\larp.exe`
+- The repository root
+
+For the game folder, it checks the saved path, the legacy `game-dir.txt`, common user game folders, Rockstar Games folders and likely `Games` / `GameDumps` folders on fixed drives. The **Rileva percorsi** button repeats detection. Every path remains editable with **Sfoglia...**.
+
+## Configurable paths
+
+- LARP executable and game folder.
+- Shader/cache root (`LARP_CACHE_DIR`).
+- Pipeline cache (`LARP_PIPELINE_CACHE_DIR`).
+- Persistent data and saves (`LARP_DATA_DIR`).
+- Replacement shaders (`LARP_SHADER_REPLACE`).
+- Optional DLSS and FSR runtime folders (`LARP_DLSS_PATH`, `LARP_FSR_PATH`).
+
+The default cache and data folders are `%LOCALAPPDATA%\larp\cache` and `%LOCALAPPDATA%\larp\data`. Pipeline files default to `%LOCALAPPDATA%\larp\cache\pipelines`. They are kept outside the source tree.
 
 ## Actions
 
-**Preload shaders + pipelines** runs these operations in order:
+**Avvia LARP** runs:
 
-1. `vesper shaders <game-folder> --jobs N` — translates discovered shader
-   containers into Vesper's shader cache.
-2. `vesper warm --title-exe <game.exe> --jobs N` — builds known host D3D12
-   pipelines ahead of gameplay. It uses the profile discovery and verification
-   already implemented by Vesper and shares the AMD driver cache with normal runs.
+```text
+larp.exe run "<game-folder>\game_scarlett_master.exe" --console series-s|series-x --execute
+```
 
-**Avvia gioco** runs `vesper run <game.exe> --execute`.
+**Precarica shader + pipeline** runs the same LARP command with `LARP_PRELOAD=1`. Per LARP's documented behavior, this visits pipelines listed by earlier runs, saves their list and compiled blobs, then exits before input. It is not a guaranteed cold-start compile of every possible pipeline: launch the game normally at least once first so LARP can record the pipelines seen during play. The optional thread selector sets `LARP_PRELOAD_THREADS`; **Automatico** leaves LARP's CPU/RAM-aware default untouched.
 
-The launcher does not fabricate pipeline entries: pipeline warming depends on
-pipeline keys recorded by prior runs/profile data. A first run may therefore
-have fewer pipelines to warm; run the title with pipeline-book recording as
-documented by Vesper, then run the preload action again.
+## Source build vs. ready-to-run package
 
-## Notes
+The supplied source ZIP does not contain a compiled Windows executable or the packaged `bin\` runtime folders. In a source checkout, build the executable with:
 
-- The launcher is a frontend for Vesper's existing commands; it does not change
-  shader translation or driver behavior.
-- Shader translation and pipeline warming can take a long time. Keep the
-  launcher open until the operation completes.
-- Logs from both commands are displayed in the launcher.
+```powershell
+cargo build --release -p larp
+```
+
+The launcher then detects `target\release\larp.exe`. For a ready-to-run package, it detects `bin\larp.exe` and the adjacent runtime folders.
+
+The launcher has not been runtime-tested on Windows in this environment.
