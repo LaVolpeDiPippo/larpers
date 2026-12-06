@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod preload;
 mod run;
 mod shader;
 mod subrender;
@@ -134,6 +135,8 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Warm recorded shader translations and D3D12 pipelines offline, without loading the game.
+    Preload,
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -236,6 +239,7 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Preload => preload::run(),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
