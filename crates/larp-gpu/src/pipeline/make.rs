@@ -109,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
