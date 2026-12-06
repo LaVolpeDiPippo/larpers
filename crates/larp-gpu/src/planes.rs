@@ -345,6 +345,24 @@ pub(crate) fn record(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    let target = host.rtv(0, Some(back), None);
+    record_to(host, list, target, size, format, plane, viewed, blend)
+}
+
+/// Draw a plane into a caller-owned render-target view. This is used by
+/// AMD's FSR present callback, which runs on its own thread and therefore
+/// cannot use the host's thread-local RTV descriptor slots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_to(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
@@ -358,9 +376,7 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    // SAFETY: an open list; a slot of our heap; live resources and objects.
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
@@ -391,7 +407,7 @@ pub(crate) fn record(
         });
         if blend && !crate::hud_layout::active()
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
+            let source = unsafe { plane.GetDesc() };
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
                 vp.TopLeftX += (vp.Width - width) * 0.5;
