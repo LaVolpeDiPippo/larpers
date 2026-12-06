@@ -2,7 +2,7 @@
 //! previously recorded by a normal title run. This command never reads,
 //! maps or starts the title executable.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
