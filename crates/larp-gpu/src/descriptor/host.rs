@@ -112,7 +112,8 @@ pub(crate) struct HostHeap {
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// View heaps: the bytes (0, 4, 8 or 12) by which the raw buffer view
     /// at each host slot begins before the console's view it was made from
-    /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
+    /// (`larp_shader::emit::SLOT_SHIFTS`; 0 for other views, or
+    /// `SHIFT_STRUCTURE` for a host ray-tracing structure), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
@@ -1163,9 +1164,9 @@ impl HostHeap {
         self.shifts.as_ref().map(|s| &s.0)
     }
 
-    /// Host slot `index` now holds a view that begins `shift` bytes before
-    /// the console's view it was made from (0: any view but a raw buffer
-    /// view made so; see the field). Written with the slot's descriptor,
+    /// Host slot `index` now holds a view with its raw-view shift, or the
+    /// `SHIFT_STRUCTURE` marker for a host ray-tracing structure. Written
+    /// with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
         write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
@@ -2387,7 +2388,8 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
 /// never read back.
 pub(crate) struct Shifts {
     card: *mut u32,
-    /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
+    /// Each dword holds a raw-view shift (0, 4, 8 or 12: `raw_window`)
+    /// or the `SHIFT_STRUCTURE` marker for a host ray-tracing structure.
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
 // SAFETY: the mapping stands for the run; a slot's dword has one writer at a
@@ -2410,7 +2412,8 @@ impl Shifts {
 }
 
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
-/// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
+/// holds a view with raw-view shift `shift`, or the `SHIFT_STRUCTURE` marker
+/// ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
