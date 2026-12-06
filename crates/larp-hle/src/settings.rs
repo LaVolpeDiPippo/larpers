@@ -211,7 +211,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .trim()
             .parse::<u32>()
             .ok()
-            .filter(|r| (1..=1000).contains(r))
+            .filter(|r| *r <= 1000 && (*r >= 1 || var == "LARP_FRAME_RATE"))
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
