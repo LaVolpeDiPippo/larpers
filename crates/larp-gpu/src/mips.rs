@@ -1688,6 +1688,15 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        // An explicit cap prevents a fragmented heap's free-byte total
+        // from keeping old mip textures indefinitely.
+        if let Some(cap) = kept_cap() {
+            while self.kept_bytes > cap {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1713,6 +1722,40 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+}
+
+/// LARP_KEPT_MIPS_MB=<n>: the maximum bytes kept by the mip store.
+/// Unset or invalid retains the existing card-budget behavior.
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: memory cap enabled");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod kept_cap_tests {
+    use super::parse_kept_cap;
+
+    #[test]
+    fn cap_is_megabytes_and_invalid_values_leave_default_behavior() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("invalid")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
 
