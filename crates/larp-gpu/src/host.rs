@@ -1729,7 +1729,15 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            // Copy/upload/view workers can detect removal before the submit
+            // thread. Collect DRED here too, or that first failure loses the
+            // fault address and the stopped pixel program.
+            if dred_on() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data(&[]));
+            }
             log_removal_context();
+            let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
+            crate::shader_cache::learn_from_removal(&stopped);
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1759,6 +1767,38 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
+    }
+}
+
+/// Whether a host failure already included a DRED report from its
+/// submission path; do not query and append the same report a second time.
+fn has_dred_report(text: &str) -> bool {
+    [
+        "; page fault",
+        "; breadcrumbs",
+        "; no device-removed data",
+        "; no breadcrumbs",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+#[cfg(test)]
+mod dred_report_tests {
+    use super::has_dred_report;
+
+    #[test]
+    fn recognizes_existing_dred_output() {
+        for report in [
+            "; page fault at 0x1234",
+            "; breadcrumbs (done/count, list) []",
+            "; no device-removed data from this D3D12",
+            "; no breadcrumbs (0x887A0004)",
+        ] {
+            assert!(has_dred_report(report), "{report}");
+        }
+        assert!(!has_dred_report("; device removed: 0x887A0006"));
+        assert!(!has_dred_report("; debug layer: live object leak"));
     }
 }
 
@@ -14331,6 +14371,10 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
+/// Pixel programs from commands stopped at during a device removal;
+/// persisted by shader_cache for the next run's safer AMD translation.
+static STOPPED_PIXEL_PROGRAMS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
@@ -14355,6 +14399,15 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
             .and_then(|m| markers.iter().find(|(at, _)| *at as usize == m))
             .map_or("no marker", |(_, s)| s.as_str());
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
+        // In non-diagnostics builds the marker names the pixel program.
+        // Keep only the program of the command the GPU stopped at.
+        if i == done
+            && let Some(at) = marker.find("pixel ")
+            && let Some(hex) = marker.get(at + 6..at + 22)
+            && let Ok(hash) = u64::from_str_radix(hex, 16)
+        {
+            STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).push(hash);
+        }
     }
     text
 }
