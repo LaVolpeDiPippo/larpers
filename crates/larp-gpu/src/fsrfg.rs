@@ -85,8 +85,10 @@ struct OverrideVersion {
 }
 
 /// Pins the AMD FSR frame-generation provider. Under the AMD swap-chain
-/// proxy, keep the tested 3.1 provider by default: 4.0.x caused device removal
-/// on an RX 9070 XT. Without the proxy, keep the runtime's newest-version choice.
+/// proxy, prefer FSR Frame Generation 4.0.2 (the current Redstone release)
+/// when the runtime offers it; 3.1 remains selectable through
+/// LARP_FSR_FG_VERSION for rollback. Without the proxy, keep the runtime's
+/// newest-version choice.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
     if library != ffx::Library::Amd {
@@ -97,7 +99,7 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
-            .unwrap_or_else(|| if proxy_asked() { "3.1".to_owned() } else { String::new() });
+            .unwrap_or_else(|| if proxy_asked() { "4.0".to_owned() } else { String::new() });
         if asked.is_empty() {
             return None;
         }
@@ -295,10 +297,13 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let preferred = match &wanted {
         Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
-        // Keep the tested 3.1 family by default under the swap-chain proxy:
-        // 4.0 caused device removal on an RX 9070 XT. 4.0.0 remains selectable
-        // explicitly through LARP_FSR_SWAPCHAIN_VERSION.
-        None => offered.iter().find(|(_, name)| name.starts_with('3')),
+        // Prefer the current AMD swap-chain 4.0.0 provider on RDNA 4;
+        // fall back to 3.1.7 when the runtime does not offer 4.x. Set
+        // LARP_FSR_SWAPCHAIN_VERSION=3.1 to force the analytical path.
+        None => offered
+            .iter()
+            .find(|(_, name)| name.starts_with('4'))
+            .or_else(|| offered.iter().find(|(_, name)| name.starts_with('3'))),
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
