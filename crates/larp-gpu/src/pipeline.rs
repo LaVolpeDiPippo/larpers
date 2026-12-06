@@ -958,6 +958,21 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Warms the title's recorded shader translations and D3D12 PSOs without
+/// mapping or starting the game executable. Requires a writable, adapter-
+/// scoped pipeline blob cache because this process exits after the warm-up.
+pub fn preload_recorded_pipelines() -> Result<(), String> {
+    if host::host().is_none() {
+        return Err("Could not create a D3D12 device for offline pipeline preload. Check the GPU driver and Windows D3D12 support.".to_owned());
+    }
+    if !blobs::persistent() {
+        return Err(
+            "LARP cannot persist pipeline blobs for the selected adapter/driver. Check the D3D12 adapter identity and make sure LARP_PIPELINE_BLOBS is not set to 0; offline preload cannot help if the process exits with blobs only in RAM.".to_owned(),
+        );
+    }
+    make::preload_recorded()
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
