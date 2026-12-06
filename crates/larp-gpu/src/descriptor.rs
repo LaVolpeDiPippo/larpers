@@ -1655,6 +1655,17 @@ fn placed_record(handle: u64, view: View) {
     let [i, generation] = words_for(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
+    // With normalized placed-view descriptions, a new texture placed at
+    // the same address with the same shape can reuse the previous record.
+    // The slot must nevertheless be remade to point at the new resource;
+    // otherwise releasing the old texture can leave a null view (black
+    // squares at load-in).
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
     mirror(handle, host::By::Write);
 }
 
