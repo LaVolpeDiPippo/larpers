@@ -308,7 +308,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         .and_then(|want| {
             available_versions
                 .iter()
-                .find(|(_, name)| name.as_str() == want || name.starts_with(&format!("{want}.")))
+                .find(|(_, name)| name.as_str() == want.as_str() || name.starts_with(&format!("{want}.")))
                 .map(|(id, name)| {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
                     ffx::OverrideVersion {
