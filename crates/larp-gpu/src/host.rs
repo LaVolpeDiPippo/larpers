@@ -13546,6 +13546,20 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
+            // AMD's FSR frame-generation swap chain is mutually exclusive
+            // with Streamline's proxy. It replaces the regular swap chain;
+            // if it consumed the original and failed, make a fresh one.
+            let swap_chain = if crate::slfg::live() {
+                swap_chain
+            } else {
+                match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
+                    Ok(amd) => amd,
+                    Err(Some(ours)) => ours,
+                    Err(None) => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                }
+            };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
