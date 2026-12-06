@@ -62,6 +62,8 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Queued in the first lane for a drawn hold and not finished yet.
+    first: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -87,6 +89,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first: AtomicBool::new(false),
             base: None,
         }
     }
@@ -242,6 +245,17 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether a previous run actually used this pipeline before the title
+    /// starts taking input: draws for graphics, dispatches for compute.
+    fn first_lane(&self) -> bool {
+        if self.computes() {
+            let dispatched = dispatched_list();
+            dispatched.is_empty() || dispatched.contains(&self.key)
+        } else {
+            drawn_before(&self.key)
+        }
+    }
+
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -356,8 +370,8 @@ fn keep_drawn() -> bool {
     })
 }
 
-/// Whether a previous run drew with this exact graphics pipeline key.
-fn drawn_before(key: &str) -> bool {
+/// The graphics pipeline keys drawn by earlier runs, read once.
+fn drawn_list() -> &'static HashSet<String> {
     static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
     DRAWN.get_or_init(|| {
         if !keep_drawn() {
@@ -366,7 +380,69 @@ fn drawn_before(key: &str) -> bool {
         let (drawn, session) = super::created::drawn();
         tracing::info!(count = drawn.len(), session, "pipelines: previously drawn graphics pipelines eligible for retention");
         drawn
-    }).contains(key)
+    })
+}
+
+/// Whether a previous run drew with this exact graphics pipeline key.
+fn drawn_before(key: &str) -> bool {
+    drawn_list().contains(key)
+}
+
+/// The compute pipeline keys dispatched by earlier runs, read once.
+fn dispatched_list() -> &'static HashSet<String> {
+    static DISPATCHED: OnceLock<HashSet<String>> = OnceLock::new();
+    DISPATCHED.get_or_init(|| {
+        if !keep_drawn() {
+            return HashSet::new();
+        }
+        let dispatched = super::created::dispatched();
+        tracing::info!(
+            count = dispatched.len(),
+            "pipelines: previously dispatched compute pipelines eligible for the first lane"
+        );
+        dispatched
+    })
+}
+
+/// Minimum number of previously drawn graphics pipelines for a drawn hold.
+const DRAWN_HOLD_MIN: usize = 200;
+
+/// LARP_PIPELINE_HOLD=drawn holds the title only for previously drawn and
+/// dispatched pipelines. Offline preload always keeps the complete hold.
+fn parse_hold_drawn(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("drawn"))
+}
+
+fn hold_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+            return false;
+        }
+        if !parse_hold_drawn(std::env::var("LARP_PIPELINE_HOLD").ok().as_deref()) {
+            tracing::info!("pipelines: the title is held until every queued pipeline is made (LARP_PIPELINE_HOLD=all)");
+            return false;
+        }
+        let drawn = drawn_list().len();
+        if drawn < DRAWN_HOLD_MIN {
+            tracing::warn!(
+                drawn,
+                needed = DRAWN_HOLD_MIN,
+                keep_drawn = keep_drawn(),
+                "pipelines: LARP_PIPELINE_HOLD=drawn, but the drawn list is too short; falling back to all"
+            );
+            return false;
+        }
+        let dispatched = dispatched_list().len();
+        tracing::info!(
+            drawn,
+            dispatched,
+            every_compute_pipeline = dispatched == 0,
+            background_workers = background_workers(),
+            "pipelines: the title is held for previously drawn/dispatched pipelines; the rest compiles in the background"
+        );
+        true
+    })
 }
 
 /// Signalled whenever a worker has made a pipeline.
@@ -417,6 +493,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let made = p.made.get()?.as_ref()?;
+    if p.computes() {
+        super::created::note_dispatched(&p.key);
+    }
     if p.graphics.is_some() || p.base.is_some() {
         super::created::note_drawn(&p.key);
     }
