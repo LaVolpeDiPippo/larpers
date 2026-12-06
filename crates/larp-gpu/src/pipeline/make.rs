@@ -438,7 +438,6 @@ fn hold_drawn() -> bool {
             drawn,
             dispatched,
             every_compute_pipeline = dispatched == 0,
-            background_workers = background_workers(),
             "pipelines: the title is held for previously drawn/dispatched pipelines; the rest compiles in the background"
         );
         true
@@ -859,7 +858,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1104,17 +1103,19 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
-    let waiting = WAITING.load(Ordering::Relaxed);
+    let drawn = hold_drawn();
+    let counted = if drawn { &FIRST_WAITING } else { &WAITING };
+    let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while counted.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        "pipelines: the title's render phases are built; its required pipeline lane is ready"
     );
 }
 
@@ -1322,9 +1323,17 @@ static PRELOAD_MISSING_SHADERS: AtomicU64 = AtomicU64::new(0);
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// Of WAITING/FINISHED: work in the first lane of a drawn hold.
+static FIRST_WAITING: AtomicU64 = AtomicU64::new(0);
+static FIRST_FINISHED: AtomicU64 = AtomicU64::new(0);
+
 /// One left the queue made.
-fn finished() {
+fn finished(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    if p.first.swap(false, Ordering::Relaxed) {
+        FIRST_FINISHED.fetch_add(1, Ordering::Relaxed);
+        FIRST_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -1338,17 +1347,19 @@ fn progress() {
     /// A batch smaller than this after the hold is not shown: a handful
     /// made in play would flash the bar.
     const SHOWN_FROM: u64 = 10;
-    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
-        // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
+    let drawn = hold_drawn();
+    let (counted, done) = if drawn { (&FIRST_WAITING, &FIRST_FINISHED) } else { (&WAITING, &FINISHED) };
+    let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
+        // What was finished when the counted lane began, and since when it is empty.
+        let mut batch_from = done.load(Ordering::Relaxed);
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let waiting = counted.load(Ordering::Relaxed);
+            let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
@@ -1358,19 +1369,30 @@ fn progress() {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     HOLD.store(false, Ordering::Relaxed);
-                    tracing::info!(
-                        made,
-                        loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
-                        created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
-                    );
+                    if drawn {
+                        tracing::info!(
+                            made,
+                            still_making_in_background = WAITING.load(Ordering::Relaxed),
+                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            "pipelines: previously drawn and dispatched are ready; the title gets its input"
+                        );
+                    } else {
+                        tracing::info!(
+                            made,
+                            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                            skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                            created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                            "pipelines: every queued one is made, the title gets its input"
+                        );
+                    }
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_from = done.load(Ordering::Relaxed);
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
@@ -1781,7 +1803,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             let ns = |duration: Duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
             WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
             WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-            finished();
+            finished(&pending);
         }
     });
     if let Err(error) = spawned {
@@ -2432,7 +2454,7 @@ fn lost(slot: usize) {
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished();
+    finished(&p);
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
     // the run ends, saying so, rather than growing past the worker cap.
