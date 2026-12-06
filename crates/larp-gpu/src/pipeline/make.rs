@@ -1545,6 +1545,12 @@ impl Queue {
         let prev = p.queue_state.load(Ordering::Relaxed);
         let first_new = first && !p.first.swap(true, Ordering::Relaxed);
         if prev >= priority {
+            // If a queued item is newly promoted, leave its old normal-lane
+            // entry stale and add a first-lane entry; pop() rejects the old
+            // one by queue_state after the first-lane copy is claimed.
+            if first_new && prev == QUEUED {
+                self.first.push_back(p.clone());
+            }
             return first_new.then_some((false, true));
         }
         p.queue_state.store(priority, Ordering::Relaxed);
