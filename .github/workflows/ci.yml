@@ -60,6 +60,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Parse standalone LARP PowerShell launcher
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD 'launcher/Start-Larp.ps1'),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
