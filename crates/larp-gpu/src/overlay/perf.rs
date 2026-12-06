@@ -1,7 +1,7 @@
 //! The performance panel, in the output's top left corner
-//! ([`super::show_in_corner`]): the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it
-//! runs, in brackets after the title's) and a graph of the last frames'
+//! ([`super::show_in_corner`]): the title's frame rate, the generated
+//! frames successfully presented, and the total output rate over the last
+//! second, plus frame time and a graph of the last frames'
 //! times, the same pair
 //! for the slowest hundredth and thousandth of the last minute's frames and
 //! for its longest frame, how busy the card is and what a frame copies, the
@@ -47,13 +47,19 @@ pub fn toggle() {
     }
 }
 
-/// Swap chain presents so far, on either path (the title's frames, and
-/// frame generation's own with them).
+/// Successful swap-chain presents so far, on either path.
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Generated frames whose own swap-chain Present returned S_OK.
+static GENERATED_PRESENTS: AtomicU64 = AtomicU64::new(0);
 
-/// A swap chain present was made.
+/// A swap-chain Present returned S_OK.
 pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A generated frame's swap-chain Present returned S_OK.
+pub(crate) fn generated_presented() {
+    GENERATED_PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
@@ -77,7 +83,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, GENERATED_PRESENTS, Ordering, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -107,8 +113,9 @@ mod sampler {
         minute: VecDeque<f32>,
         minute_ms: f32,
         refreshed: Option<Instant>,
-        /// The presents' count at the last refreshes, oldest first.
-        presents: VecDeque<(Instant, u64)>,
+        /// Successful total and generated presents at the last refreshes,
+        /// oldest first.
+        presents: VecDeque<(Instant, u64, u64)>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -158,7 +165,7 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed), GENERATED_PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -284,13 +291,12 @@ mod sampler {
 
     impl Sampler {
         fn panel(&self) -> Panel {
-            // The title's frames: the last second's rate, large, and its
-            // frame time; after the rate, in brackets, what the swap chain
-            // was given while frame generation runs.
-            let each = crate::dlssfg::generated_each();
+            // The title's own frame rate, the generated frames actually
+            // accepted by DXGI Present, and all successful output presents.
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
+                (Some(&(t0, total0, generated0)), Some(&(t1, total1, generated1))) if t1 > t0 => {
+                    let seconds = t1.duration_since(t0).as_secs_f64();
+                    Some(((total1 - total0) as f64 / seconds, (generated1 - generated0) as f64 / seconds))
                 }
                 _ => None,
             };
@@ -305,21 +311,24 @@ mod sampler {
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
+                let after = rate.chars().count() as u16 + 1;
                 head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                if let Some((total, generated)) = shown {
+                    head.push(span(after + 5, format!("+{generated:.0} FG"), Tone::Rgb(GENERATED)));
+                    head.push(right(format!("{total:.0} out"), Tone::Value));
+                } else {
+                    head.push(right("-- out", Tone::Dim));
+                }
             } else {
                 head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
+                head.push(span(2, "fps", Tone::Dim));
+                head.push(right("-- FG  -- out", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if n > 0 {
+                rows.push(line("Frame time", format!("{:.1} ms", sum / n as f32), Tone::Value));
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
