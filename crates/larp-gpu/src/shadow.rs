@@ -4719,6 +4719,14 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+/// The title memory an ask through a window reads, as (address, bytes):
+/// its own range, or, for an unsized root view, from its address to the
+/// window's end.
+fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (u64, u64) {
+    let until = if unsized_ask { window_end } else { end };
+    (address, until.max(address.saturating_add(1)) - address)
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -4750,6 +4758,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     };
     if let Some(shadow) = map.get(&(start, len)) {
+        // A taken buffer may have appeared since this window was first
+        // made. Recheck every reused ask, including sized reads that begin
+        // below a newly taken buffer and extend into it.
+        let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
+        if crate::regions::touches_taken(at as usize, bytes as usize) {
+            crate::regions::ask_reaches_taken(
+                address as usize,
+                bytes as usize,
+                start as usize,
+                len as usize,
+                std::panic::Location::caller(),
+            );
+        }
         note(shadow);
         return Some(shadow.clone());
     }
@@ -4945,5 +4966,45 @@ mod tests {
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+    }
+}
+
+
+#[cfg(test)]
+mod window_reach_tests {
+    use super::window_reach;
+    use crate::regions::{take, touches_taken, untake};
+
+    fn reaches_taken(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> bool {
+        let (at, bytes) = window_reach(address, end, window_end, unsized_ask);
+        touches_taken(at as usize, bytes as usize)
+    }
+
+    #[test]
+    fn a_sized_ask_reads_its_own_range() {
+        assert_eq!(window_reach(0x1000, 0x1800, 0x40_0000, false), (0x1000, 0x800));
+    }
+
+    #[test]
+    fn an_unsized_ask_reads_to_the_window_end() {
+        assert_eq!(window_reach(0x1000, 0x1001, 0x40_0000, true), (0x1000, 0x40_0000 - 0x1000));
+    }
+
+    #[test]
+    fn an_empty_ask_still_reads_a_byte() {
+        assert_eq!(window_reach(0x1000, 0x1000, 0x40_0000, false), (0x1000, 1));
+    }
+
+    #[test]
+    fn a_sized_ask_into_a_buffer_taken_later_reaches_it() {
+        const BASE: u64 = 0x7e00_0100_0000;
+        let window_end = BASE + 0x40_0000;
+        let ask = BASE + 0x1000;
+        assert!(!reaches_taken(ask, ask + 0x200, window_end, false));
+        let taken = ask + 0x100;
+        assert!(take(taken as usize, 0x100));
+        assert!(reaches_taken(ask, ask + 0x200, window_end, false));
+        assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
+        assert!(untake(taken as usize));
     }
 }
