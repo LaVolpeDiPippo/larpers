@@ -1,6 +1,6 @@
 # LARP Launcher (Windows)
 
-This is a standalone launcher for the LARP AMD 1.1.8 source tree. It does not depend on Vesper.
+This is a standalone launcher for the LARP AMD 1.1.8 source tree.
 
 ## Requirements
 
