@@ -269,7 +269,7 @@ impl Context {
         // Prefer ML Frame Generation 4.0.2 explicitly when the runtime
         // exposes it. Relying on the provider's default can silently select
         // the analytical 3.1.x implementation on systems that expose both.
-        let ml = offered.iter().find(|(_, name)| name == "4.0.2").copied();
+        let ml = offered.iter().find(|(_, name)| name == "4.0.2").map(|(id, name)| (*id, name.clone()));
         let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
         let mut override_version = ml.map(|(id, _)| ffx::OverrideVersion {
             header: Header::new(ffx::OVERRIDE_VERSION),
