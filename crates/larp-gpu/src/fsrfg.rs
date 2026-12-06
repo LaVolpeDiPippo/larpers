@@ -43,6 +43,26 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
+/// Matches both bundled provider names ("4.0.2") and driver-provided
+/// names ("4.0.2 *") without accidentally accepting a later patch version.
+fn version_name_matches(name: &str, wanted: &str) -> bool {
+    name.trim().trim_end_matches('*').trim() == wanted
+}
+
+#[cfg(test)]
+mod version_name_tests {
+    use super::version_name_matches;
+
+    #[test]
+    fn driver_provided_version_suffix_is_accepted() {
+        assert!(version_name_matches("4.0.2", "4.0.2"));
+        assert!(version_name_matches("4.0.2 *", "4.0.2"));
+        assert!(version_name_matches(" 4.0.2* ", "4.0.2"));
+        assert!(!version_name_matches("4.0.20", "4.0.2"));
+        assert!(!version_name_matches("3.1.6", "4.0.2"));
+    }
+}
+
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
@@ -267,19 +287,21 @@ impl Context {
         let mut backend = ffx::backend().ok_or("no host device")?;
         let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
         // Prefer ML Frame Generation 4.0.2 explicitly when the runtime
-        // exposes it. Relying on the provider's default can silently select
-        // the analytical 3.1.x implementation on systems that expose both.
-        let ml = (library == ffx::Library::Amd).then(|| offered.iter().find(|(_, name)| name == "4.0.2").map(|(id, name)| (*id, name.clone()))).flatten();
+        // exposes it. AMD marks driver-provided versions with a trailing
+        // asterisk (for example "4.0.2 *"), so compare the base version.
+        let ml = (library == ffx::Library::Amd)
+            .then(|| offered.iter().find(|(_, name)| version_name_matches(name, "4.0.2")).map(|(id, name)| (*id, name.clone())))
+            .flatten();
         let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
         let mut override_version = ml.as_ref().map(|(id, _)| ffx::OverrideVersion {
             header: Header::new(ffx::OVERRIDE_VERSION),
             version_id: *id,
         });
-        // AMD's SDK sample chain: create descriptor -> D3D12 backend ->
-        // API header version -> optional provider override.
-        backend.header.next = &mut version.header;
+        // FSR's documented chain puts the frame-generation API version
+        // directly after the create descriptor: create -> version -> D3D12
+        // backend -> optional provider override.
         if let Some(override_version) = override_version.as_mut() {
-            version.header.next = &mut override_version.header;
+            backend.header.next = &mut override_version.header;
             tracing::info!(version = "4.0.2", id = format_args!("{:#x}", override_version.version_id),
                 "FSR frame generation: explicitly selecting the ML provider");
         } else {
@@ -288,8 +310,9 @@ impl Context {
                 "FSR frame generation: ML provider 4.0.2 is not exposed; the runtime default will be used"
             );
         }
+        version.header.next = &mut backend.header;
         let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut backend.header },
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,
             display: size,
             max_render: render,
@@ -307,7 +330,7 @@ impl Context {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
-        if ml.is_some() && provider != "4.0.2" {
+        if ml.is_some() && !version_name_matches(&provider, "4.0.2") {
             // Do not silently report an ML context if the runtime ignored
             // the override. Destroy the context before returning the error.
             // SAFETY: this context was just created by this runtime.
