@@ -13604,8 +13604,23 @@ impl Host {
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                #[link(name = "user32")]
+                unsafe extern "system" {
+                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+                }
+                /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+                const PER_MONITOR: isize = -4;
+                // The monitor must be measured in physical pixels, just like
+                // the swap chain, regardless of the process DPI manifest.
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+                // SAFETY: user32 documents -4 as the per-monitor-v2 context;
+                // restore the caller's context immediately after the query.
+                let was = unsafe { SetThreadDpiAwarenessContext(PER_MONITOR) };
+                let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() };
+                if was != 0 {
+                    unsafe { SetThreadDpiAwarenessContext(was) };
+                }
+                if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
                     let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
                     width > mw || height > mh
@@ -14678,9 +14693,11 @@ fn switch_borderless(hwnd: HWND) {
         let exact = env_on("LARP_BORDERLESS_EXACT");
         let avoid_direct_flip =
             !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
-        let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
+        // To stay in DWM Composed Flip the window must not match the monitor exactly:
+        // make it one pixel taller, not shorter, so the monitor's last row is covered.
+        let borderless_h = if avoid_direct_flip { (m.bottom - m.top) + 1 } else { m.bottom - m.top };
+        // When `borderless_h` differs from the monitor to stay in DWM Composed Flip,
+        // Windows Shell may not treat the window as fullscreen and leave the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if avoid_direct_flip { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
