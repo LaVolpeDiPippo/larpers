@@ -212,10 +212,21 @@ function Write-FsrSdkDiagnostics([string]$Path) {
     foreach ($file in $expected) {
         if (-not (Test-Path -LiteralPath (Join-Path $Path $file) -PathType Leaf)) { $missing += $file }
     }
-    if ($missing.Count -eq 0) {
-        $log.AppendText("AMD FSR: trovati loader, upscaler e frame generation DLL. Controlla il log LARP per verificare le versioni effettivamente offerte.`r`n")
-    } else {
+    if ($missing.Count -gt 0) {
         $log.AppendText("AMD FSR: cartella incompleta; DLL mancanti: $($missing -join ', '). FSR 4.1.2 / Frame Generation 4.0.2 potrebbero non essere disponibili.`r`n")
+        return
+    }
+    $badSignatures = @()
+    foreach ($file in $expected) {
+        try {
+            $signature = Get-AuthenticodeSignature -FilePath (Join-Path $Path $file) -ErrorAction Stop
+            if ($signature.Status -ne 'Valid') { $badSignatures += "$file ($($signature.Status))" }
+        } catch { $badSignatures += "$file (verifica non riuscita)" }
+    }
+    if ($badSignatures.Count -eq 0) {
+        $log.AppendText("AMD FSR: loader + upscaler + frame generation DLL presenti; firme Authenticode valide. Controlla il log LARP per verificare le versioni effettivamente offerte.`r`n")
+    } else {
+        $log.AppendText("AMD FSR: attenzione, firme Authenticode non valide o non verificabili: $($badSignatures -join ', '). Usa i DLL firmati del pacchetto ufficiale AMD SDK 2.4.`r`n")
     }
 }
 function Start-Larp([bool]$Preload) {
