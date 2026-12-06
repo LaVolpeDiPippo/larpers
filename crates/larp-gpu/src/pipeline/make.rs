@@ -2571,7 +2571,7 @@ mod tests {
         assert!(!parse_hold_drawn(None));
         assert!(!parse_hold_drawn(Some("")));
         assert!(!parse_hold_drawn(Some("all")));
-        assert!(!parse_hold_drawn(Some("DRAWN ")).not());
+        assert!(parse_hold_drawn(Some("DRAWN ")));
         assert!(parse_hold_drawn(Some("drawn")));
         assert!(parse_hold_drawn(Some(" Drawn ")));
     }
