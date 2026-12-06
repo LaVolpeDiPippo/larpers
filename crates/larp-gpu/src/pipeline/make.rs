@@ -1108,7 +1108,7 @@ pub fn wait_until_all_made() {
     let waiting = counted.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while counted.load(Ordering::Relaxed) > 0 {
+    while (drawn && !LISTED_QUEUED.load(Ordering::Relaxed)) || counted.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -1351,7 +1351,7 @@ fn progress() {
     let (counted, done) = if drawn { (&FIRST_WAITING, &FIRST_FINISHED) } else { (&WAITING, &FINISHED) };
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
         // What was finished when the counted lane began, and since when it is empty.
-        let mut batch_from = done.load(Ordering::Relaxed);
+        let mut batch_from = if drawn { 0 } else { done.load(Ordering::Relaxed) };
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
@@ -2564,6 +2564,16 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn drawn_hold_switch_parses_only_the_drawn_mode() {
+        assert!(!parse_hold_drawn(None));
+        assert!(!parse_hold_drawn(Some("")));
+        assert!(!parse_hold_drawn(Some("all")));
+        assert!(!parse_hold_drawn(Some("DRAWN ")).not());
+        assert!(parse_hold_drawn(Some("drawn")));
+        assert!(parse_hold_drawn(Some(" Drawn ")));
     }
 
     #[test]
