@@ -35,7 +35,8 @@
 //! axes after them are not read.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
@@ -199,6 +200,265 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 /// is high dynamic range.
 fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
+/// FidelityFX's D3D12 frame-generation swap-chain wrapper (SDK 4.0.0).
+#[repr(C)]
+struct WrapDx12 {
+    header: Header,
+    swap_chain: *mut *mut c_void,
+    queue: *mut c_void,
+}
+
+#[repr(C)]
+struct SwapChainVersion {
+    header: Header,
+    version: u32,
+}
+
+#[repr(C)]
+struct SwapChainOverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+#[repr(C)]
+struct WaitForPresents {
+    header: Header,
+}
+
+/// AMD's swap-chain path is enabled unless explicitly disabled. Set
+/// LARP_FSR_FG_PROXY=0 to use the layer's internal presenter instead.
+pub(crate) fn proxy_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_FSR_FG_PROXY").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// FidelityFX's wrapper context, retained while AMD owns the swap chain.
+static SWAP_CONTEXT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn proxy() -> bool {
+    SWAP_CONTEXT.load(Relaxed) != 0
+}
+
+/// Give the layer's swap chain to FidelityFX. AMD releases/replaces the
+/// supplied swap chain; Err(None) means it consumed the original and the
+/// caller must create a new ordinary swap chain.
+pub(crate) fn wrap(
+    swap_chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+) -> Result<
+    windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>,
+> {
+    use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, IDXGISwapChain4};
+
+    if !proxy_asked() || proxy() {
+        return Err(Some(swap_chain));
+    }
+    let library = ffx::Library::Amd;
+    let Some(api) = ffx::api(library) else {
+        tracing::warn!("FSR frame generation: AMD swap-chain path requested but FidelityFX is not loaded");
+        return Err(Some(swap_chain));
+    };
+    let Ok(four) = swap_chain.cast::<IDXGISwapChain4>() else {
+        tracing::warn!("FSR frame generation: host swap chain does not expose IDXGISwapChain4");
+        return Err(Some(swap_chain));
+    };
+    // DXGI permits the AMD replacement only after every reference to the
+    // original swap chain for this HWND has been released.
+    drop(swap_chain);
+
+    let offered = ffx::versions(library, ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
+    let preferred = offered.iter().find(|(_, name)| name.starts_with('4'));
+    tracing::info!(
+        offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+        selected = preferred.map_or("runtime default", |(_, name)| name.as_str()),
+        "FSR frame generation: AMD swap-chain versions"
+    );
+    let mut raw = four.into_raw();
+    let mut version = SwapChainVersion {
+        header: Header::new(ffx::CREATE_FGSWAPCHAIN_VERSION_DX12),
+        version: 4 << 22,
+    };
+    let mut override_version = SwapChainOverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut version.header },
+        id: preferred.map_or(0, |(id, _)| *id),
+    };
+    let next = if preferred.is_some() {
+        &mut override_version.header
+    } else {
+        &mut version.header
+    };
+    let mut desc = WrapDx12 {
+        header: Header { kind: ffx::CREATE_FGSWAPCHAIN_WRAP_DX12, next },
+        swap_chain: &mut raw,
+        queue: queue.as_raw(),
+    };
+    let mut context: ffx::Context = std::ptr::null_mut();
+    // SAFETY: descriptions live through the call; raw and queue are live.
+    let result = unsafe { (api.create)(&mut context, &mut desc.header, std::ptr::null()) };
+    if result != OK || context.is_null() || raw.is_null() {
+        tracing::warn!(result, "FSR frame generation: AMD swap-chain wrapping failed; recreating a normal swap chain");
+        return Err(None);
+    }
+    // The runtime returned the single reference to its replacement swap chain.
+    let wrapped = unsafe { IDXGISwapChain4::from_raw(raw) };
+    SWAP_CONTEXT.store(context as usize, Relaxed);
+    let provider = ffx::provider(library, &mut context).unwrap_or_else(|| "?".to_owned());
+    tracing::info!(provider, "FSR frame generation: AMD owns frame generation and presentation");
+    wrapped.cast::<IDXGISwapChain3>().map_err(|_| None)
+}
+
+/// AMD's swap chain records generation on its own thread.
+unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
+    let Some(api) = ffx::api(ffx::Library::Amd) else { return ffx::ERROR };
+    let mut handle: ffx::Context = context;
+    // SAFETY: the runtime supplies a live dispatch description and context.
+    unsafe { (api.dispatch)(&mut handle, params) }
+}
+
+/// UI planes to draw over every AMD-presented picture, real and generated.
+#[derive(Clone)]
+pub(crate) struct UiPlanes {
+    pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    pub size: [u32; 2],
+    pub format: DXGI_FORMAT,
+}
+
+static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_interface(interface: Option<UiPlanes>) {
+    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
+}
+
+/// FidelityFX present-callback description (192 bytes on x64).
+#[repr(C)]
+struct PresentParams {
+    header: Header,
+    device: *mut c_void,
+    command_list: *mut c_void,
+    current: Resource,
+    current_ui: Resource,
+    output: Resource,
+    generated: bool,
+    frame: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<PresentParams>() == 192);
+
+fn d3d12_state(state: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut out = D3D12_RESOURCE_STATE_COMMON.0;
+    for (bit, d3d) in [
+        (1 << 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        (1 << 2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        (1 << 3, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        (1 << 4, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        (1 << 5, D3D12_RESOURCE_STATE_COPY_DEST),
+        (1 << 6, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+        (1 << 8, D3D12_RESOURCE_STATE_RENDER_TARGET),
+    ] {
+        if state & bit != 0 { out |= d3d.0; }
+    }
+    D3D12_RESOURCE_STATES(out)
+}
+
+/// A private RTV ring: AMD invokes the callback on its own present thread,
+/// so host thread-local RTV descriptors must not be used.
+struct CallbackViews {
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    next: AtomicUsize,
+}
+
+const CALLBACK_VIEW_RING: usize = 16;
+
+fn callback_views(host: &crate::host::Host) -> Option<&'static CallbackViews> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static VIEWS: OnceLock<Option<CallbackViews>> = OnceLock::new();
+    VIEWS.get_or_init(|| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: CALLBACK_VIEW_RING as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        };
+        // SAFETY: creates a CPU-only RTV heap on the host device.
+        let heap: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+        // SAFETY: getters on the live heap/device.
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+        Some(CallbackViews { heap, start, step, next: AtomicUsize::new(0) })
+    }).as_ref()
+}
+
+fn count_proxy_picture() {
+    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, count) = held.get_or_insert((now, 0));
+    *count += 1;
+    let seconds = now.duration_since(*start).as_secs_f64();
+    if seconds >= 5.0 {
+        tracing::info!(
+            "FSR frame generation: AMD swap chain presented {:.1} real/generated pictures per second",
+            f64::from(*count) / seconds
+        );
+        *held = Some((now, 0));
+    }
+}
+
+/// Copies each real/generated picture to AMD's output buffer and draws the
+/// interface over it, preventing the HUD from being interpolated/ghosted.
+unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    count_proxy_picture();
+    let Some(host) = crate::host::host() else { return ffx::ERROR };
+    // SAFETY: params and its COM pointers are borrowed for this callback.
+    let p = unsafe { &*params };
+    let (Some(list), Some(current), Some(output)) = (unsafe {
+        (
+            ID3D12GraphicsCommandList::from_raw_borrowed(&p.command_list),
+            ID3D12Resource::from_raw_borrowed(&p.current.resource),
+            ID3D12Resource::from_raw_borrowed(&p.output.resource),
+        )
+    }) else { return ffx::ERROR };
+    let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
+    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let output_size = [p.output.description.width, p.output.description.height];
+    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == output_size);
+    let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+        if from != next {
+            // SAFETY: the runtime supplied an open list and its live resources.
+            unsafe { list.ResourceBarrier(&[crate::host::transition(resource, from, next)]) };
+        }
+    };
+    to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    // SAFETY: the callback's list and resources are live until it returns.
+    unsafe { list.CopyResource(output, current) };
+    let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
+    if let (Some(interface), Some(views)) = (interface, callback_views(host)) {
+        to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        last = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let slot = views.next.fetch_add(1, Relaxed) % CALLBACK_VIEW_RING;
+        let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
+        // SAFETY: a private slot and the callback's live output texture.
+        unsafe { host.device.CreateRenderTargetView(output, None, target) };
+        let _keep_heap_alive = &views.heap;
+        for (plane, viewed) in &interface.planes {
+            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
+        }
+    }
+    to(output, last, output_state);
+    to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    OK
 }
 
 /// A frame generation context of the runtime's.
