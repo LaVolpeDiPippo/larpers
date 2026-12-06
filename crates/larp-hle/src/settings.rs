@@ -838,7 +838,13 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        let written = o.written();
+        if o.def.key == "frame_rate" {
+            // The title's frame clock follows its cap: 120 and 240 require
+            // a faster clock than the 60 Hz interval it normally requests.
+            larp_gpu::frame::setting_rate(written.unwrap_or(was) as u32);
+        }
+        match written {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
