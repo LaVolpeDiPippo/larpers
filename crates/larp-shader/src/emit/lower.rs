@@ -11973,6 +11973,10 @@ impl<'a> Lower<'a> {
                 }
             }
             "v_perm_b32" => {
+                // Byte i of the result is byte S of {src0, src1} (src1 the
+                // low dword) for selector byte S below 8; 8-11 repeat the
+                // sign of bytes 1 and 3 of src1, then of src0; 12 is 0x00,
+                // higher 0xFF.
                 let Fields::Valu(v) = &inst.fields else {
                     unreachable!()
                 };
