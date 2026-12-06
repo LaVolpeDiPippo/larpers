@@ -844,11 +844,27 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
-/// The exclusive end of a subobject inside the stream, or no end if the
-/// size overflows or extends beyond the description.
-fn subobject_end(at: usize, size: usize, total: usize) -> Option<usize> {
-    let end = at.checked_add(size)?;
-    (end <= total).then_some(end)
+/// Bytes of subobject data the reader uses, excluding the alignment tail
+/// required only before another subobject.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    let data_size = match kind {
+        8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
+        17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
+        _ => return padded_size,
+    };
+    4 + data_size
+}
+
+/// The exclusive end of a subobject. Its padding may be omitted only when
+/// the actual data bytes end exactly at the end of the stream.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
+    }
 }
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
@@ -884,11 +900,13 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
-        let Some(end) = subobject_end(at, size, desc.size) else {
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
             tracing::warn!(
                 kind,
                 at,
                 size,
+                data_size,
                 total = desc.size,
                 "pipeline subobject: truncated, the description is rejected"
             );
@@ -899,10 +917,10 @@ pub(crate) extern "system" fn create_stream(
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
-        // SAFETY: a whole subobject of this kind, `size` bytes, lies at `at`.
+        // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
             if graphics.read(kind, desc.stream.add(at)) {
-                record.subobject(kind, desc.stream.add(at), size);
+                record.subobject(kind, desc.stream.add(at), data_size);
             }
         }
         at = end;
@@ -1075,14 +1093,27 @@ pub(crate) fn live_quads_report() {
 
 #[cfg(test)]
 mod stream_tests {
-    use super::subobject_end;
+    use super::{subobject_data_size, subobject_end};
 
     #[test]
-    fn stream_subobject_bounds_are_checked_without_overflow() {
-        assert_eq!(subobject_end(0, 8, 8), Some(8));
-        assert_eq!(subobject_end(8, 8, 16), Some(16));
-        assert_eq!(subobject_end(8, 9, 16), None);
-        assert_eq!(subobject_end(usize::MAX, 1, usize::MAX), None);
-        assert_eq!(subobject_end(usize::MAX - 3, 8, usize::MAX), None);
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Other subobjects still require their full declared size.
+        assert_eq!(subobject_data_size(4, 24), 24);
+        assert_eq!(subobject_end(0, 24, 24, 20), None);
+
+        // A missing pad is legal only for the final object, never mid-stream.
+        assert_eq!(subobject_end(0, 336, 332, 332 + 8), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(8, 336, 332, 340), None);
+        assert_eq!(subobject_end(usize::MAX, 8, 8, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
 }
