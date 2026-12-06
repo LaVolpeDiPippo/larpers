@@ -83,7 +83,7 @@ $binaryDirectory = if (-not [string]::IsNullOrWhiteSpace($defaultExe)) { Split-P
 $defaultShaders = Find-ExistingDirectory (Get-Setting $config 'ShaderReplaceDirectory' '') @(
     (Join-Path $binaryDirectory 'shader-replace'),
     (Join-Path $script:Root 'bin\shader-replace'),
-    (Join-Path $script:Root 'target\shader-replace'),
+    (Join-Path $script:Root 'shaders\replace'),
     (Join-Path $script:Root 'shader-replace'))
 $defaultDlss = Find-ExistingDirectory (Get-Setting $config 'DlssDirectory' '') @(
     (Join-Path $binaryDirectory 'dlss'), (Join-Path $script:Root 'bin\dlss'), (Join-Path $script:Root 'dlss'))
@@ -160,9 +160,9 @@ $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='Dro
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
 $hint = New-Object System.Windows.Forms.Label
-$hint.Text='Preload LARP: usa le pipeline rilevate, salva liste e blob e termina prima dell’input. Per popolare la cache iniziale, avvia prima il gioco almeno una volta.'
+$hint.Text='PRELOAD OFFLINE: compila le pipeline registrate senza avviare o caricare il gioco in RAM. Serve un primo avvio normale per creare il catalogo. Il processo offline usa comunque RAM per shader e compilazione.'
 $hint.Location=New-Object System.Drawing.Point(22,585); $hint.Size=New-Object System.Drawing.Size(880,38); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
-$preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica shader + pipeline'
+$preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
 $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
@@ -192,37 +192,60 @@ function Start-Larp([bool]$Preload) {
     try {
         $settings=Read-Settings
         if ([string]::IsNullOrWhiteSpace($settings.LarpExecutable) -or -not (Test-Path -LiteralPath $settings.LarpExecutable -PathType Leaf)) { throw 'larp.exe non trovato: selezionalo nel primo campo.' }
-        if (-not (Test-GameFolder $settings.GameDirectory)) { throw "La cartella scelta deve contenere $gameExeName." }
+        if (-not $Preload -and -not (Test-GameFolder $settings.GameDirectory)) { throw "La cartella scelta deve contenere $gameExeName." }
         foreach ($path in @($settings.CacheDirectory,$settings.DataDirectory,$settings.PipelineDirectory)) {
             if ([string]::IsNullOrWhiteSpace($path)) { throw 'Imposta i percorsi cache, pipeline e dati.' }
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         }
         Save-Settings
-        $env:LARP_ROOT=$script:Root; $env:LARP_GAME_DIR=$settings.GameDirectory
-        $env:LARP_CACHE_DIR=$settings.CacheDirectory; $env:LARP_DATA_DIR=$settings.DataDirectory
+        $env:LARP_ROOT=$script:Root
+        if (-not $Preload -and -not [string]::IsNullOrWhiteSpace($settings.GameDirectory)) { $env:LARP_GAME_DIR=$settings.GameDirectory }
+        else { Remove-Item Env:\LARP_GAME_DIR -ErrorAction SilentlyContinue }
+        $env:LARP_CACHE_DIR=$settings.CacheDirectory
+        $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+
         $optionalPaths=@{ LARP_SHADER_REPLACE=$settings.ShaderReplaceDirectory; LARP_DLSS_PATH=$settings.DlssDirectory; LARP_FSR_PATH=$settings.FsrDirectory }
         foreach ($key in $optionalPaths.Keys) {
             $path=[string]$optionalPaths[$key]
             if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Container)) { Set-Item -Path ("Env:\"+$key) -Value $path }
             else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
         }
-        switch ($inputMode.SelectedIndex) {
-            1 { $env:LARP_CONTROLS='mnk'; $env:LARP_PROMPTS='keys' }
-            2 { $env:LARP_CONTROLS='pad'; $env:LARP_PROMPTS='auto' }
-            default { Remove-Item Env:\LARP_CONTROLS,Env:\LARP_PROMPTS -ErrorAction SilentlyContinue }
+
+        if ($Preload) {
+            Remove-Item Env:\LARP_CONTROLS,Env:\LARP_PROMPTS -ErrorAction SilentlyContinue
+        } else {
+            switch ($inputMode.SelectedIndex) {
+                1 { $env:LARP_CONTROLS='mnk'; $env:LARP_PROMPTS='keys' }
+                2 { $env:LARP_CONTROLS='pad'; $env:LARP_PROMPTS='auto' }
+                default { Remove-Item Env:\LARP_CONTROLS,Env:\LARP_PROMPTS -ErrorAction SilentlyContinue }
+            }
         }
-        if ($Preload) { $env:LARP_PRELOAD='1' } else { Remove-Item Env:\LARP_PRELOAD -ErrorAction SilentlyContinue }
-        if ($settings.Threads -and $settings.Threads -ne 'Automatico') { $env:LARP_PRELOAD_THREADS=$settings.Threads } else { Remove-Item Env:\LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
-        $consoleName=if ($console.SelectedIndex -eq 1) {'series-x'} else {'series-s'}
-        $game=Join-Path $settings.GameDirectory $gameExeName
-        $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
+
+        # This is now a separate CLI command. Do not trigger the legacy
+        # in-game preload branch through an inherited environment variable.
+        Remove-Item Env:\LARP_PRELOAD -ErrorAction SilentlyContinue
+        if ($settings.Threads -and $settings.Threads -ne 'Automatico') { $env:LARP_PRELOAD_THREADS=$settings.Threads }
+        else { Remove-Item Env:\LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
+
+        $script:TaskIsPreload = $Preload
+        if ($Preload) {
+            $argsList=@('preload')
+            $commandText='larp.exe preload (offline, senza caricare il gioco)'
+        } else {
+            $consoleName=if ($console.SelectedIndex -eq 1) {'series-x'} else {'series-s'}
+            $game=Join-Path $settings.GameDirectory $gameExeName
+            $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
+            $commandText='larp.exe run "' + $game + '" --console ' + $consoleName + ' --execute'
+        }
         $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -PassThru
-        $timer.Start(); $preload.Enabled=$false; $launch.Enabled=$false
-        $taskName=if ($Preload) {'preload shader/pipeline'} else {'gioco'}
+        $timer.Start()
+        $preload.Enabled=$false
+        $launch.Enabled=$false
+        $taskName=if ($Preload) {'precaricamento offline shader/pipeline'} else {'gioco'}
         $status.Text="LARP: $taskName avviato (PID $($script:Process.Id))."
-        $log.AppendText("Avviato: larp.exe run `"$game`" --console $consoleName --execute`r`n")
-        if ($Preload) { $log.AppendText("Al termine del preload, premi Avvia LARP per giocare.`r`n") }
+        $log.AppendText('Avviato: ' + $commandText + [Environment]::NewLine)
+        if ($Preload) { $log.AppendText("Il gioco NON e' stato avviato ne' mappato. Al completamento premi Avvia LARP." + [Environment]::NewLine) }
     } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null }
 }
 
@@ -238,9 +261,23 @@ $preload.Add_Click({ Start-Larp $true })
 $launch.Add_Click({ Start-Larp $false })
 $timer.Add_Tick({
     if ($null -ne $script:Process) { try { if ($script:Process.HasExited) {
-        $exitCode=$script:Process.ExitCode; $timer.Stop(); $status.Text="LARP terminato (codice $exitCode)."
-        $log.AppendText("Processo terminato con codice $exitCode.`r`n")
-        $script:Process.Dispose(); $script:Process=$null; $preload.Enabled=$true; $launch.Enabled=$true
+        $exitCode=$script:Process.ExitCode
+        $timer.Stop()
+        if ($script:TaskIsPreload -and $exitCode -eq 0) {
+            $status.Text='Preload offline completato. Ora puoi avviare LARP.'
+            $log.AppendText("Pipeline offline completate. Il gioco non e' stato caricato in questa fase." + [Environment]::NewLine)
+        } elseif ($script:TaskIsPreload) {
+            $status.Text="Preload offline non riuscito (codice $exitCode)."
+            $log.AppendText("Preload fallito. Se manca il catalogo, avvia prima il gioco normalmente una volta e chiudilo per salvare le pipeline." + [Environment]::NewLine)
+        } else {
+            $status.Text="LARP terminato (codice $exitCode)."
+            $log.AppendText("Processo terminato con codice $exitCode." + [Environment]::NewLine)
+        }
+        $script:Process.Dispose()
+        $script:Process=$null
+        $script:TaskIsPreload=$false
+        $preload.Enabled=$true
+        $launch.Enabled=$true
     } } catch {} }
 })
 if ($null -ne $config) {
