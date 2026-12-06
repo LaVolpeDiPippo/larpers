@@ -8,6 +8,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
+/// Serializes hardware-backed shader tests across emitter test modules.
+/// Concurrent D3D12/WARP test dispatches have hung the Windows test process.
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
