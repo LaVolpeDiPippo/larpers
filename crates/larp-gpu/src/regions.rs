@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -207,53 +207,146 @@ fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl
 /// allocated from (`crate::wcheap`).
 const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 
-/// The write-combined heap's reservations.
-static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`WC_HEAPS`] holds any range.
-static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether all of `[at, at + len)` lies in the write-combined heap's
-/// reservation; a `len` of 0 asks about the byte at `at`.
-pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+/// Lock-free append-only index for the small number of heap reservations
+/// the title keeps for the run. The first eight ranges are published through
+/// atomics and need no read lock on hot queries; additional ranges spill to
+/// a lock-protected vector.
+struct RangeSet<const INLINE: usize> {
+    count: AtomicUsize,
+    slots: [(AtomicUsize, AtomicUsize); INLINE],
+    overflow: RwLock<Vec<(usize, usize)>>,
 }
 
-/// Whether any of `[at, at + len)` lies in the write-combined heap.
-pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
+impl<const INLINE: usize> RangeSet<INLINE> {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE],
+            overflow: RwLock::new(Vec::new()),
+        }
     }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base < end && at < base + n)
+
+    /// Inserts [base, base + len) unless an existing range already covers it.
+    fn add(&self, base: usize, len: usize) -> bool {
+        let end = base.saturating_add(len);
+        let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
+        let count = self.count.load(Relaxed);
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b <= base && end <= e {
+                return false;
+            }
+        }
+        if overflow.iter().any(|&(b, e)| b <= base && end <= e) {
+            return false;
+        }
+        if count < INLINE {
+            self.slots[count].0.store(base, Relaxed);
+            self.slots[count].1.store(end, Relaxed);
+            self.count.store(count + 1, Release);
+        } else {
+            overflow.push((base, end));
+            self.count.store(count + 1, Release);
+        }
+        true
+    }
+
+    /// Whether all of [at, at + len) lies in one range; len == 0 asks
+    /// about the single byte at at.
+    #[inline]
+    fn contains(&self, at: usize, len: usize) -> bool {
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return false;
+        }
+        let end = at.saturating_add(len.max(1));
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b <= at && end <= e {
+                return true;
+            }
+        }
+        if count <= INLINE {
+            return false;
+        }
+        self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(b, e)| b <= at && end <= e)
+    }
+
+    /// Whether any byte of [at, at + len) lies inside a range; len == 0
+    /// asks about the single byte at at.
+    #[inline]
+    fn meets(&self, at: usize, len: usize) -> bool {
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return false;
+        }
+        let end = at.saturating_add(len.max(1));
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < end && at < e {
+                return true;
+            }
+        }
+        if count <= INLINE {
+            return false;
+        }
+        self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(b, e)| b < end && at < e)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let count = self.count.load(Acquire);
+        if count == 0 || from >= to {
+            return Vec::new();
+        }
+        let mut parts = Vec::new();
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < to && from < e {
+                parts.push((from.max(b), to.min(e)));
+            }
+        }
+        if count > INLINE {
+            for &(b, e) in self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter() {
+                if b < to && from < e {
+                    parts.push((from.max(b), to.min(e)));
+                }
+            }
+        }
+        parts.sort_unstable();
+        parts
+    }
+}
+
+const HEAP_INLINE: usize = 8;
+
+/// The write-combined heap's reservations.
+static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
+
+/// Whether all of [at, at + len) lies in the write-combined heap's reservation.
+#[inline]
+pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
+    WC_HEAPS.contains(at, len)
+}
+
+/// Whether any of [at, at + len) lies in the write-combined heap.
+#[inline]
+pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
+    WC_HEAPS.meets(at, len)
 }
 
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    if !ANY_WC_HEAP.load(Relaxed) || from >= to {
-        return Vec::new();
-    }
-    let mut parts: Vec<(usize, usize)> = WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|&&(base, n)| base < to && from < base + n)
-        .map(|&(base, n)| (from.max(base), to.min(base + n)))
-        .collect();
-    parts.sort_unstable();
-    parts
+    WC_HEAPS.parts(from, to)
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -268,12 +361,9 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
     if (kind, flags, protect) != WC_HEAP {
         return;
     }
-    let mut heaps = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
+    if !WC_HEAPS.add(base, len) {
         return;
     }
-    heaps.push((base, len));
-    ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
@@ -288,22 +378,13 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 const GPU_COHERENT: u32 = 0x2_0000;
 
 /// The reservations whose protection carries [`GPU_COHERENT`].
-static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`COHERENT`] holds any range.
-static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COHERENT: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
+#[inline]
 pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
-    if !ANY_COHERENT.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    COHERENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    COHERENT.contains(at, len)
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted
@@ -312,12 +393,7 @@ fn coherent(base: usize, len: usize, protect: u32) {
     if protect & GPU_COHERENT == 0 {
         return;
     }
-    let mut all = COHERENT.write().unwrap_or_else(|e| e.into_inner());
-    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    all.push((base, len));
-    ANY_COHERENT.store(true, Relaxed);
+    COHERENT.add(base, len);
 }
 
 /// The title's heaps committed at their reservation: the write-combined
@@ -329,23 +405,14 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// bytes are readable for the run (`crate::safecopy::read`). The
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
-static COMMITTED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`COMMITTED`] holds any range.
-static ANY_COMMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COMMITTED: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
 /// `at`.
+#[inline]
 pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
-    if !ANY_COMMITTED.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    COMMITTED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    COMMITTED.contains(at, len)
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it
@@ -358,12 +425,7 @@ fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) 
     if !heap || kind & MEM_COMMIT == 0 || protect & 0xff != PAGE_READWRITE {
         return;
     }
-    let mut all = COMMITTED.write().unwrap_or_else(|e| e.into_inner());
-    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    all.push((base, len));
-    ANY_COMMITTED.store(true, Relaxed);
+    COMMITTED.add(base, len);
 }
 
 /// Whether all of `[at, at + len)` is memory the GPU owns;
@@ -390,7 +452,7 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 /// longer keeps in it. One relaxed load while no buffer is taken.
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -1298,6 +1360,48 @@ pub(crate) fn log(frames: f64) {
                     readers.iter().take(12).map(|(at, n, b)| format!("{at} {n} reads {:.2} MB", *b as f64 / 1e6)).collect::<Vec<_>>().join(", ")
                 },
             );
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod range_set_tests {
+    use super::RangeSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn inline_and_overflow_ranges_cover_and_intersect_correctly() {
+        let ranges = RangeSet::<2>::new();
+        assert!(!ranges.contains(0x1000, 1));
+        assert!(ranges.add(0x1000, 0x100));
+        assert!(!ranges.add(0x1020, 0x10));
+        assert!(ranges.add(0x2000, 0x100));
+        assert!(ranges.add(0x3000, 0x100));
+        assert!(ranges.add(0x4000, 0x100));
+        assert!(ranges.contains(0x1000, 0x100));
+        assert!(ranges.contains(0x1020, 0));
+        assert!(!ranges.contains(0x10ff, 2));
+        assert!(ranges.meets(0x10ff, 2));
+        assert!(!ranges.meets(0x1100, 1));
+        assert!(ranges.contains(0x3000, 0x100));
+        assert!(ranges.meets(0x40ff, 1));
+        assert!(!ranges.contains(0x5000, 1));
+    }
+
+    #[test]
+    fn concurrent_readers_observe_published_ranges() {
+        let ranges = Arc::new(RangeSet::<8>::new());
+        let writer = ranges.clone();
+        let thread = std::thread::spawn(move || {
+            for i in 0..128usize {
+                assert!(writer.add(0x10000 + i * 0x1000, 0x100));
+            }
+        });
+        thread.join().unwrap();
+        for i in 0..128usize {
+            assert!(ranges.contains(0x10000 + i * 0x1000 + 8, 16));
+            assert!(ranges.meets(0x10000 + i * 0x1000 + 0xff, 2));
         }
     }
 }
