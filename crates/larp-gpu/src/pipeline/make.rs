@@ -580,6 +580,13 @@ fn feeds_always() -> bool {
 /// Title threads waiting in [`wait_for`] now.
 static IN_WAIT: AtomicU64 = AtomicU64::new(0);
 
+/// A wait long enough to hitch, after input has been returned.
+const LONG_WAIT: Duration = Duration::from_millis(250);
+
+fn long_in_play(waited: Duration, holding: bool) -> bool {
+    !holding && waited >= LONG_WAIT
+}
+
 /// A stretch of time in which title threads waited for pipelines
 /// ([`wait_for`]), from the first wait to the last one's end with less
 /// than a second between waits.
@@ -644,9 +651,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
+    let made_here = if claim(p) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
+        true
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let (lock, done) = &DONE;
@@ -664,8 +672,26 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 );
             }
         }
-    }
+        false
+    };
     let waited = started.elapsed();
+    if long_in_play(waited, holding_input()) {
+        // First 16 events, then powers of two: report only actionable
+        // in-game waits, not the expected menu-time compilation hold.
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made_by_this_thread = made_here,
+                compute = p.computes(),
+                lasting = p.lasting(),
+                shaders = ?p.shaders,
+                nth,
+                "pipeline: a draw or dispatch waited for its pipeline in play"
+            );
+        }
+    }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
