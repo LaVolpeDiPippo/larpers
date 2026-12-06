@@ -1081,13 +1081,26 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                // AMD's callback composites the HUD over every displayed
+                // real/generated frame, so it must not be baked into the
+                // source picture that the FSR model interpolates.
+                let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
+                if amd_ui {
+                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
+                        planes: pictures.over.clone(),
+                        size,
+                        format,
+                    }));
+                }
+                if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !amd_ui {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
                 }
                 if crate::overlay::shown() {
@@ -1810,6 +1823,13 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // AMD's swap chain generates and paces FSR frames itself. We present
+    // only the title's own picture; its callback inserts generated pictures
+    // between real frames and composites the UI on each one.
+    if generator == Generator::Fsr && crate::fsrfg::proxy() {
+        p.show(host, Shown::Kept);
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
