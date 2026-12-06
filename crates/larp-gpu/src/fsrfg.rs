@@ -84,9 +84,9 @@ struct OverrideVersion {
     id: u64,
 }
 
-/// Pins the AMD FSR frame-generation provider. Prefer the current Redstone
-/// provider (4.0.2) under the swap-chain proxy too; if the provider refuses
-/// creation, the caller retries with the runtime's default version.
+/// Pins the AMD FSR frame-generation provider. Under the AMD swap-chain
+/// proxy, keep the tested 3.1 provider by default: 4.0.x caused device removal
+/// on an RX 9070 XT. Without the proxy, keep the runtime's newest-version choice.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
     if library != ffx::Library::Amd {
@@ -97,7 +97,7 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
-            .unwrap_or_else(|| if proxy_asked() { "4.0.2".to_owned() } else { String::new() });
+            .unwrap_or_else(|| if proxy_asked() { "3.1".to_owned() } else { String::new() });
         if asked.is_empty() {
             return None;
         }
@@ -295,9 +295,10 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let preferred = match &wanted {
         Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
-        // Prefer AMD's current Redstone swap-chain provider (4.0.0).
-        // If it is unavailable, leave provider selection to the runtime.
-        None => offered.iter().find(|(_, name)| name.contains("4.0")),
+        // Keep the tested 3.1 family by default under the swap-chain proxy:
+        // 4.0 caused device removal on an RX 9070 XT. 4.0.0 remains selectable
+        // explicitly through LARP_FSR_SWAPCHAIN_VERSION.
+        None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
