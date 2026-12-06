@@ -449,7 +449,7 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
 
 /// Whether any of `[at, at + len)` lies in a taken buffer
 /// (`crate::wcheap`): a read of title memory there reads bytes the GPU no
-/// longer keeps in it. One relaxed load while no buffer is taken.
+/// longer keeps in it. One atomic load while no buffer is taken.
 #[inline]
 pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
     if !ANY_TAKEN.load(Acquire) {
@@ -470,7 +470,7 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(Acquire) {
         return Vec::new();
     }
     let end = at.saturating_add(len.max(1));
