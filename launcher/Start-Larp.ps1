@@ -94,8 +94,8 @@ $defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(940,805)
-$form.MinimumSize = New-Object System.Drawing.Size(880,745)
+$form.Size = New-Object System.Drawing.Size(940,833)
+$form.MinimumSize = New-Object System.Drawing.Size(880,773)
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
@@ -167,16 +167,23 @@ $fsrFgProxy.Location=New-Object System.Drawing.Point(282,550)
 $fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
 $fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($fsrFgProxy)
+$antiLag2 = New-Object System.Windows.Forms.CheckBox
+$antiLag2.Text='AMD Radeon Anti-Lag 2 (pausa automatica con Frame Generation)'
+$antiLag2.Checked=$false
+$antiLag2.Location=New-Object System.Drawing.Point(282,575)
+$antiLag2.Size=New-Object System.Drawing.Size(380,22)
+$antiLag2.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
+$form.Controls.Add($antiLag2)
 $pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
 $pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
 $pipelineHoldDrawn.Checked=$false
-$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,584)
+$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,600)
 $pipelineHoldDrawn.Size=New-Object System.Drawing.Size(620,22)
 $pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($pipelineHoldDrawn)
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
-$hint.Location=New-Object System.Drawing.Point(22,609); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$hint.Location=New-Object System.Drawing.Point(22,624); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
 $preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
@@ -184,15 +191,15 @@ $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
 $launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
 $launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
 $progressLabel = New-Object System.Windows.Forms.Label; $progressLabel.Text='Preload: nessuna attivita'
-$progressLabel.Location=New-Object System.Drawing.Point(22,630); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
+$progressLabel.Location=New-Object System.Drawing.Point(22,650); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
 $progressLabel.ForeColor=[System.Drawing.Color]::FromArgb(210,218,232); $form.Controls.Add($progressLabel)
 $progress = New-Object System.Windows.Forms.ProgressBar; $progress.Minimum=0; $progress.Maximum=1000; $progress.Value=0; $progress.Style='Continuous'
-$progress.Location=New-Object System.Drawing.Point(22,653); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
+$progress.Location=New-Object System.Drawing.Point(22,673); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
 $status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
-$status.Location=New-Object System.Drawing.Point(22,677); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
+$status.Location=New-Object System.Drawing.Point(22,697); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
 $status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
 $log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
-$log.Location=New-Object System.Drawing.Point(22,703); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.Location=New-Object System.Drawing.Point(22,723); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
@@ -203,7 +210,7 @@ function Read-Settings {
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
         FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
-        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked }
+        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked }
 }
 function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
@@ -286,6 +293,12 @@ function Start-Larp([bool]$Preload) {
             $env:LARP_PIPELINE_HOLD='drawn'
         } else {
             Remove-Item Env:\LARP_PIPELINE_HOLD -ErrorAction SilentlyContinue
+        }
+
+        if (-not $Preload -and $settings.AntiLag2) {
+            $env:LARP_ANTILAG2='1'
+        } else {
+            Remove-Item Env:\LARP_ANTILAG2 -ErrorAction SilentlyContinue
         }
 
         if ($Preload) {
@@ -410,6 +423,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
     if ($config.PSObject.Properties['FsrFrameGenerationProxy']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
+    if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
 }
 if (-not $defaultExe) { $status.Text='larp.exe non trovato. Compila con cargo build --release -p larp oppure seleziona il binario.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
 elseif (-not $defaultGame) { $status.Text='Gioco non trovato: seleziona la cartella con game_scarlett_master.exe.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
