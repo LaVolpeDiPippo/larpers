@@ -299,7 +299,7 @@ mod gpu {
 
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
-    use super::host::GPU_TEST_LOCK as ONE_AT_A_TIME;
+    use super::super::host::GPU_TEST_LOCK as ONE_AT_A_TIME;
 
     fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
