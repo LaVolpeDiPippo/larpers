@@ -1010,7 +1010,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     LISTED_QUEUED.store(false, Ordering::Relaxed);
     let mut stored = super::created::ListedShaders::new(&bytes);
     let with_variant = super::created::quads();
-    let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+    let [mut resolved, mut variants, mut without_shader] = [0u64; 3];
     let mut scheduled = 0u64;
     for listed in &list {
         let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -1026,7 +1026,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         if queue(&p) {
             scheduled += 1;
         }
-        queued += 1;
+        resolved += 1;
         if p.graphics.is_some() && with_variant.contains(p.key()) {
             let variant = shared(Pending::quad_of(&p));
             if queue(&variant) {
