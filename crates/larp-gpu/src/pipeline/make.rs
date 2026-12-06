@@ -1596,10 +1596,14 @@ impl Queue {
     fn pop(&mut self) -> Option<Arc<Pending>> {
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        let first = std::iter::from_fn(|| self.first.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
+        // Do not pop the first-lane entry until we know there is no requested
+        // work: evaluating this iterator eagerly would remove and lose it
+        // even when a requested pipeline is returned first.
         let p = requested
-            .or(first)
+            .or_else(|| {
+                std::iter::from_fn(|| self.first.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
