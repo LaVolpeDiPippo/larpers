@@ -288,7 +288,7 @@ function Update-PreloadProgress {
             $ratio = [Math]::Min(1.0, [double]$processed / [double]$total)
             $progress.Value = [Math]::Max(0,[Math]::Min(1000,[int][Math]::Round($ratio * 1000)))
             $percent = $ratio * 100.0
-            $rate = [double]::Parse([string]$values['rate_pps'],[Globalization.CultureInfo]::InvariantCulture)
+            $rate = [double]::Parse([string]$values['rate_pps'],[System.Globalization.CultureInfo]::InvariantCulture)
             $etaSeconds = [int64]$values['eta_s']
             $etaText = if ($etaSeconds -ge 0) { '{0:N0} s' -f $etaSeconds } else { 'calcolo...' }
             $created = [int64]$values['created']
