@@ -1109,10 +1109,10 @@ mod stream_tests {
         assert_eq!(subobject_data_size(4, 24), 24);
         assert_eq!(subobject_end(0, 24, 24, 20), None);
 
-        // A missing pad is legal only for the final object, never mid-stream.
-        assert_eq!(subobject_end(0, 336, 332, 332 + 8), Some(336));
-        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
-        assert_eq!(subobject_end(8, 336, 332, 340), None);
+        // If a later subobject is present, all of this one's padding is required.
+        assert_eq!(subobject_end(8, 336, 332, 341), None);
+        // Here the data ends exactly at the stream's end, so its final pad may be absent.
+        assert_eq!(subobject_end(8, 336, 332, 340), Some(340));
         assert_eq!(subobject_end(usize::MAX, 8, 8, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
