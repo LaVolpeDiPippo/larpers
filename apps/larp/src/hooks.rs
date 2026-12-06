@@ -368,6 +368,61 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
 /// pool keeps the console's size. Call before the title runs.
+/// The title's range allocator calls slot_ensure with its per-slot size
+/// check outside the allocator lock. Two workers can then allocate and link
+/// the same node twice. Run the entire operation under the title's own
+/// recursive lock, using offsets only for the matching executable hash.
+static SLOT_ENSURE: AtomicUsize = AtomicUsize::new(0);
+static RANGE_LOCK: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+extern "system" fn slot_ensuring(owner: u64, size: u64, slot: u64) -> u64 {
+    let [lock_fn, unlock_fn, lock] = [0, 1, 2].map(|i| RANGE_LOCK[i].load(Ordering::Acquire));
+    // SAFETY: the originals and lock functions were resolved from the
+    // exact title build before the detour was installed.
+    unsafe {
+        let original: extern "system" fn(u64, u64, u64) -> u64 =
+            std::mem::transmute(SLOT_ENSURE.load(Ordering::Acquire));
+        let enter: extern "system" fn(usize) = std::mem::transmute(lock_fn);
+        let leave: extern "system" fn(usize) = std::mem::transmute(unlock_fn);
+        enter(lock);
+        let result = original(owner, size, slot);
+        leave(lock);
+        result
+    }
+}
+
+/// Serializes the title's range-slot allocation for builds with verified
+/// offsets. Other executable hashes are deliberately left untouched.
+pub fn range_allocator(blake3_hex: &str, base: usize) {
+    let Some(r) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.range_allocator) else {
+        return;
+    };
+    for (i, rva) in [r.lock_fn, r.unlock_fn, r.lock].into_iter().enumerate() {
+        RANGE_LOCK[i].store(base + rva, Ordering::Release);
+    }
+    let f = r.slot_ensure;
+    // SAFETY: this exact executable hash owns the metadata; detour checks
+    // the entry bytes before writing the jump, and the title is not running.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            slot_ensuring as *const () as usize,
+            &SLOT_ENSURE,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: range allocator slot_ensure at title+{:#x} runs under its lock",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: range allocator slot_ensure at title+{:#x} not placed: {e}",
+            f.rva
+        ),
+    }
+}
+
 pub fn capacities(blake3_hex: &str, base: usize) {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
