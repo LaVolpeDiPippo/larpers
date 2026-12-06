@@ -52,6 +52,8 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
+**Optional — offline-preload for later starts:** after the first normal run has reached the menu/world and you have closed it normally, run `bin\larp.exe preload` (or use **Precarica offline shader + pipeline** in the LARP Launcher) before the next game launch. This separate process reads LARP's saved pipeline catalog, creates a D3D12 device and writes the compiled PSO blobs to disk; it does **not** start, map or load the game executable. A first normal run is still required to record the real pipeline catalog.
+
 ---
 
 ## Fast Self-Diagnosis (Most Common Issues)
