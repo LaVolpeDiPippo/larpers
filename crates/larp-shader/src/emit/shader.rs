@@ -52,7 +52,6 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// offset the console finds outside the view stays outside it), and takes
 /// it from the bytes a size query reports. Root views have their own
 /// dword for it ([`USER_VIEW_BIAS`]).
-/// dword for it (`USER_VIEW_BIAS`).
 ///
 /// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
 /// there instead.
