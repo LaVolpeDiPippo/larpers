@@ -62,6 +62,8 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of graphics pipelines previously used by draws.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+/// The keys of compute pipelines previously used by dispatches.
+const DISPATCHED_FILE: &str = "dispatched-pipelines.txt";
 /// Bound for retained graphics pipeline driver code in a run.
 const DRAWN_CAP: usize = 6000;
 /// Number of sessions a graphics pipeline remains in the retained list.
@@ -162,6 +164,8 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    dispatched: HashSet<String>,
+    fresh_dispatched: Vec<String>,
 }
 
 impl Noted {
@@ -216,13 +220,26 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+/// A dispatch asked for the compute pipeline with `key` (its first ask in
+/// this run, `make::ready`).
+pub(crate) fn note_dispatched(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched.insert(key.to_owned()) {
+        noted.fresh_dispatched.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty() || !n.fresh_drawn.is_empty())
+        .is_some_and(|n| !n.fresh.is_empty() || !n.fresh_shaders.is_empty() || !n.fresh_quads.is_empty() || !n.fresh_drawn.is_empty() || !n.fresh_dispatched.is_empty())
 }
 
 /// The files as the saves of this run know them: the keys of the list's
@@ -321,8 +338,11 @@ pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
         save_to(dir, &mut disk, &NOTED, append_shaders)
     };
     match save_drawn(dir) {
-        Ok(()) => result,
         Err(error) => Some(Err(error)),
+        Ok(()) => match save_dispatched(dir) {
+            Ok(()) => result,
+            Err(error) => Some(Err(error)),
+        },
     }
 }
 
@@ -572,6 +592,52 @@ fn save_drawn(dir: &Path) -> io::Result<()> {
             Err(error)
         }
     }
+}
+
+/// Persists compute pipelines which dispatches actually used. This list is
+/// intentionally never aged: the title creates one stable set, and a
+/// dispatched compute pipeline is part of the safe first frame.
+fn save_dispatched(dir: &Path) -> io::Result<()> {
+    let fresh = {
+        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(noted) = noted.as_mut() else { return Ok(()) };
+        std::mem::take(&mut noted.fresh_dispatched)
+    };
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let known = dispatched();
+    let new: Vec<_> = fresh.into_iter().filter(|key| !known.contains(key)).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let text: String = new.iter().map(|key| format!("{key}\\n")).collect();
+    match OpenOptions::new().create(true).append(true).open(dir.join(DISPATCHED_FILE))
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+    {
+        Ok(()) => {
+            tracing::info!(
+                new = new.len(),
+                listed_before = known.len(),
+                "pipelines: compute pipelines used by dispatches recorded for the next run"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                noted.fresh_dispatched.extend(new);
+            }
+            Err(error)
+        }
+    }
+}
+
+
+/// The keys of compute pipelines dispatched in earlier runs.
+pub(crate) fn dispatched() -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let listed = std::fs::read_to_string(dir.join(DISPATCHED_FILE)).unwrap_or_default();
+    listed.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect()
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
