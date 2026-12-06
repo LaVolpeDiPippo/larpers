@@ -105,8 +105,7 @@ impl Drop for Api {
     }
 }
 
-/// What the layer's settings ask for: off until they give a value (the
-/// file, `LARP_ANTILAG2`, or the F10 menu, through `larp_hle::settings`).
+/// What the launcher asks for through `LARP_ANTILAG2`: off by default.
 static WANTED: OnceLock<AtomicBool> = OnceLock::new();
 
 fn wanted_flag() -> &'static AtomicBool {
@@ -138,7 +137,7 @@ static GIVING: Mutex<()> = Mutex::new(());
 /// the settings do this at start and the menu while the title runs. The
 /// driver hears it at the next game tick; while off, nothing is loaded.
 pub fn set(on: bool) {
-    WANTED.store(on, Relaxed);
+    wanted_flag().store(on, Relaxed);
 }
 
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
@@ -146,7 +145,7 @@ pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
 }
 
 fn wanted() -> bool {
-    WANTED.load(Relaxed)
+    wanted_flag().load(Relaxed)
 }
 
 /// Whether frames are being generated: the same condition `crate::dlssfg`
