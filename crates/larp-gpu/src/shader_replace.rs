@@ -203,13 +203,11 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        if let Some(wide) = file.wide.as_deref() {
-            return Some(wide);
+        if file.wide.is_none() {
+            let lighting = needs_wide_lighting_variant(hash);
+            tracing::debug!(hash, stage, lighting, "shader replacement: no wide-heap build, the translation is used");
         }
-        if stage == "compute" && needs_wide_lighting_variant(hash) {
-            tracing::debug!(hash, "shader replacement: using the translation for the wide view heap");
-            return None;
-        }
+        return file.wide.as_deref();
     }
     Some(file)
 }
