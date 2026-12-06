@@ -194,7 +194,7 @@ function Save-Settings {
     Read-Settings | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:ConfigFile -Encoding UTF8
     $log.AppendText("Configurazione salvata.`r`n")
 }
-function Write-FsrSdkDiagnostics([string]$Path) {
+function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
     if ([string]::IsNullOrWhiteSpace($Path)) {
         $log.AppendText("AMD FSR: percorso SDK non configurato; FSR rimane non disponibile.`r`n")
         return
@@ -227,6 +227,12 @@ function Write-FsrSdkDiagnostics([string]$Path) {
         $log.AppendText("AMD FSR: loader + upscaler + frame generation DLL presenti; firme Authenticode valide. Controlla il log LARP per verificare le versioni effettivamente offerte.`r`n")
     } else {
         $log.AppendText("AMD FSR: attenzione, firme Authenticode non valide o non verificabili: $($badSignatures -join ', '). Usa i DLL firmati del pacchetto ufficiale AMD SDK 2.4.`r`n")
+    }    $exeDirectory = Split-Path -Path $Executable -Parent
+    $agilityCore = Join-Path $exeDirectory 'D3D12\D3D12Core.dll'
+    if (Test-Path -LiteralPath $agilityCore -PathType Leaf) {
+        $log.AppendText("D3D12 Agility: D3D12Core.dll presente accanto a larp.exe.`r`n")
+    } else {
+        $log.AppendText("D3D12 Agility: D3D12\D3D12Core.dll non trovato accanto a larp.exe; FSR Frame Generation 4.0.2 richiede Agility SDK 1.4.9 o superiore. Verifica il runtime Direct3D 12 del pacchetto.`r`n")
     }
 }
 function Start-Larp([bool]$Preload) {
@@ -239,7 +245,7 @@ function Start-Larp([bool]$Preload) {
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         }
         Save-Settings
-        if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory }
+        if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory $settings.LarpExecutable }
         $env:LARP_ROOT=$script:Root
         if (-not $Preload -and -not [string]::IsNullOrWhiteSpace($settings.GameDirectory)) { $env:LARP_GAME_DIR=$settings.GameDirectory }
         else { Remove-Item Env:\LARP_GAME_DIR -ErrorAction SilentlyContinue }
