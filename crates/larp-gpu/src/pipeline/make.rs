@@ -914,7 +914,7 @@ fn listed() {
         }
         tracing::info!(
             listed = list.len(),
-            queued,
+            records_with_stored_shaders = resolved,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
