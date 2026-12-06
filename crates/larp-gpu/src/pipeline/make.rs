@@ -893,7 +893,7 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let [mut resolved, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -906,7 +906,7 @@ fn listed() {
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
             queue(&p);
-            queued += 1;
+            resolved += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -920,7 +920,8 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        PRELOAD_MISSING_SHADERS.store(without_shader, Ordering::Relaxed);
+    LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
@@ -1036,7 +1037,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     }
     LISTED_QUEUED.store(true, Ordering::Relaxed);
 
-    if queued == 0 {
+    if resolved == 0 {
         HOLD.store(false, Ordering::Relaxed);
         write_offline_progress("failed", 0, began);
         return Err(
@@ -1046,15 +1047,16 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
 
     tracing::info!(
         listed = list.len(),
-        queued,
+        queued = scheduled,
+        records_with_stored_shaders = resolved,
         quad_mask_variants = variants,
         without_a_stored_shader = without_shader,
         ms = began.elapsed().as_millis() as u64,
         "offline preload: recorded pipelines queued; the game executable was not loaded"
     );
 
-    // FINISHED counts completed queue items, while WAITING counts those still
-    // pending. Their sum is the stable denominator (including recorded quad variants).
+    // Count only unique items actually inserted into the worker queue.
+    // Duplicate catalogue records share one Pending and therefore one unit of work.
     let total = scheduled;
     let compile_started = Instant::now();
     let mut last_report = Instant::now();
@@ -1124,7 +1126,10 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let created = super::blobs::MADE.load(Ordering::Relaxed);
     let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
     let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
-    let failed = processed.saturating_sub(created.saturating_add(loaded).saturating_add(cached));
+    let missing_shaders = PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed);
+    let failed = processed
+        .saturating_sub(created.saturating_add(loaded).saturating_add(cached))
+        .saturating_add(missing_shaders);
     let pending_writes = super::blobs::queued_writes();
     let elapsed = started.elapsed();
     let rate = if elapsed.as_secs_f64() > 0.0 {
@@ -1148,6 +1153,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         created,
         loaded_with_blob = loaded,
         skipped_with_cached_blob = cached,
+        missing_shader_containers = missing_shaders,
         failed,
         pending_blob_writes = pending_writes,
         "offline preload: progress"
@@ -1161,7 +1167,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         let _ = std::fs::create_dir_all(parent);
     }
     let contents = format!(
-        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\nfailed={failed}\npending_writes={pending_writes}\nelapsed_ms={}\n",
+        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
         elapsed.as_millis()
     );
     let temporary = path.with_extension("tmp");
@@ -1174,6 +1180,9 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         let _ = std::fs::rename(&temporary, &path);
     }
 }
+
+/// Pipeline records without all their shader containers in the offline catalog.
+static PRELOAD_MISSING_SHADERS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
