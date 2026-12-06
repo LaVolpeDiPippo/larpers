@@ -988,19 +988,21 @@ pub fn wait_until_all_made() {
 /// have reached disk, releasing the temporary shader translations and PSOs.
 pub(crate) fn preload_recorded() -> Result<(), String> {
     let began = Instant::now();
+    write_offline_progress("preparing", 0, began);
     let list = super::created::list();
     if list.is_empty() {
+        write_offline_progress("failed", 0, began);
         return Err(
-            "No recorded pipeline catalog was found. Start the game normally once and let it reach the menu/world so LARP can save created-pipelines.bin, then close it and run preload again.".to_owned(),
+            "No recorded pipeline catalog was found. Start the game normally once and let LARP save created-pipelines.bin, then close it and run preload again.".to_owned(),
         );
     }
     let bytes = super::created::container_bytes();
     if bytes.is_empty() {
+        write_offline_progress("failed", 0, began);
         return Err(
             "The pipeline catalog exists, but created-shaders.bin is missing or empty. Run the game normally again so LARP can save the shader containers, then retry.".to_owned(),
         );
     }
-
     HOLD.store(true, Ordering::Relaxed);
     LISTED_QUEUED.store(false, Ordering::Relaxed);
     let mut stored = super::created::ListedShaders::new(&bytes);
@@ -1028,6 +1030,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
 
     if queued == 0 {
         HOLD.store(false, Ordering::Relaxed);
+        write_offline_progress("failed", 0, began);
         return Err(
             "The pipeline catalog was read, but none of its records had all required shader containers. Rebuild the catalog with a normal game run.".to_owned(),
         );
@@ -1042,14 +1045,23 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         "offline preload: recorded pipelines queued; the game executable was not loaded"
     );
 
-    let waiting = WAITING.load(Ordering::Relaxed);
+    // FINISHED counts completed queue items, while WAITING counts those still
+    // pending. Their sum is the stable denominator (including recorded quad variants).
+    let total = FINISHED.load(Ordering::Relaxed).saturating_add(WAITING.load(Ordering::Relaxed));
     let compile_started = Instant::now();
+    let mut last_report = Instant::now();
+    write_offline_progress("compiling", total, compile_started);
     while WAITING.load(Ordering::Relaxed) > 0 {
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            write_offline_progress("compiling", total, compile_started);
+            last_report = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     HOLD.store(false, Ordering::Relaxed);
+    write_offline_progress("saving", total, compile_started);
     tracing::info!(
-        queued_at_start = waiting,
+        queued_at_start = total,
         ms = compile_started.elapsed().as_millis() as u64,
         "offline preload: all recorded pipelines processed"
     );
@@ -1063,7 +1075,12 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             .unwrap_or(PRELOAD_FLUSH_S),
     );
     let flush_started = Instant::now();
+    last_report = Instant::now();
     while !flushed(super::blobs::queued_writes(), flush_started.elapsed(), flush_limit) {
+        if last_report.elapsed() >= Duration::from_secs(1) {
+            write_offline_progress("saving", total, compile_started);
+            last_report = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
@@ -1074,16 +1091,80 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     );
 
     if without_shader > 0 {
+        write_offline_progress("failed", total, compile_started);
         return Err(format!(
             "{without_shader} recorded pipelines referred to shader containers that are missing from created-shaders.bin. The available pipelines were processed, but the catalog needs rebuilding with a normal game run."
         ));
     }
     if not_written > 0 {
+        write_offline_progress("failed", total, compile_started);
         return Err(format!(
             "{not_written} pipeline blobs were still waiting to be written after {flush_limit:?}. Increase LARP_PRELOAD_FLUSH_S and run preload again."
         ));
     }
+    write_offline_progress("completed", total, compile_started);
     Ok(())
+}
+
+/// Writes a small live status file for the standalone launcher and emits
+/// the same counters to the console log. The denominator is the number of
+/// unique queue items; "processed" is deliberately distinct from "created"
+/// because an item can be loaded from cache, already cached, or refused.
+fn write_offline_progress(phase: &str, total: u64, started: Instant) {
+    let processed = FINISHED.load(Ordering::Relaxed);
+    let remaining = total.saturating_sub(processed);
+    let created = super::blobs::MADE.load(Ordering::Relaxed);
+    let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+    let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let failed = processed.saturating_sub(created.saturating_add(loaded).saturating_add(cached));
+    let pending_writes = super::blobs::queued_writes();
+    let elapsed = started.elapsed();
+    let rate = if elapsed.as_secs_f64() > 0.0 {
+        processed as f64 / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+    let eta_s = if rate > 0.0 {
+        (remaining as f64 / rate).ceil() as i64
+    } else {
+        -1
+    };
+
+    tracing::info!(
+        phase,
+        processed,
+        total,
+        remaining,
+        pipelines_per_second = rate,
+        eta_s,
+        created,
+        loaded_with_blob = loaded,
+        skipped_with_cached_blob = cached,
+        failed,
+        pending_blob_writes = pending_writes,
+        "offline preload: progress"
+    );
+
+    let Some(raw_path) = std::env::var_os("LARP_PRELOAD_PROGRESS_FILE") else {
+        return;
+    };
+    let path = std::path::PathBuf::from(raw_path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let contents = format!(
+        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\nfailed={failed}\npending_writes={pending_writes}\nelapsed_ms={}\n",
+        elapsed.as_millis()
+    );
+    let temporary = path.with_extension("tmp");
+    if std::fs::write(&temporary, contents).is_ok() {
+        // Windows rename does not replace an existing destination. The
+        // launcher tolerates the brief gap between remove and rename.
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::rename(&temporary, &path);
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
