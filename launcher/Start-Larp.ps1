@@ -1,0 +1,236 @@
+#requires -version 5.1
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$script:Root = Split-Path -Parent $PSScriptRoot
+$script:ConfigDir = Join-Path $env:APPDATA 'LarpLauncher'
+$script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
+$script:Boxes = @{}
+$script:Process = $null
+$gameExeName = 'game_scarlett_master.exe'
+
+function Test-GameFolder([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    Test-Path -LiteralPath (Join-Path $Path $gameExeName) -PathType Leaf
+}
+function Find-LarpExecutable {
+    $paths = @('bin\larp.exe','target\release\larp.exe','target\debug\larp.exe','larp.exe') | ForEach-Object { Join-Path $script:Root $_ }
+    foreach ($path in $paths) { if (Test-Path -LiteralPath $path -PathType Leaf) { return (Resolve-Path -LiteralPath $path).Path } }
+    return ''
+}
+function Find-GameFolder([string]$Saved) {
+    $candidates = @($Saved)
+    $legacy = Join-Path $script:Root 'game-dir.txt'
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { $candidates += (Get-Content -LiteralPath $legacy -ErrorAction SilentlyContinue | Select-Object -First 1) }
+    $candidates += @($script:Root,(Join-Path $script:Root 'game'),(Join-Path $script:Root 'GTA VI'),
+        (Join-Path $env:USERPROFILE 'Games\GTA VI'),(Join-Path $env:USERPROFILE 'Games\Grand Theft Auto VI'),
+        (Join-Path $env:USERPROFILE 'Documents\Games\GTA VI'),(Join-Path $env:USERPROFILE 'Downloads\GTA VI'))
+    foreach ($candidate in $candidates) { if (Test-GameFolder $candidate) { return (Resolve-Path -LiteralPath $candidate).Path } }
+
+    $roots = @((Join-Path $env:USERPROFILE 'Games'),(Join-Path $env:USERPROFILE 'Documents\Games'),
+        (Join-Path $env:USERPROFILE 'Downloads'),(Join-Path $env:USERPROFILE 'Desktop'),
+        (Join-Path $env:ProgramFiles 'Rockstar Games'),(Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Rockstar Games'))
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        if ($drive.IsReady -and $drive.DriveType -eq [System.IO.DriveType]::Fixed) {
+            foreach ($folder in @('Games','GameDumps','Rockstar Games')) { $roots += Join-Path $drive.RootDirectory.FullName $folder }
+        }
+    }
+    $queue = New-Object System.Collections.Queue
+    foreach ($path in ($roots | Select-Object -Unique)) { if ($path -and (Test-Path -LiteralPath $path -PathType Container)) { $queue.Enqueue(@{Path=$path;Depth=0}) } }
+    $seen = @{}; $visited = 0
+    $skip = @('Windows','ProgramData','AppData','System Volume Information','$Recycle.Bin','node_modules','.git','target')
+    while ($queue.Count -gt 0 -and $visited -lt 1200) {
+        $item = $queue.Dequeue(); $path = [string]$item.Path
+        if ($seen.ContainsKey($path)) { continue }; $seen[$path] = $true; $visited++
+        if (Test-GameFolder $path) { return (Resolve-Path -LiteralPath $path).Path }
+        if ($item.Depth -ge 4) { continue }
+        foreach ($child in (Get-ChildItem -LiteralPath $path -Directory -Force -ErrorAction SilentlyContinue)) {
+            if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0 -and $skip -notcontains $child.Name) {
+                $queue.Enqueue(@{Path=$child.FullName;Depth=($item.Depth+1)})
+            }
+        }
+    }
+    return ''
+}
+function Get-Setting($Object,[string]$Name,[string]$Fallback) {
+    if ($null -ne $Object) { $property=$Object.PSObject.Properties[$Name]; if ($null -ne $property -and -not [string]::IsNullOrWhiteSpace([string]$property.Value)) { return [string]$property.Value } }
+    return $Fallback
+}
+
+$config = $null
+if (Test-Path -LiteralPath $script:ConfigFile -PathType Leaf) { try { $config = Get-Content -LiteralPath $script:ConfigFile -Raw | ConvertFrom-Json } catch {} }
+$defaultExe = Get-Setting $config 'LarpExecutable' (Find-LarpExecutable)
+if ([string]::IsNullOrWhiteSpace($defaultExe) -or -not (Test-Path -LiteralPath $defaultExe -PathType Leaf)) { $defaultExe = Find-LarpExecutable }
+$defaultGame = Find-GameFolder (Get-Setting $config 'GameDirectory' '')
+$cacheDefault = Join-Path $env:LOCALAPPDATA 'larp\cache'
+$dataDefault = Join-Path $env:LOCALAPPDATA 'larp\data'
+$defaultCache = Get-Setting $config 'CacheDirectory' $cacheDefault
+$defaultData = Get-Setting $config 'DataDirectory' $dataDefault
+$defaultPipelines = Get-Setting $config 'PipelineDirectory' (Join-Path $defaultCache 'pipelines')
+$defaultShaders = Get-Setting $config 'ShaderReplaceDirectory' (Join-Path $script:Root 'bin\shader-replace')
+$defaultDlss = Get-Setting $config 'DlssDirectory' (Join-Path $script:Root 'bin\dlss')
+$defaultFsr = Get-Setting $config 'FsrDirectory' (Join-Path $script:Root 'bin\fsr')
+foreach ($name in @('defaultShaders','defaultDlss','defaultFsr')) { if (-not (Test-Path -LiteralPath (Get-Variable $name -ValueOnly) -PathType Container)) { Set-Variable -Name $name -Value '' } }
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'LARP Launcher'
+$form.StartPosition = 'CenterScreen'
+$form.Size = New-Object System.Drawing.Size(940,760)
+$form.MinimumSize = New-Object System.Drawing.Size(880,700)
+$form.Font = New-Object System.Drawing.Font('Segoe UI',9)
+$form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
+$form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
+$header = New-Object System.Windows.Forms.Label
+$header.Text = 'LARP  |  AMD / Windows'
+$header.Font = New-Object System.Drawing.Font('Segoe UI',19,[System.Drawing.FontStyle]::Bold)
+$header.Location = New-Object System.Drawing.Point(22,16); $header.Size = New-Object System.Drawing.Size(600,38)
+$form.Controls.Add($header)
+$subtitle = New-Object System.Windows.Forms.Label
+$subtitle.Text = 'Rilevamento automatico dei percorsi con possibilità di modificarli.'
+$subtitle.Location = New-Object System.Drawing.Point(24,58); $subtitle.Size = New-Object System.Drawing.Size(850,24)
+$subtitle.ForeColor = [System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($subtitle)
+$panel = New-Object System.Windows.Forms.Panel
+$panel.Location = New-Object System.Drawing.Point(22,92); $panel.Size = New-Object System.Drawing.Size(880,362)
+$panel.Anchor = 'Top,Left,Right'; $panel.BackColor = [System.Drawing.Color]::FromArgb(38,42,51); $form.Controls.Add($panel)
+
+function Add-PathField([string]$Key,[string]$Label,[string]$Value,[int]$Y,[switch]$Executable) {
+    $labelControl = New-Object System.Windows.Forms.Label; $labelControl.Text=$Label
+    $labelControl.Location = New-Object System.Drawing.Point(14,($Y+4)); $labelControl.Size=New-Object System.Drawing.Size(160,22); $panel.Controls.Add($labelControl)
+    $textBox = New-Object System.Windows.Forms.TextBox; $textBox.Text=$Value
+    $textBox.Location=New-Object System.Drawing.Point(178,$Y); $textBox.Size=New-Object System.Drawing.Size(600,25); $textBox.Anchor='Top,Left,Right'; $panel.Controls.Add($textBox)
+    $script:Boxes[$Key]=$textBox
+    $browse = New-Object System.Windows.Forms.Button; $browse.Text='Sfoglia...'
+    $browse.Location=New-Object System.Drawing.Point(790,($Y-1)); $browse.Size=New-Object System.Drawing.Size(78,28); $browse.Anchor='Top,Right'; $browse.FlatStyle='Flat'; $panel.Controls.Add($browse)
+    $browse.Add_Click({
+        if ($Executable) {
+            $dialog = New-Object System.Windows.Forms.OpenFileDialog; $dialog.Filter='larp.exe|larp.exe|Executable (*.exe)|*.exe|Tutti i file (*.*)|*.*'
+            if ($textBox.Text -and (Test-Path -LiteralPath $textBox.Text)) { $dialog.InitialDirectory=Split-Path -Parent $textBox.Text }
+            if ($dialog.ShowDialog() -eq 'OK') { $textBox.Text=$dialog.FileName }
+        } else {
+            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.ShowNewFolderButton=$true
+            if ($textBox.Text -and (Test-Path -LiteralPath $textBox.Text -PathType Container)) { $dialog.SelectedPath=$textBox.Text }
+            if ($dialog.ShowDialog() -eq 'OK') { $textBox.Text=$dialog.SelectedPath }
+        }
+    }.GetNewClosure())
+}
+Add-PathField 'LarpExecutable' 'Eseguibile LARP' $defaultExe 16 -Executable
+Add-PathField 'GameDirectory' 'Cartella gioco' $defaultGame 59
+Add-PathField 'CacheDirectory' 'Cache shader' $defaultCache 102
+Add-PathField 'PipelineDirectory' 'Cache pipeline' $defaultPipelines 145
+Add-PathField 'DataDirectory' 'Dati / salvataggi' $defaultData 188
+Add-PathField 'ShaderReplaceDirectory' 'Shader sostitutivi' $defaultShaders 231
+Add-PathField 'DlssDirectory' 'DLSS (opzionale)' $defaultDlss 274
+Add-PathField 'FsrDirectory' 'FSR (opzionale)' $defaultFsr 317
+
+$detect = New-Object System.Windows.Forms.Button; $detect.Text='Rileva percorsi'
+$detect.Location=New-Object System.Drawing.Point(22,466); $detect.Size=New-Object System.Drawing.Size(145,32); $detect.FlatStyle='Flat'; $form.Controls.Add($detect)
+$save = New-Object System.Windows.Forms.Button; $save.Text='Salva percorsi'
+$save.Location=New-Object System.Drawing.Point(177,466); $save.Size=New-Object System.Drawing.Size(145,32); $save.FlatStyle='Flat'; $form.Controls.Add($save)
+$consoleLabel = New-Object System.Windows.Forms.Label; $consoleLabel.Text='Profilo console'
+$consoleLabel.Location=New-Object System.Drawing.Point(22,515); $consoleLabel.Size=New-Object System.Drawing.Size(98,22); $form.Controls.Add($consoleLabel)
+$console = New-Object System.Windows.Forms.ComboBox; $console.DropDownStyle='DropDownList'
+[void]$console.Items.AddRange(@('Series S (8–12 GB VRAM)','Series X (16 GB+ VRAM)'))
+$console.SelectedIndex=0; $console.Location=New-Object System.Drawing.Point(125,510); $console.Size=New-Object System.Drawing.Size(250,26); $form.Controls.Add($console)
+$inputLabel = New-Object System.Windows.Forms.Label; $inputLabel.Text='Input'
+$inputLabel.Location=New-Object System.Drawing.Point(395,515); $inputLabel.Size=New-Object System.Drawing.Size(42,22); $form.Controls.Add($inputLabel)
+$inputMode = New-Object System.Windows.Forms.ComboBox; $inputMode.DropDownStyle='DropDownList'
+[void]$inputMode.Items.AddRange(@('Automatico','Mouse e tastiera','Controller'))
+$inputMode.SelectedIndex=0; $inputMode.Location=New-Object System.Drawing.Point(440,510); $inputMode.Size=New-Object System.Drawing.Size(205,26); $form.Controls.Add($inputMode)
+$threadLabel = New-Object System.Windows.Forms.Label; $threadLabel.Text='Thread preload'
+$threadLabel.Location=New-Object System.Drawing.Point(22,553); $threadLabel.Size=New-Object System.Drawing.Size(100,22); $form.Controls.Add($threadLabel)
+$threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='DropDownList'
+[void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
+$threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
+$hint = New-Object System.Windows.Forms.Label
+$hint.Text='Preload LARP: usa le pipeline rilevate, salva liste e blob e termina prima dell’input. Per popolare la cache iniziale, avvia prima il gioco almeno una volta.'
+$hint.Location=New-Object System.Drawing.Point(22,585); $hint.Size=New-Object System.Drawing.Size(880,38); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica shader + pipeline'
+$preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
+$preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
+$launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
+$launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
+$launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
+$status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
+$status.Location=New-Object System.Drawing.Point(22,635); $status.Size=New-Object System.Drawing.Size(880,24); $status.Anchor='Bottom,Left,Right'
+$status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
+$log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
+$log.Location=New-Object System.Drawing.Point(22,661); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
+$timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
+
+function Read-Settings {
+    return @{ LarpExecutable=$script:Boxes.LarpExecutable.Text.Trim(); GameDirectory=$script:Boxes.GameDirectory.Text.Trim();
+        CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
+        DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
+        DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
+        Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem }
+}
+function Save-Settings {
+    if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
+    Read-Settings | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:ConfigFile -Encoding UTF8
+    $log.AppendText("Configurazione salvata.`r`n")
+}
+function Start-Larp([bool]$Preload) {
+    try {
+        $settings=Read-Settings
+        if ([string]::IsNullOrWhiteSpace($settings.LarpExecutable) -or -not (Test-Path -LiteralPath $settings.LarpExecutable -PathType Leaf)) { throw 'larp.exe non trovato: selezionalo nel primo campo.' }
+        if (-not (Test-GameFolder $settings.GameDirectory)) { throw "La cartella scelta deve contenere $gameExeName." }
+        foreach ($path in @($settings.CacheDirectory,$settings.DataDirectory,$settings.PipelineDirectory)) {
+            if ([string]::IsNullOrWhiteSpace($path)) { throw 'Imposta i percorsi cache, pipeline e dati.' }
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
+        }
+        Save-Settings
+        $env:LARP_ROOT=$script:Root; $env:LARP_GAME_DIR=$settings.GameDirectory
+        $env:LARP_CACHE_DIR=$settings.CacheDirectory; $env:LARP_DATA_DIR=$settings.DataDirectory
+        $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        $optionalPaths=@{ LARP_SHADER_REPLACE=$settings.ShaderReplaceDirectory; LARP_DLSS_PATH=$settings.DlssDirectory; LARP_FSR_PATH=$settings.FsrDirectory }
+        foreach ($key in $optionalPaths.Keys) {
+            $path=[string]$optionalPaths[$key]
+            if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Container)) { Set-Item -Path ("Env:\"+$key) -Value $path }
+            else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
+        }
+        switch ($inputMode.SelectedIndex) {
+            1 { $env:LARP_CONTROLS='mnk'; $env:LARP_PROMPTS='keys' }
+            2 { $env:LARP_CONTROLS='pad'; $env:LARP_PROMPTS='auto' }
+            default { Remove-Item Env:\LARP_CONTROLS,Env:\LARP_PROMPTS -ErrorAction SilentlyContinue }
+        }
+        if ($Preload) { $env:LARP_PRELOAD='1' } else { Remove-Item Env:\LARP_PRELOAD -ErrorAction SilentlyContinue }
+        if ($settings.Threads -and $settings.Threads -ne 'Automatico') { $env:LARP_PRELOAD_THREADS=$settings.Threads } else { Remove-Item Env:\LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
+        $consoleName=if ($console.SelectedIndex -eq 1) {'series-x'} else {'series-s'}
+        $game=Join-Path $settings.GameDirectory $gameExeName
+        $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
+        $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -PassThru
+        $timer.Start(); $preload.Enabled=$false; $launch.Enabled=$false
+        $taskName=if ($Preload) {'preload shader/pipeline'} else {'gioco'}
+        $status.Text="LARP: $taskName avviato (PID $($script:Process.Id))."
+        $log.AppendText("Avviato: larp.exe run `"$game`" --console $consoleName --execute`r`n")
+        if ($Preload) { $log.AppendText("Al termine del preload, premi Avvia LARP per giocare.`r`n") }
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null }
+}
+
+$detect.Add_Click({
+    $status.Text='Ricerca automatica del gioco...'; $form.Refresh()
+    $game=Find-GameFolder $script:Boxes.GameDirectory.Text
+    if ($game) { $script:Boxes.GameDirectory.Text=$game; $status.Text="Gioco trovato: $game" }
+    else { $status.Text='Gioco non trovato: usa Sfoglia... per scegliere la cartella.' }
+    $exe=Find-LarpExecutable; if ($exe) { $script:Boxes.LarpExecutable.Text=$exe }
+})
+$save.Add_Click({ try { Save-Settings; $status.Text="Percorsi salvati in $script:ConfigFile" } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher') | Out-Null } })
+$preload.Add_Click({ Start-Larp $true })
+$launch.Add_Click({ Start-Larp $false })
+$timer.Add_Tick({
+    if ($null -ne $script:Process) { try { if ($script:Process.HasExited) {
+        $exitCode=$script:Process.ExitCode; $timer.Stop(); $status.Text="LARP terminato (codice $exitCode)."
+        $log.AppendText("Processo terminato con codice $exitCode.`r`n")
+        $script:Process.Dispose(); $script:Process=$null; $preload.Enabled=$true; $launch.Enabled=$true
+    } } catch {} }
+})
+if ($null -ne $config) {
+    if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
+    if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
+    if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
+}
+if (-not $defaultExe) { $status.Text='larp.exe non trovato. Compila con cargo build --release -p larp oppure seleziona il binario.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
+elseif (-not $defaultGame) { $status.Text='Gioco non trovato: seleziona la cartella con game_scarlett_master.exe.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
+[void]$form.ShowDialog()

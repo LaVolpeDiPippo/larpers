@@ -1,0 +1,61 @@
+name: Import standalone LARP AMD 1.1.8 source
+
+on:
+  push:
+    branches:
+      - larp
+
+permissions:
+  contents: write
+
+jobs:
+  replace-branch:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout staging branch
+        uses: actions/checkout@v4
+        with:
+          ref: larp
+          fetch-depth: 1
+
+      - name: Prepare standalone launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/larp-launcher"
+          cp launcher/Start-Larp.ps1 "$RUNNER_TEMP/larp-launcher/"
+          cp launcher/Start-Larp.bat "$RUNNER_TEMP/larp-launcher/"
+          cp launcher/README.md "$RUNNER_TEMP/larp-launcher/"
+          mkdir -p "$RUNNER_TEMP/preserved-workflows"
+          cp -a "$GITHUB_WORKSPACE/.github/workflows/." "$RUNNER_TEMP/preserved-workflows/"
+
+      - name: Download exact LARP AMD release source branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --no-checkout https://github.com/gamingwithhomie/larp.git "$RUNNER_TEMP/larp-source"
+          git -C "$RUNNER_TEMP/larp-source" fetch --depth 1 origin 0e95de67d2aa098af19407dfe497feca6faa9311
+          git -C "$RUNNER_TEMP/larp-source" checkout --detach FETCH_HEAD
+
+      - name: Publish clean LARP branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/larp-source"
+          mkdir -p launcher
+          cp -a "$RUNNER_TEMP/larp-launcher/." launcher/
+          # Keep the existing workflow paths byte-for-byte unchanged in this push.
+          rm -rf .github/workflows
+          mkdir -p .github/workflows
+          cp -a "$RUNNER_TEMP/preserved-workflows/." .github/workflows/
+          rm -rf .git
+          git init -b larp
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import LARP AMD 1.1.8 source and standalone launcher [skip ci]"
+          git remote add target "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git push --force target HEAD:refs/heads/larp
