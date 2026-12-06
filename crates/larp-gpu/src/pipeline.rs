@@ -962,7 +962,7 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// mapping or starting the game executable. Requires a writable, adapter-
 /// scoped pipeline blob cache because this process exits after the warm-up.
 pub fn preload_recorded_pipelines() -> Result<(), String> {
-    if host::host().is_none() {
+    if crate::host::host().is_none() {
         return Err("Could not create a D3D12 device for offline pipeline preload. Check the GPU driver and Windows D3D12 support.".to_owned());
     }
     if !blobs::persistent() {
