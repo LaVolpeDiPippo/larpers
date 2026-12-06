@@ -13615,10 +13615,10 @@ impl Host {
                 let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
                 // SAFETY: user32 documents -4 as the per-monitor-v2 context;
                 // restore the caller's context immediately after the query.
-                let was = unsafe { SetThreadDpiAwarenessContext(PER_MONITOR) };
-                let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() };
+                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
                 if was != 0 {
-                    unsafe { SetThreadDpiAwarenessContext(was) };
+                    SetThreadDpiAwarenessContext(was);
                 }
                 if known {
                     let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
