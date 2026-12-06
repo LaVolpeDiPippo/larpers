@@ -14,7 +14,7 @@
 //! are ignored anyway).
 
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
