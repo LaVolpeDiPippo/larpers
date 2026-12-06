@@ -543,13 +543,13 @@ fn save_drawn(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let (kept, session) = drawn_kept();
-    let fresh_lines: String = fresh.iter().map(|key| format!("{key} {session}\\n")).collect();
+    let fresh_lines: String = fresh.iter().map(|key| format!("{key} {session}\n")).collect();
     let mut written = DRAWN_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let result = if *written {
         OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE))
             .and_then(|mut file| file.write_all(fresh_lines.as_bytes()))
     } else {
-        let mut text: String = kept.iter().map(|(key, session)| format!("{key} {session}\\n")).collect();
+        let mut text: String = kept.iter().map(|(key, session)| format!("{key} {session}\n")).collect();
         text.push_str(&fresh_lines);
         let temp = dir.join(format!("{DRAWN_FILE}.new"));
         std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, dir.join(DRAWN_FILE)))
@@ -736,17 +736,17 @@ mod drawn_list_tests {
 
     #[test]
     fn list_tracks_recent_sessions_and_last_draw() {
-        let (kept, session) = drawn_list("aaa 1\\nbbb 2\\naaa 5\\nbbb 1\\n", DRAWN_CAP, DRAWN_AGE);
+        let (kept, session) = drawn_list("aaa 1\nbbb 2\naaa 5\nbbb 1\n", DRAWN_CAP, DRAWN_AGE);
         assert_eq!(session, 6);
         assert_eq!(kept, vec![("aaa".to_owned(), 5), ("bbb".to_owned(), 2)]);
     }
 
     #[test]
     fn list_ages_and_caps_old_pipeline_keys() {
-        let (kept, session) = drawn_list("old 2\\nedge 3\\nnew 12\\n", DRAWN_CAP, 10);
+        let (kept, session) = drawn_list("old 2\nedge 3\nnew 12\n", DRAWN_CAP, 10);
         assert_eq!(session, 13);
         assert_eq!(kept.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["new", "edge"]);
-        let text: String = (0..(DRAWN_CAP + 20)).map(|i| format!("k{i} {}\\n", 1 + i as u32 / 1000)).collect();
+        let text: String = (0..(DRAWN_CAP + 20)).map(|i| format!("k{i} {}\n", 1 + i as u32 / 1000)).collect();
         let (kept, _) = drawn_list(&text, DRAWN_CAP, DRAWN_AGE);
         assert_eq!(kept.len(), DRAWN_CAP);
     }
