@@ -150,11 +150,13 @@ impl Lower<'_> {
             let high_word = self.s.m.select(c, odd, fixed, sx);
             let word = self.s.m.select(c, high, high_word, low_word);
             let n = self.s.m.bin(c, Bin::And, s, three);
-            let n = self.s.m.bin(c, Bin::Shl, n, k(self, 3));
+            let k3 = k(self, 3);
+            let n = self.s.m.bin(c, Bin::Shl, n, k3);
             let x = self.s.m.bin(c, Bin::LShr, word, n);
             let mut x = self.s.m.bin(c, Bin::And, x, ff);
             if i > 0 {
-                x = self.s.m.bin(c, Bin::Shl, x, k(self, 8 * i));
+                let at = k(self, 8 * i);
+                x = self.s.m.bin(c, Bin::Shl, x, at);
             }
             r = Some(match r {
                 None => x,
