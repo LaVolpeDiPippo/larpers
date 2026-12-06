@@ -354,13 +354,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
+    heap_range_fits(heap.blocks[&host].size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -2290,5 +2294,22 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+}
+
+
+#[cfg(test)]
+mod heap_range_tests {
+    use super::heap_range_fits;
+
+    #[test]
+    fn heap_ranges_reject_overflow_and_out_of_bounds() {
+        assert!(heap_range_fits(1024, 0, 1024));
+        assert!(heap_range_fits(1024, 512, 512));
+        assert!(heap_range_fits(1024, 1024, 0));
+        assert!(!heap_range_fits(1024, 1024, 1));
+        assert!(!heap_range_fits(1024, 1023, 2));
+        assert!(!heap_range_fits(1024, usize::MAX - 7, 16));
+        assert!(!heap_range_fits(1024, usize::MAX, 1));
     }
 }
