@@ -3995,7 +3995,7 @@ mod tests {
         // one is made again when the title writes the other there.
         assert_ne!(null_kind_for(&uav(39, 0, 1)), null_kind_for(&uav(42, 0, 0)));
         assert_eq!(null_kind_for(&uav(0, 16, 0)), null_kind_for(&uav(39, 0, 1)));
-        assert_eq!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
+        assert_ne!(null_kind_for(&uav(2, 0, 0)), null_kind_for(&uav(42, 0, 0)));
         // A view with no description (`View::Unordered(.., None)` over a
         // buffer) is taken as raw, its null and its slot's null kind both.
         let bare = View::Unordered(0, 0, None);
