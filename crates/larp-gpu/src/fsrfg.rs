@@ -466,6 +466,8 @@ pub(crate) struct Context {
     /// The runtime that made it.
     library: ffx::Library,
     handle: ffx::Context,
+    /// The swap chain this context enabled AMD's callbacks on (0: none).
+    configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -482,10 +484,36 @@ unsafe impl Sync for Context {}
 impl Drop for Context {
     fn drop(&mut self) {
         let Some(api) = ffx::api(self.library) else { return };
-        // Every list of ours that named the context has run (as for NGX's
-        // feature, `crate::dlssfg`). The SDK's shutdown configures the
-        // context off first to flush its replacement swap chain's work,
-        // which there is none of here.
+        let onto = self.configured_onto.load(Relaxed);
+        if onto != 0 {
+            // Stop callbacks before destroying their context, then drain the
+            // runtime's presents so none can still name our generation callback.
+            set_interface(None);
+            let off = Configure {
+                header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+                swap_chain: onto as *mut c_void,
+                present_callback: std::ptr::null(),
+                present_callback_context: std::ptr::null_mut(),
+                generation_callback: std::ptr::null(),
+                generation_callback_context: std::ptr::null_mut(),
+                enabled: false,
+                allow_async: false,
+                hudless: Resource::NONE,
+                flags: 0,
+                only_generated: false,
+                rect: [0; 4],
+                frame: self.next.load(Relaxed),
+            };
+            // SAFETY: the context was created by this runtime.
+            unsafe { (api.configure)(&mut self.handle, &off.header) };
+            let mut swap = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+            if !swap.is_null() {
+                let wait = WaitForPresents { header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12) };
+                // SAFETY: the swap-chain context lives for the process.
+                unsafe { (api.dispatch)(&mut swap, &wait.header) };
+            }
+        }
+        // Every list that named the context has run before the destroy.
         // SAFETY: a context the runtime made.
         let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
         if result != OK {
@@ -601,7 +629,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { library, handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
@@ -611,21 +639,26 @@ impl Context {
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
+        let onto = self.library == ffx::Library::Amd && proxy();
+        let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
-            present_callback: std::ptr::null(),
+            present_callback: if onto { present_callback as *const c_void } else { std::ptr::null() },
             present_callback_context: std::ptr::null_mut(),
-            generation_callback: std::ptr::null(),
-            generation_callback_context: std::ptr::null_mut(),
+            generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
+            generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
             allow_async: false,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
-            flags: NO_SWAP_CHAIN,
+            flags: own_flags,
             only_generated: false,
             rect,
             frame,
         };
+        if onto {
+            self.configured_onto.store(f.swap_chain as usize, Relaxed);
+        }
         // SAFETY: a context the runtime made and a description that lives
         // until the call returns.
         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
@@ -640,7 +673,7 @@ impl Context {
                 ffx::Library::Ditto => ffx::DISPATCH_FRAMEGENERATION_PREPARE,
             }),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: own_flags,
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
@@ -650,11 +683,8 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // The title reports a zero view-space conversion factor.
-            // The ML 4.0.2 provider requires a usable scale; 1.0 is the
-            // SDK's documented neutral value (and the value used by
-            // independent integrations when the engine reports zero).
-            meters: if self.library == ffx::Library::Amd { 1.0 } else { 0.0 },
+            // The FidelityFX SDK sample uses the neutral runtime unit.
+            meters: 0.0,
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
@@ -666,6 +696,11 @@ impl Context {
         let result = unsafe { (api.dispatch)(&mut handle, &prepare.header) };
         if result != OK {
             return Err(format!("the preparation returned FidelityFX {result}"));
+        }
+        // AMD's wrapper owns generation and pacing. We only submit the
+        // title's frame inputs; the callback records generation itself.
+        if onto {
+            return Ok(());
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
