@@ -170,8 +170,16 @@ impl Pending {
         static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
         });
+        // Pipelines used by draws in an earlier run must be made even
+        // when their blob is present, and kept resident for the session.
+        // Other unasked graphics pipelines remain warm-only and are released.
+        let drawn = !self.computes() && keep_drawn() && drawn_before(&self.key);
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
-            && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
+            && if self.computes() {
+                *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
+            } else {
+                !drawn
+            };
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -192,7 +200,10 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        if drawn && made.is_some() {
+            KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -331,6 +342,32 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines kept because earlier runs' draws used them.
+static KEPT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// LARP_KEEP_DRAWN (default on): keep graphics pipelines draws used in
+/// earlier runs instead of releasing them immediately after warming.
+fn keep_drawn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_DRAWN").map_or(true, |v| v.trim() != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "pipelines: retain graphics pipelines used by earlier runs (LARP_KEEP_DRAWN)");
+        on
+    })
+}
+
+/// Whether a previous run drew with this exact graphics pipeline key.
+fn drawn_before(key: &str) -> bool {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN.get_or_init(|| {
+        if !keep_drawn() {
+            return HashSet::new();
+        }
+        let (drawn, session) = super::created::drawn();
+        tracing::info!(count = drawn.len(), session, "pipelines: previously drawn graphics pipelines eligible for retention");
+        drawn
+    }).contains(key)
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -379,7 +416,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?.as_ref()?;
+    if p.graphics.is_some() {
+        super::created::note_drawn(&p.key);
+    }
+    if let Some(base) = &p.base {
+        super::created::note_drawn(&base.key);
+    }
+    Some(made)
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
