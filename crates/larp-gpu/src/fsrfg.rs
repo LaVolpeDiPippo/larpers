@@ -84,9 +84,9 @@ struct OverrideVersion {
     id: u64,
 }
 
-/// Pins the AMD FSR frame-generation provider. Under AMD's swap-chain proxy,
-/// 3.1 is the tested default because 4.0 caused device removal on an RX 9070 XT.
-/// Without the proxy, leave the runtime's newest-version choice unchanged.
+/// Pins the AMD FSR frame-generation provider. Under the AMD swap-chain
+/// proxy, keep the tested 3.1 provider by default: 4.0.x caused device removal
+/// on an RX 9070 XT. Without the proxy, keep the runtime's newest-version choice.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
     if library != ffx::Library::Amd {
@@ -295,8 +295,9 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let preferred = match &wanted {
         Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
-        // FSR swap-chain 4.0 caused device removal on an RX 9070 XT;
-        // the upstream 4.5 source uses the tested 3.1 family by default.
+        // Keep the tested 3.1 family by default under the swap-chain proxy:
+        // 4.0 caused device removal on an RX 9070 XT. 4.0.0 remains selectable
+        // explicitly through LARP_FSR_SWAPCHAIN_VERSION.
         None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
