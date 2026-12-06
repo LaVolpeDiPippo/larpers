@@ -8,6 +8,7 @@ $script:ConfigDir = Join-Path $env:APPDATA 'LarpLauncher'
 $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Boxes = @{}
 $script:Process = $null
+$script:ProgressFile = $null
 $gameExeName = 'game_scarlett_master.exe'
 
 function Test-GameFolder([string]$Path) {
@@ -93,8 +94,8 @@ $defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(940,760)
-$form.MinimumSize = New-Object System.Drawing.Size(880,700)
+$form.Size = New-Object System.Drawing.Size(940,805)
+$form.MinimumSize = New-Object System.Drawing.Size(880,745)
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
@@ -168,11 +169,16 @@ $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(6
 $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
 $launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
 $launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
+$progressLabel = New-Object System.Windows.Forms.Label; $progressLabel.Text='Preload: nessuna attivita'
+$progressLabel.Location=New-Object System.Drawing.Point(22,630); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
+$progressLabel.ForeColor=[System.Drawing.Color]::FromArgb(210,218,232); $form.Controls.Add($progressLabel)
+$progress = New-Object System.Windows.Forms.ProgressBar; $progress.Minimum=0; $progress.Maximum=1000; $progress.Value=0; $progress.Style='Continuous'
+$progress.Location=New-Object System.Drawing.Point(22,653); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
 $status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
-$status.Location=New-Object System.Drawing.Point(22,635); $status.Size=New-Object System.Drawing.Size(880,24); $status.Anchor='Bottom,Left,Right'
+$status.Location=New-Object System.Drawing.Point(22,677); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
 $status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
 $log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
-$log.Location=New-Object System.Drawing.Point(22,661); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.Location=New-Object System.Drawing.Point(22,703); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
@@ -230,9 +236,17 @@ function Start-Larp([bool]$Preload) {
 
         $script:TaskIsPreload = $Preload
         if ($Preload) {
+            $script:ProgressFile = Join-Path $settings.PipelineDirectory 'preload-progress.txt'
+            Remove-Item -LiteralPath $script:ProgressFile -Force -ErrorAction SilentlyContinue
+            $env:LARP_PRELOAD_PROGRESS_FILE = $script:ProgressFile
+            $progress.Value = 0
+            $progressLabel.Text = 'Preload: preparazione del catalogo pipeline...'
+            $status.Text = 'LARP: precaricamento offline avviato.'
             $argsList=@('preload')
             $commandText='larp.exe preload (offline, senza caricare il gioco)'
         } else {
+            $script:ProgressFile = $null
+            Remove-Item Env:\LARP_PRELOAD_PROGRESS_FILE -ErrorAction SilentlyContinue
             $consoleName=if ($console.SelectedIndex -eq 1) {'series-x'} else {'series-s'}
             $game=Join-Path $settings.GameDirectory $gameExeName
             $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
@@ -259,12 +273,52 @@ $detect.Add_Click({
 $save.Add_Click({ try { Save-Settings; $status.Text="Percorsi salvati in $script:ConfigFile" } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher') | Out-Null } })
 $preload.Add_Click({ Start-Larp $true })
 $launch.Add_Click({ Start-Larp $false })
+function Update-PreloadProgress {
+    if ([string]::IsNullOrWhiteSpace($script:ProgressFile) -or -not (Test-Path -LiteralPath $script:ProgressFile -PathType Leaf)) { return }
+    try {
+        $values = @{}
+        foreach ($line in [System.IO.File]::ReadAllLines($script:ProgressFile)) {
+            $parts = $line -split '=',2
+            if ($parts.Count -eq 2) { $values[$parts[0]] = $parts[1] }
+        }
+        $phase = [string]$values['phase']
+        $processed = [int64]$values['processed']
+        $total = [int64]$values['total']
+        if ($total -gt 0) {
+            $ratio = [Math]::Min(1.0, [double]$processed / [double]$total)
+            $progress.Value = [Math]::Max(0,[Math]::Min(1000,[int][Math]::Round($ratio * 1000)))
+            $percent = $ratio * 100.0
+            $rate = [double]::Parse([string]$values['rate_pps'],[Globalization.CultureInfo]::InvariantCulture)
+            $etaSeconds = [int64]$values['eta_s']
+            $etaText = if ($etaSeconds -ge 0) { '{0:N0} s' -f $etaSeconds } else { 'calcolo...' }
+            $created = [int64]$values['created']
+            $loaded = [int64]$values['loaded']
+            $cached = [int64]$values['cached']
+            $failed = [int64]$values['failed']
+            $progressLabel.Text = ('Pipeline: {0:N0} / {1:N0} ({2:N1}%) | {3:N1}/s | ETA {4} | nuove {5:N0}, cache {6:N0}, errori {7:N0}' -f $processed,$total,$percent,$rate,$etaText,$created,($loaded+$cached),$failed)
+        } else {
+            $progressLabel.Text = "Preload: $phase..."
+            $progress.Value = 0
+        }
+        switch ($phase) {
+            'preparing' { $status.Text = 'Lettura del catalogo e preparazione degli shader...' }
+            'compiling' { $status.Text = 'Compilazione / caricamento delle pipeline in corso...' }
+            'saving' { $status.Text = 'Pipeline elaborate: scrittura delle cache del driver su disco...' }
+            'completed' { $status.Text = 'Preload offline completato. Ora puoi avviare LARP.' }
+            'failed' { $status.Text = 'Preload offline non riuscito: controlla il log.' }
+            default { }
+        }
+    } catch { }
+}
 $timer.Add_Tick({
+    if ($script:TaskIsPreload) { Update-PreloadProgress }
     if ($null -ne $script:Process) { try { if ($script:Process.HasExited) {
         $exitCode=$script:Process.ExitCode
         $timer.Stop()
         if ($script:TaskIsPreload -and $exitCode -eq 0) {
+            $progress.Value = 1000
             $status.Text='Preload offline completato. Ora puoi avviare LARP.'
+            $progressLabel.Text = 'Pipeline: completate e cache del driver salvate.'
             $log.AppendText("Pipeline offline completate. Il gioco non e' stato caricato in questa fase." + [Environment]::NewLine)
         } elseif ($script:TaskIsPreload) {
             $status.Text="Preload offline non riuscito (codice $exitCode)."
