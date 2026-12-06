@@ -1102,15 +1102,22 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(shown);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::host::presented(result);
+        if result.0 == 0 {
+            PRESENTED.fetch_add(1, Relaxed);
+            if matches!(shown, Shown::Generated(_)) {
+                // Count a generated frame only after DXGI accepted it.
+                crate::overlay::perf::generated_presented();
+            }
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated
