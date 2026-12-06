@@ -84,9 +84,9 @@ struct OverrideVersion {
     id: u64,
 }
 
-/// Pins the AMD FSR frame-generation provider. Under AMD's swap-chain proxy,
-/// 3.1 is the tested default because 4.0 caused device removal on an RX 9070 XT.
-/// Without the proxy, leave the runtime's newest-version choice unchanged.
+/// Pins the AMD FSR frame-generation provider. Prefer the current Redstone
+/// provider (4.0.2) under the swap-chain proxy too; if the provider refuses
+/// creation, the caller retries with the runtime's default version.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
     if library != ffx::Library::Amd {
@@ -97,7 +97,7 @@ fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
-            .unwrap_or_else(|| if proxy_asked() { "3.1".to_owned() } else { String::new() });
+            .unwrap_or_else(|| if proxy_asked() { "4.0.2".to_owned() } else { String::new() });
         if asked.is_empty() {
             return None;
         }
@@ -295,9 +295,9 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let preferred = match &wanted {
         Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
-        // FSR swap-chain 4.0 caused device removal on an RX 9070 XT;
-        // the upstream 4.5 source uses the tested 3.1 family by default.
-        None => offered.iter().find(|(_, name)| name.starts_with('3')),
+        // Prefer AMD's current Redstone swap-chain provider (4.0.0).
+        // If it is unavailable, leave provider selection to the runtime.
+        None => offered.iter().find(|(_, name)| name.contains("4.0")),
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
