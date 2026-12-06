@@ -269,7 +269,7 @@ impl Context {
         // Prefer ML Frame Generation 4.0.2 explicitly when the runtime
         // exposes it. Relying on the provider's default can silently select
         // the analytical 3.1.x implementation on systems that expose both.
-        let ml = offered.iter().find(|(_, name)| name == "4.0.2").map(|(id, name)| (*id, name.clone()));
+        let ml = (library == ffx::Library::Amd).then(|| offered.iter().find(|(_, name)| name == "4.0.2").map(|(id, name)| (*id, name.clone()))).flatten();
         let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
         let mut override_version = ml.map(|(id, _)| ffx::OverrideVersion {
             header: Header::new(ffx::OVERRIDE_VERSION),
@@ -371,7 +371,7 @@ impl Context {
             // The ML 4.0.2 provider requires a usable scale; 1.0 is the
             // SDK's documented neutral value (and the value used by
             // independent integrations when the engine reports zero).
-            meters: 1.0,
+            meters: if self.library == ffx::Library::Amd { 1.0 } else { 0.0 },
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
