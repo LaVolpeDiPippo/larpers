@@ -51,7 +51,17 @@ The default cache and data folders are `%LOCALAPPDATA%\larp\cache` and `%LOCALAP
 larp.exe run "<game-folder>\game_scarlett_master.exe" --console series-s|series-x --execute
 ```
 
-**Precarica shader + pipeline** runs the same LARP command with `LARP_PRELOAD=1`. Per LARP's documented behavior, this visits pipelines listed by earlier runs, saves their list and compiled blobs, then exits before input. It is not a guaranteed cold-start compile of every possible pipeline: launch the game normally at least once first so LARP can record the pipelines seen during play. The optional thread selector sets `LARP_PRELOAD_THREADS`; **Automatico** leaves LARP's CPU/RAM-aware default untouched.
+**Precarica offline shader + pipeline** runs the separate command:
+
+```text
+larp.exe preload
+```
+
+This command **does not start, read, map, or load the game executable**. It creates a D3D12 device for the selected GPU, reads LARP's on-disk catalog (`created-pipelines.bin`, `created-shaders.bin` and any recorded quad variants), translates the recorded shaders, and creates the corresponding D3D12 pipeline states. LARP's pipeline cache writer saves the driver's PSO blobs to the configured pipeline folder. The short-lived preloader process then exits, releasing its temporary shader/translation memory before the game is launched.
+
+**Important first-use requirement:** LARP cannot invent every title pipeline in advance. Start the game normally at least once, let it reach the menu/world so LARP can observe the real pipeline creations, then close it normally so the catalog is saved. From the next start onward, run **Precarica offline shader + pipeline** before **Avvia LARP**. It warms only the variants recorded by earlier runs; a pipeline never seen before can still be compiled by the normal runtime later.
+
+The offline preloader still uses RAM for shader containers, translations and simultaneous driver compiles, but it does not load the game's executable/assets/working set. The optional thread selector sets `LARP_PRELOAD_THREADS`; use **low** or **medium** to reduce compile concurrency and memory pressure, or **Automatico** to let LARP choose based on CPU and system RAM.
 
 ## Source build vs. ready-to-run package
 
