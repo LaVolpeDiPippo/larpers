@@ -43,6 +43,22 @@ Shader replacements are searched beside the selected executable first, then in t
 
 The default cache and data folders are `%LOCALAPPDATA%\larp\cache` and `%LOCALAPPDATA%\larp\data`. Pipeline files default to `%LOCALAPPDATA%\larp\cache\pipelines`. They are kept outside the source tree.
 
+## AMD FSR SDK 2.4 (FSR Upscaling 4.1.2 + Frame Generation 4.0.2)
+
+The FSR integration is already present in LARP. To use AMD's current DX12 effects, download the official [AMD FSR SDK 2.4](https://gpuopen.com/amd-fsr-sdk/) package and copy these **signed** files from `Kits\FidelityFX\signedbin\` into one folder, for example `bin\fsr\`:
+
+- `amd_fidelityfx_loader_dx12.dll`
+- `amd_fidelityfx_upscaler_dx12.dll`
+- `amd_fidelityfx_framegeneration_dx12.dll`
+
+Select that folder in the launcher's **AMD FSR SDK 2.4** field. The launcher passes it to LARP as `LARP_FSR_PATH` and reports which of the three expected DLLs are present. Keep the loader and both effect DLLs together; the binaries are supplied by AMD and are intentionally not committed to this repository.
+
+LARP queries the versions offered by the AMD runtime and, by default, lets it select the newest available implementation. For the 4.1.2 upscaler it sends the SDK 2.4 API header version required by AMD. Leave `LARP_FSR_VERSION` unset to preserve automatic selection and future driver-provided upgrades. The runtime log reports the upscaler and frame-generation versions available, and the context log reports the actual upscaler provider.
+
+FSR Frame Generation 4.0.2 uses AMD's required `Configure` → `PrepareV2` → `Generate` order and supplies the camera position and basis vectors. AMD requires Windows 11, an RX 9000 Series GPU or later, and D3D12 Agility SDK 1.4.9 or later for the ML 4.0.2 provider. LARP's Windows build declares the Agility SDK runtime version 1.620.2; keep the adjacent `D3D12\` runtime folder and do not force `LARP_AGILITY=0` when testing this feature. Where 4.0.2 is not offered, the AMD runtime may provide the analytical FSR Frame Generation 3.1.6 fallback instead.
+
+On AMD GPUs, LARP's default frame-generation choice falls back to FSR when DLSS is unavailable. The exact provider remains dependent on the installed AMD DLLs, GPU, OS and driver; finding the DLL files alone does not prove that the GPU has selected 4.1.2 / 4.0.2.
+
 ## Actions
 
 **Avvia LARP** runs:
