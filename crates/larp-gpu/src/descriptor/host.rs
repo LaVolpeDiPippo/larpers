@@ -4004,4 +4004,59 @@ mod tests {
         assert_eq!(null_kind_buf_uav(&uav(39, 0, 1)), NULL_KIND_BUF_UAV_RAW);
         assert_eq!(null_kind_buf_uav(&uav(42, 0, 0)), NULL_KIND_BUF_UAV);
     }
+
+    #[test]
+    fn null_uav_format_matches_float_and_integer_channel_classes() {
+        for format in [10, 26, 28, 29, 58, 86, 40, 39, 27] {
+            assert_eq!(null_uav_format(Some(format)), DXGI_FORMAT_R32_FLOAT, "format {format}");
+        }
+        for format in [42, 12, 62, 47, 43, 14] {
+            assert_eq!(null_uav_format(Some(format)), DXGI_FORMAT_R32_UINT, "format {format}");
+        }
+        for format in [0, 71, 77, 95, 98, 103, 200, u32::MAX] {
+            assert_eq!(null_uav_format(Some(format)), DXGI_FORMAT_R32_UINT, "unknown format {format}");
+        }
+        assert_eq!(null_uav_format(None), DXGI_FORMAT_R32_UINT);
+    }
+
+    #[test]
+    fn null_buffer_uav_kind_tracks_float_versus_unsigned() {
+        let view = |format| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        for format in [2, 10, 41] {
+            let v = view(format);
+            assert_eq!(null_uav_buffer_desc(&v).Format, DXGI_FORMAT_R32_FLOAT);
+            assert_eq!(null_kind_for(&v), NULL_KIND_BUF_UAV_FLOAT);
+        }
+        for format in [12, 42, 43, 59] {
+            let v = view(format);
+            assert_eq!(null_uav_buffer_desc(&v).Format, DXGI_FORMAT_R32_UINT);
+            assert_eq!(null_kind_for(&v), NULL_KIND_BUF_UAV);
+        }
+    }
+
+    #[test]
+    fn null_texture_uav_preserves_dimension_and_channel_class() {
+        let float = null_uav_desc(Some(8), Some(10));
+        assert_eq!(float.Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(float.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        let unsigned = null_uav_desc(Some(5), Some(12));
+        assert_eq!(unsigned.Format, DXGI_FORMAT_R32_UINT);
+        assert_eq!(unsigned.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(null_uav_desc(None, None).ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    #[test]
+    fn null_srv_keeps_texture_dimension_and_uses_float_channels() {
+        assert_eq!(channels(null_view_desc().Format.0 as u32), Some(Channels::Float));
+        for dimension in 2..=10 {
+            let desc = null_like_desc(&[42, dimension, 0, 0, 0, 0, 0, 0, 0, 0])
+                .expect("texture dimensions from 1D through cube arrays");
+            assert_eq!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+            assert_eq!(desc.ViewDimension.0 as u32, dimension);
+            assert_eq!(channels(desc.Format.0 as u32), Some(Channels::Float));
+        }
+        for dimension in [0, 1, 11] {
+            assert!(null_like_desc(&[42, dimension, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        }
+    }
 }
