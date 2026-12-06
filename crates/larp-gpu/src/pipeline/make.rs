@@ -851,13 +851,15 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+fn queue(p: &Arc<Pending>) -> bool {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        start(p, QUEUED)
+    } else {
+        false
     }
 }
 
@@ -1008,6 +1010,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     let mut stored = super::created::ListedShaders::new(&bytes);
     let with_variant = super::created::quads();
     let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+    let mut scheduled = 0u64;
     for listed in &list {
         let shaders: Option<Vec<Arc<Shader>>> = listed
             .shaders
@@ -1019,11 +1022,16 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             continue;
         };
         let p = shared(Pending::new(shaders, listed.graphics()));
-        queue(&p);
+        if queue(&p) {
+            scheduled += 1;
+        }
         queued += 1;
         if p.graphics.is_some() && with_variant.contains(p.key()) {
-            queue(&shared(Pending::quad_of(&p)));
-            variants += 1;
+            let variant = shared(Pending::quad_of(&p));
+            if queue(&variant) {
+                variants += 1;
+                scheduled += 1;
+            }
         }
     }
     LISTED_QUEUED.store(true, Ordering::Relaxed);
@@ -1047,7 +1055,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
 
     // FINISHED counts completed queue items, while WAITING counts those still
     // pending. Their sum is the stable denominator (including recorded quad variants).
-    let total = FINISHED.load(Ordering::Relaxed).saturating_add(WAITING.load(Ordering::Relaxed));
+    let total = scheduled;
     let compile_started = Instant::now();
     let mut last_report = Instant::now();
     write_offline_progress("compiling", total, compile_started);
@@ -1406,17 +1414,17 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
@@ -1424,7 +1432,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        return new;
     }
+    false
 }
 
 fn next() -> Arc<Pending> {
