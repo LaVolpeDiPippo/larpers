@@ -71,6 +71,13 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+/// Whether this process can persist native pipeline blobs for the selected
+/// adapter/driver. The offline preloader must not claim success when blobs
+/// would only live in memory until its process exits.
+pub(crate) fn persistent() -> bool {
+    store().is_some_and(|store| store.entries.is_some())
+}
+
 /// The persistent properties of the device used to create native blobs.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowsIdentity {
