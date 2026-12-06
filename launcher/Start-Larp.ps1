@@ -167,9 +167,16 @@ $fsrFgProxy.Location=New-Object System.Drawing.Point(282,550)
 $fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
 $fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($fsrFgProxy)
+$pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
+$pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
+$pipelineHoldDrawn.Checked=$false
+$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,584)
+$pipelineHoldDrawn.Size=New-Object System.Drawing.Size(620,22)
+$pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
+$form.Controls.Add($pipelineHoldDrawn)
 $hint = New-Object System.Windows.Forms.Label
-$hint.Text='PRELOAD OFFLINE: compila le pipeline registrate senza avviare o caricare il gioco in RAM. Serve un primo avvio normale per creare il catalogo. Il processo offline usa comunque RAM per shader e compilazione.'
-$hint.Location=New-Object System.Drawing.Point(22,585); $hint.Size=New-Object System.Drawing.Size(880,38); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
+$hint.Location=New-Object System.Drawing.Point(22,609); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
 $preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
@@ -195,7 +202,8 @@ function Read-Settings {
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
-        FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked }
+        FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
+        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked }
 }
 function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
@@ -272,6 +280,12 @@ function Start-Larp([bool]$Preload) {
             $env:LARP_FSR_FG_PROXY='1'
         } else {
             Remove-Item Env:\LARP_FSR_FG_PROXY -ErrorAction SilentlyContinue
+        }
+
+        if (-not $Preload -and $settings.PipelineHoldDrawn) {
+            $env:LARP_PIPELINE_HOLD='drawn'
+        } else {
+            Remove-Item Env:\LARP_PIPELINE_HOLD -ErrorAction SilentlyContinue
         }
 
         if ($Preload) {
@@ -395,6 +409,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
     if ($config.PSObject.Properties['FsrFrameGenerationProxy']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
+    if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
 }
 if (-not $defaultExe) { $status.Text='larp.exe non trovato. Compila con cargo build --release -p larp oppure seleziona il binario.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
 elseif (-not $defaultGame) { $status.Text='Gioco non trovato: seleziona la cartella con game_scarlett_master.exe.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
