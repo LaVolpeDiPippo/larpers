@@ -4761,8 +4761,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         // below a newly taken buffer and extend into it.
         let (at, bytes) = window_reach(address, end, start + len, unsized_ask);
         if crate::regions::touches_taken(at as usize, bytes as usize) {
-            crate::regions::window_over_taken(
-                at as usize,
+            crate::regions::ask_reaches_taken(
+                address as usize,
                 bytes as usize,
                 start as usize,
                 len as usize,
