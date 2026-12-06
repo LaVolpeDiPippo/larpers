@@ -1521,10 +1521,9 @@ const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
 struct Queue {
-    /// Compute pipelines, made ahead of the graphics variants: the slowest
-    /// to make start with every worker free, not as the last few. (Each
-    /// lane in the order queued: largest shaders first took a quarter
-    /// longer, 2,164 s against 1,731 s for the whole set made anew.)
+    /// Pipelines whose previous run drew or dispatched with them.
+    first: VecDeque<Arc<Pending>>,
+    /// Compute pipelines not in the first lane, made ahead of graphics.
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
@@ -1533,6 +1532,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            first: VecDeque::new(),
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
@@ -1540,29 +1540,33 @@ impl Queue {
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
-    /// Returns whether it is new to the queue, or `None` if nothing changed.
-    fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+    /// Returns whether it is new to all work and whether it joined the first lane.
+    fn push(&mut self, p: &Arc<Pending>, priority: u8, first: bool) -> Option<(bool, bool)> {
         let prev = p.queue_state.load(Ordering::Relaxed);
+        let first_new = first && !p.first.swap(true, Ordering::Relaxed);
         if prev >= priority {
-            return None;
+            return first_new.then_some((false, true));
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if p.first.load(Ordering::Relaxed) {
+            self.first.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        Some((prev == NOT_QUEUED, first_new))
     }
 
     fn pop(&mut self) -> Option<Arc<Pending>> {
-        // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
+        let first = std::iter::from_fn(|| self.first.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
         let p = requested
+            .or(first)
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
@@ -1581,9 +1585,13 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) -> bool {
-    // An ask looks under the lock ([`Queue::push`]): a worker may be about
-    // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    // A draw/dispatch requested during the hold is first-lane work as well:
+    // it must not be stranded behind the background catalog.
+    let first = hold_drawn() && (priority == REQUESTED || p.first_lane());
+    if priority != REQUESTED
+        && p.queue_state.load(Ordering::Relaxed) >= priority
+        && !(first && !p.first.load(Ordering::Relaxed))
+    {
         return false;
     }
     if !workers() {
@@ -1593,9 +1601,12 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
         return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some((new, first_new)) = queue.push(p, priority, first) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        }
+        if first_new {
+            FIRST_WAITING.fetch_add(1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
         return new;
@@ -2590,17 +2601,22 @@ mod tests {
     }
 
     #[test]
-    fn queue_makes_asked_first_then_compute_then_graphics() {
+    fn queue_makes_asked_first_then_first_lane_then_compute_then_graphics() {
         let mut queue = Queue::new();
-        let [v1, c1, v2, c2] =
-            [pending("vertex", "v1"), pending("compute", "c1"), pending("vertex", "v2"), pending("compute", "c2")];
+        let [v1, c1, v2, c2, v3] = [
+            pending("vertex", "v1"),
+            pending("compute", "c1"),
+            pending("vertex", "v2"),
+            pending("compute", "c2"),
+            pending("vertex", "v3"),
+        ];
         for p in [&v1, &c1, &v2, &c2] {
-            assert_eq!(queue.push(p, QUEUED), Some(true));
+            assert_eq!(queue.push(p, QUEUED, false), Some((true, false)));
         }
-        // Queued again changes nothing; asked for, it goes ahead of all.
-        assert_eq!(queue.push(&v1, QUEUED), None);
-        assert_eq!(queue.push(&v2, REQUESTED), Some(false));
-        assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
+        assert_eq!(queue.push(&v3, QUEUED, true), Some((true, true)));
+        assert_eq!(queue.push(&v1, QUEUED, false), None);
+        assert_eq!(queue.push(&v2, REQUESTED, false), Some((false, false)));
+        assert_eq!(drained(&mut queue), ["v2", "v3", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
@@ -2608,11 +2624,12 @@ mod tests {
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
         let [a, b] = [pending("compute", "a"), pending("compute", "b")];
-        queue.push(&a, QUEUED);
-        queue.push(&b, QUEUED);
+        queue.push(&a, QUEUED, true);
+        queue.push(&b, QUEUED, false);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
     }
+
 
     #[test]
     fn hold_priority_switch_parses() {
