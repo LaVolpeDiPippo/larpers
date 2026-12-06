@@ -1374,7 +1374,6 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod range_set_tests {
     use super::RangeSet;
-    use std::sync::Arc;
 
     #[test]
     fn inline_and_overflow_ranges_cover_and_intersect_correctly() {
@@ -1396,18 +1395,112 @@ mod range_set_tests {
     }
 
     #[test]
-    fn concurrent_readers_observe_published_ranges() {
-        let ranges = Arc::new(RangeSet::<8>::new());
-        let writer = ranges.clone();
-        let thread = std::thread::spawn(move || {
-            for i in 0..128usize {
-                assert!(writer.add(0x10000 + i * 0x1000, 0x100));
+    fn concurrent_publish_and_overflow_stress() {
+        use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
+        use std::sync::Barrier;
+
+        const WRITERS: usize = 2;
+        const READERS: usize = 4;
+        const TOTAL: usize = 24; // Cross the 8-entry inline-to-overflow boundary.
+        const STRIDE: usize = 0x10_0000;
+        const LEN: usize = 0x1000;
+
+        for _ in 0..16 {
+            let set: RangeSet<8> = RangeSet::new();
+            let published: [AtomicBool; TOTAL] = [const { AtomicBool::new(false) }; TOTAL];
+            let done = AtomicBool::new(false);
+            let writers_done = std::sync::atomic::AtomicUsize::new(0);
+            let start = Barrier::new(WRITERS + READERS);
+
+            let (set_ref, published_ref, done_ref, writers_done_ref, start_ref) =
+                (&set, &published, &done, &writers_done, &start);
+
+            std::thread::scope(|scope| {
+                for reader in 0..READERS {
+                    scope.spawn(move || {
+                        let mut seen = [false; TOTAL];
+                        start_ref.wait();
+                        let mut iteration = 0usize;
+                        loop {
+                            let finished = done_ref.load(Acquire);
+                            assert!(!set_ref.contains(0x1000, 0x100));
+                            assert!(!set_ref.meets(0x1000, 0x100));
+
+                            for index in 0..TOTAL {
+                                let base = (index + 1) * STRIDE;
+                                let gap = base + LEN + 0x1000;
+                                assert!(!set_ref.contains(gap, 0x100));
+                                assert!(!set_ref.meets(gap, 0x100));
+
+                                let was_published = published_ref[index].load(Acquire);
+                                let contains = set_ref.contains(base, LEN);
+                                let meets = set_ref.meets(base + LEN / 2, LEN);
+                                if was_published {
+                                    assert!(contains, "published range {index} missing from contains");
+                                    assert!(meets, "published range {index} missing from meets");
+                                }
+                                if seen[index] {
+                                    assert!(contains, "previously visible range {index} disappeared");
+                                }
+                                if contains {
+                                    seen[index] = true;
+                                    assert!(set_ref.contains(base, 0));
+                                    assert!(set_ref.contains(base + LEN - 1, 0));
+                                    assert!(!set_ref.contains(base + LEN, 0));
+                                    assert!(!set_ref.meets(base - 0x100, 0x100));
+                                }
+                            }
+                            iteration += 1;
+                            if finished && iteration > 2 {
+                                break;
+                            }
+                            if (iteration + reader) % 8 == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                        assert!(seen.iter().all(|&visible| visible));
+                    });
+                }
+
+                for writer in 0..WRITERS {
+                    scope.spawn(move || {
+                        start_ref.wait();
+                        for index in (writer..TOTAL).step_by(WRITERS) {
+                            let base = (index + 1) * STRIDE;
+                            assert!(set_ref.add(base, LEN));
+                            assert!(!set_ref.add(base + 0x100, 0x200));
+                            published_ref[index].store(true, Release);
+                        }
+                        if writers_done_ref.fetch_add(1, Release) + 1 == WRITERS {
+                            done_ref.store(true, Release);
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(set.count.load(Acquire), TOTAL);
+            for index in 0..TOTAL {
+                let base = (index + 1) * STRIDE;
+                assert!(set.contains(base, LEN));
+                assert!(set.meets(base + LEN - 1, 0x100));
+                assert!(!set.contains(base + LEN, 1));
             }
-        });
-        thread.join().unwrap();
-        for i in 0..128usize {
-            assert!(ranges.contains(0x10000 + i * 0x1000 + 8, 16));
-            assert!(ranges.meets(0x10000 + i * 0x1000 + 0xff, 2));
         }
+    }
+
+    #[test]
+    fn inline_and_overflow_ranges_saturate_without_wrapping() {
+        let set = RangeSet::<2>::new();
+        assert!(set.add(0x1000, 0x100));
+        assert!(set.add(0x3000, 0x100));
+        assert!(set.add(0x5000, 0x100)); // overflow
+        assert!(set.contains(0x1000, 0x100));
+        assert!(set.meets(0x30ff, 2));
+        assert!(set.contains(0x5000, 0x100));
+        assert!(!set.meets(0x5100, 1));
+
+        assert!(set.add(usize::MAX - 0xFF, 0x100));
+        assert!(set.contains(usize::MAX - 0xFF, 0xFF));
+        assert!(!set.contains(usize::MAX - 0x100, 0x100));
     }
 }
