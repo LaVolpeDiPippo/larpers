@@ -980,6 +980,112 @@ pub fn wait_until_all_made() {
     );
 }
 
+/// Makes the pipeline catalog from an earlier title run without mapping or starting the title.
+///
+/// This is the same queue and PSO creation path used at the title's menu,
+/// but it deliberately does not start the overlay/progress thread: there is
+/// no title window and no input to hold. The process exits after the blobs
+/// have reached disk, releasing the temporary shader translations and PSOs.
+pub(crate) fn preload_recorded() -> Result<(), String> {
+    let began = Instant::now();
+    let list = super::created::list();
+    if list.is_empty() {
+        return Err(
+            "No recorded pipeline catalog was found. Start the game normally once and let it reach the menu/world so LARP can save created-pipelines.bin, then close it and run preload again.".to_owned(),
+        );
+    }
+    let bytes = super::created::container_bytes();
+    if bytes.is_empty() {
+        return Err(
+            "The pipeline catalog exists, but created-shaders.bin is missing or empty. Run the game normally again so LARP can save the shader containers, then retry.".to_owned(),
+        );
+    }
+
+    HOLD.store(true, Ordering::Relaxed);
+    LISTED_QUEUED.store(false, Ordering::Relaxed);
+    let mut stored = super::created::ListedShaders::new(&bytes);
+    let with_variant = super::created::quads();
+    let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+    for listed in &list {
+        let shaders: Option<Vec<Arc<Shader>>> = listed
+            .shaders
+            .iter()
+            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .collect();
+        let Some(shaders) = shaders else {
+            without_shader += 1;
+            continue;
+        };
+        let p = shared(Pending::new(shaders, listed.graphics()));
+        queue(&p);
+        queued += 1;
+        if p.graphics.is_some() && with_variant.contains(p.key()) {
+            queue(&shared(Pending::quad_of(&p)));
+            variants += 1;
+        }
+    }
+    LISTED_QUEUED.store(true, Ordering::Relaxed);
+
+    if queued == 0 {
+        HOLD.store(false, Ordering::Relaxed);
+        return Err(
+            "The pipeline catalog was read, but none of its records had all required shader containers. Rebuild the catalog with a normal game run.".to_owned(),
+        );
+    }
+
+    tracing::info!(
+        listed = list.len(),
+        queued,
+        quad_mask_variants = variants,
+        without_a_stored_shader = without_shader,
+        ms = began.elapsed().as_millis() as u64,
+        "offline preload: recorded pipelines queued; the game executable was not loaded"
+    );
+
+    let waiting = WAITING.load(Ordering::Relaxed);
+    let compile_started = Instant::now();
+    while WAITING.load(Ordering::Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    HOLD.store(false, Ordering::Relaxed);
+    tracing::info!(
+        queued_at_start = waiting,
+        ms = compile_started.elapsed().as_millis() as u64,
+        "offline preload: all recorded pipelines processed"
+    );
+
+    // Each newly made PSO hands its driver blob to the separate writer.
+    // Wait for that writer before this short-lived process exits.
+    let flush_limit = Duration::from_secs(
+        std::env::var("LARP_PRELOAD_FLUSH_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PRELOAD_FLUSH_S),
+    );
+    let flush_started = Instant::now();
+    while !flushed(super::blobs::queued_writes(), flush_started.elapsed(), flush_limit) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let not_written = super::blobs::queued_writes();
+    tracing::info!(
+        blobs_not_written = not_written,
+        ms = flush_started.elapsed().as_millis() as u64,
+        "offline preload: pipeline blob writer finished"
+    );
+
+    if without_shader > 0 {
+        return Err(format!(
+            "{without_shader} recorded pipelines referred to shader containers that are missing from created-shaders.bin. The available pipelines were processed, but the catalog needs rebuilding with a normal game run."
+        ));
+    }
+    if not_written > 0 {
+        return Err(format!(
+            "{not_written} pipeline blobs were still waiting to be written after {flush_limit:?}. Increase LARP_PRELOAD_FLUSH_S and run preload again."
+        ));
+    }
+    Ok(())
+}
+
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
