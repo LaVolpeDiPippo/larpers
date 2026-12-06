@@ -189,3 +189,24 @@ impl Lower<'_> {
         self.s.m.select(c, within, level[0], zero)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Byte, byte};
+
+    #[test]
+    fn byte_classification_covers_all_selector_codes() {
+        for j in 0..4u32 {
+            assert_eq!(byte(j), Byte::Data(false, j));
+            assert_eq!(byte(4 + j), Byte::Data(true, j));
+        }
+        assert_eq!(byte(8), Byte::Sign(false, false));
+        assert_eq!(byte(9), Byte::Sign(false, true));
+        assert_eq!(byte(10), Byte::Sign(true, false));
+        assert_eq!(byte(11), Byte::Sign(true, true));
+        assert_eq!(byte(12), Byte::Zero);
+        for selector in 13..=255u32 {
+            assert_eq!(byte(selector), Byte::Ones);
+        }
+    }
+}
