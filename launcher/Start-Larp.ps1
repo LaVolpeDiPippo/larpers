@@ -139,7 +139,7 @@ Add-PathField 'PipelineDirectory' 'Cache pipeline' $defaultPipelines 145
 Add-PathField 'DataDirectory' 'Dati / salvataggi' $defaultData 188
 Add-PathField 'ShaderReplaceDirectory' 'Shader sostitutivi' $defaultShaders 231
 Add-PathField 'DlssDirectory' 'DLSS (opzionale)' $defaultDlss 274
-Add-PathField 'FsrDirectory' 'FSR (opzionale)' $defaultFsr 317
+Add-PathField 'FsrDirectory' 'AMD FSR SDK 2.4' $defaultFsr 317
 
 $detect = New-Object System.Windows.Forms.Button; $detect.Text='Rileva percorsi'
 $detect.Location=New-Object System.Drawing.Point(22,466); $detect.Size=New-Object System.Drawing.Size(145,32); $detect.FlatStyle='Flat'; $form.Controls.Add($detect)
@@ -194,6 +194,30 @@ function Save-Settings {
     Read-Settings | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:ConfigFile -Encoding UTF8
     $log.AppendText("Configurazione salvata.`r`n")
 }
+function Write-FsrSdkDiagnostics([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $log.AppendText("AMD FSR: percorso SDK non configurato; FSR rimane non disponibile.`r`n")
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        $log.AppendText("AMD FSR: cartella SDK non trovata: $Path`r`n")
+        return
+    }
+    $expected = @(
+        'amd_fidelityfx_loader_dx12.dll',
+        'amd_fidelityfx_upscaler_dx12.dll',
+        'amd_fidelityfx_framegeneration_dx12.dll'
+    )
+    $missing = @()
+    foreach ($file in $expected) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Path $file) -PathType Leaf)) { $missing += $file }
+    }
+    if ($missing.Count -eq 0) {
+        $log.AppendText("AMD FSR: trovati loader, upscaler e frame generation DLL. Controlla il log LARP per verificare le versioni effettivamente offerte.`r`n")
+    } else {
+        $log.AppendText("AMD FSR: cartella incompleta; DLL mancanti: $($missing -join ', '). FSR 4.1.2 / Frame Generation 4.0.2 potrebbero non essere disponibili.`r`n")
+    }
+}
 function Start-Larp([bool]$Preload) {
     try {
         $settings=Read-Settings
@@ -204,6 +228,7 @@ function Start-Larp([bool]$Preload) {
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         }
         Save-Settings
+        if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory }
         $env:LARP_ROOT=$script:Root
         if (-not $Preload -and -not [string]::IsNullOrWhiteSpace($settings.GameDirectory)) { $env:LARP_GAME_DIR=$settings.GameDirectory }
         else { Remove-Item Env:\LARP_GAME_DIR -ErrorAction SilentlyContinue }
