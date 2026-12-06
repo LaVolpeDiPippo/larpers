@@ -417,7 +417,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     let made = p.made.get()?.as_ref()?;
-    if p.graphics.is_some() {
+    if p.graphics.is_some() || p.base.is_some() {
         super::created::note_drawn(&p.key);
     }
     if let Some(base) = &p.base {
