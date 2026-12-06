@@ -265,10 +265,12 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+        let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
+        // Match AMD's SDK sample chain: create descriptor -> D3D12 backend ->
+        // API header version. Link version after backend, not before it.
+        backend.header.next = &mut version.header;
         let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut backend.header },
             flags,
             display: size,
             max_render: render,
