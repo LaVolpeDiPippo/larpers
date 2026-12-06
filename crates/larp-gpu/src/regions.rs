@@ -461,7 +461,7 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
 
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
-    if !ANY_TAKEN.load(Relaxed) {
+    if !ANY_TAKEN.load(Acquire) {
         return false;
     }
     let end = at.saturating_add(len.max(1));
@@ -488,10 +488,12 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     }
     owned.insert(start, (end, Owner::Taken));
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
-    ANY_OWNED.store(true, Relaxed);
-    ANY_TAKEN.store(true, Relaxed);
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
+    // Publish the completed OWNED-map insertion before lock-free readers
+    // use either flag to skip the map lookup.
+    ANY_OWNED.store(true, Release);
+    ANY_TAKEN.store(true, Release);
     true
 }
 
@@ -502,9 +504,13 @@ pub(crate) fn untake(start: usize) -> bool {
     let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
     owned.remove(&start);
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).remove(&start);
-    TAKEN_NOW[0].fetch_sub(1, Relaxed);
+    let left = TAKEN_NOW[0].fetch_sub(1, Relaxed) - 1;
     TAKEN_NOW[1].fetch_sub((end - start) as u64, Relaxed);
-    ANY_OWNED.store(!owned.is_empty(), Relaxed);
+    // Publish map changes before readers use the flags as lock-free fast paths.
+    ANY_OWNED.store(!owned.is_empty(), Release);
+    if left == 0 {
+        ANY_TAKEN.store(false, Release);
+    }
     true
 }
 
