@@ -288,15 +288,15 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     // This is the PC runtime's API header version, not the title's original
-    // Xbox-side version. AMD's SDK sample passes FFX_UPSCALER_VERSION (4.1.2)
-    // for the 2.4 API. Retain the title's version only with older runtimes
-    // that do not offer the 4.1.2 provider.
-    let available_versions = ffx::versions(library, ffx::CREATE_UPSCALE);
-    let header_version = if available_versions.iter().any(|(_, name)| name.contains("4.1.2")) {
-        Some(UPSCALER_VERSION_4_1_2)
-    } else {
-        title_version(desc)
+    // Xbox-side version. The configured AMD runtime is the SDK 2.4 package,
+    // whose sample always passes FFX_UPSCALER_VERSION (4.1.2), even when
+    // hardware causes the effect itself to fall back to FSR 3.1.6. DittoSR
+    // retains the title version because it is a separate, older runtime.
+    let header_version = match library {
+        ffx::Library::Amd => Some(UPSCALER_VERSION_4_1_2),
+        ffx::Library::Ditto => title_version(desc),
     };
+    let available_versions = ffx::versions(library, ffx::CREATE_UPSCALE);
     let mut version_desc = UpscaleVersion {
         header: Header::new(ffx::CREATE_UPSCALE_VERSION),
         version: header_version.unwrap_or(0),
