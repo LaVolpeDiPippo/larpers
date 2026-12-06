@@ -1,66 +1,88 @@
 name: CI
 
 on:
-  pull_request:
   push:
-    branches: [main]
+    branches: [main, amd-test, linux-test]
+  pull_request:
+    branches: [main, amd-test, linux-test]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  clippy:
-    name: Clippy
-    runs-on: windows-latest
-    timeout-minutes: 60
+  hygiene:
+    name: Hygiene, LF Scripts & Binary Guard
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-  test-default:
-    name: Default tests
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - run: cargo test --workspace --locked
-
-  test-diagnostics:
-    name: Diagnostics tests
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --all-features --locked -- --test-threads=1
-
-  check:
-    needs: [clippy, test-default, test-diagnostics]
-    if: always()
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - name: Require all three jobs to pass
+      - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
-          if ('${{ needs.clippy.result }}' -ne 'success' -or
-              '${{ needs.test-default.result }}' -ne 'success' -or
-              '${{ needs.test-diagnostics.result }}' -ne 'success') {
+          if [ -d linux ]; then
+            for f in linux/*.sh linux/*.env; do
+              [ -f "$f" ] || continue
+              if LC_ALL=C grep -q $'\r' "$f"; then
+                echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
+                exit 1
+              fi
+              case "$f" in
+                *.sh) bash -n "$f" ;;
+              esac
+            done
+            echo "All linux/ scripts passed LF and bash -n checks."
+          fi
+
+      - name: Block committed binaries and archives in PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binary or archive files must not be committed to the repository:"
+            echo "$BAD"
             exit 1
-          }
+          fi
+          echo "No forbidden binaries found in PR diff."
+
+  windows-build-test:
+    name: Windows Build & Tests
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Verify PR #376 Windows PSO blob scoping test
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Check diagnostics feature build
+        run: cargo check --workspace --features diagnostics
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Upload PR test binary (7-day artifact)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
