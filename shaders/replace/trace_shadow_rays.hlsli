@@ -43,9 +43,9 @@ float4 table_cbv(uint e, uint row)
     ByteAddressBuffer b = ResourceDescriptorHeap[min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT)];
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
-// view from the heap, except where the sum passes 2^32, as the translation does.
+// The byte shifts (0, 4, 8 or 12) by which a raw view at each host view heap slot begins before the
+// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1), or SHIFT_STRUCTURE (0x80) for an RT
+// structure descriptor. Raw byte offsets add the shift; RT slots are first checked by shows_structure.
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 // Whether view heap slot `slot` (a light record's) shows a host ray-tracing structure: one of the title's
