@@ -271,9 +271,9 @@ impl Context {
         // the analytical 3.1.x implementation on systems that expose both.
         let ml = (library == ffx::Library::Amd).then(|| offered.iter().find(|(_, name)| name == "4.0.2").map(|(id, name)| (*id, name.clone()))).flatten();
         let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
-        let mut override_version = ml.map(|(id, _)| ffx::OverrideVersion {
+        let mut override_version = ml.as_ref().map(|(id, _)| ffx::OverrideVersion {
             header: Header::new(ffx::OVERRIDE_VERSION),
-            version_id: id,
+            version_id: *id,
         });
         // AMD's SDK sample chain: create descriptor -> D3D12 backend ->
         // API header version -> optional provider override.
