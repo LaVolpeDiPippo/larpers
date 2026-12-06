@@ -44,26 +44,6 @@ use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
 
-/// Matches both bundled provider names ("4.0.2") and driver-provided
-/// names ("4.0.2 *") without accidentally accepting a later patch version.
-fn version_name_matches(name: &str, wanted: &str) -> bool {
-    name.trim().trim_end_matches('*').trim() == wanted
-}
-
-#[cfg(test)]
-mod version_name_tests {
-    use super::version_name_matches;
-
-    #[test]
-    fn driver_provided_version_suffix_is_accepted() {
-        assert!(version_name_matches("4.0.2", "4.0.2"));
-        assert!(version_name_matches("4.0.2 *", "4.0.2"));
-        assert!(version_name_matches(" 4.0.2* ", "4.0.2"));
-        assert!(!version_name_matches("4.0.20", "4.0.2"));
-        assert!(!version_name_matches("3.1.6", "4.0.2"));
-    }
-}
-
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
@@ -96,6 +76,47 @@ struct CreateDesc {
 struct CreateVersion {
     header: Header,
     version: u32,
+}
+
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// Pins the AMD FSR frame-generation provider. Under AMD's swap-chain proxy,
+/// 3.1 is the tested default because 4.0 caused device removal on an RX 9070 XT.
+/// Without the proxy, leave the runtime's newest-version choice unchanged.
+fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    if library != ffx::Library::Amd {
+        return None;
+    }
+    PINNED.get_or_init(|| {
+        let asked = std::env::var("LARP_FSR_FG_VERSION")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))
+            .unwrap_or_else(|| if proxy_asked() { "3.1".to_owned() } else { String::new() });
+        if asked.is_empty() {
+            return None;
+        }
+        let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+        let found = offered.iter().find(|(_, name)| name.contains(&asked)).cloned();
+        match &found {
+            Some((_, name)) => tracing::info!(
+                asked,
+                version = %name,
+                "FSR frame generation: provider pinned by LARP_FSR_FG_VERSION"
+            ),
+            None => tracing::warn!(
+                asked,
+                offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+                "FSR frame generation: requested provider is not offered; runtime default will be used"
+            ),
+        }
+        found
+    }).clone()
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -274,7 +295,9 @@ pub(crate) fn wrap(
     let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
     let preferred = match &wanted {
         Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
-        None => offered.iter().find(|(_, name)| name.starts_with('4')),
+        // FSR swap-chain 4.0 caused device removal on an RX 9070 XT;
+        // the upstream 4.5 source uses the tested 3.1 family by default.
+        None => offered.iter().find(|(_, name)| name.starts_with('3')),
     };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
@@ -573,44 +596,44 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        let mut backend = ffx::backend().ok_or("no host device")?;
-        let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
-        // Prefer ML Frame Generation 4.0.2 explicitly when the runtime
-        // exposes it. AMD marks driver-provided versions with a trailing
-        // asterisk (for example "4.0.2 *"), so compare the base version.
-        let ml = (library == ffx::Library::Amd)
-            .then(|| offered.iter().find(|(_, name)| version_name_matches(name, "4.0.2")).map(|(id, name)| (*id, name.clone())))
-            .flatten();
-        let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
-        let mut override_version = ml.as_ref().map(|(id, _)| ffx::OverrideVersion {
-            header: Header::new(ffx::OVERRIDE_VERSION),
-            version_id: *id,
-        });
-        // FSR's documented chain puts the frame-generation API version
-        // directly after the create descriptor: create -> version -> D3D12
-        // backend -> optional provider override.
-        if let Some(override_version) = override_version.as_mut() {
-            backend.header.next = &mut override_version.header;
-            tracing::info!(version = "4.0.2", id = format_args!("{:#x}", override_version.version_id),
-                "FSR frame generation: explicitly selecting the ML provider");
-        } else {
-            tracing::warn!(
-                offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
-                "FSR frame generation: ML provider 4.0.2 is not exposed; the runtime default will be used"
-            );
-        }
-        version.header.next = &mut backend.header;
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
+        // Make a fresh ABI chain for each attempt. The API header stays on
+        // FFX 4.0.2; the override selects the implementation provider version.
+        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+            let mut backend = ffx::backend().ok_or("no host device")?;
+            let mut over = OverrideVersion {
+                header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
+                id: pin.unwrap_or(0),
+            };
+            let after: *mut Header = if pin.is_some() {
+                &mut over.header
+            } else {
+                &mut backend.header
+            };
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: all chained descriptions live through the call.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            Ok((result, handle))
         };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        let pinned = pinned_version(library);
+        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        if pinned.is_some() && (result != OK || handle.is_null()) {
+            tracing::warn!(
+                result,
+                "FSR frame generation: pinned provider was refused; retrying with the runtime default"
+            );
+            (result, handle) = create(None)?;
+        }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
@@ -619,13 +642,6 @@ impl Context {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
-        if ml.is_some() && !version_name_matches(&provider, "4.0.2") {
-            // Do not silently report an ML context if the runtime ignored
-            // the override. Destroy the context before returning the error.
-            // SAFETY: this context was just created by this runtime.
-            let _ = unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
-            return Err(format!("the runtime exposed FSR Frame Generation 4.0.2 but bound provider {provider:?}"));
-        }
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
