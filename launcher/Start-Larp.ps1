@@ -68,10 +68,27 @@ $dataDefault = Join-Path $env:LOCALAPPDATA 'larp\data'
 $defaultCache = Get-Setting $config 'CacheDirectory' $cacheDefault
 $defaultData = Get-Setting $config 'DataDirectory' $dataDefault
 $defaultPipelines = Get-Setting $config 'PipelineDirectory' (Join-Path $defaultCache 'pipelines')
-$defaultShaders = Get-Setting $config 'ShaderReplaceDirectory' (Join-Path $script:Root 'bin\shader-replace')
-$defaultDlss = Get-Setting $config 'DlssDirectory' (Join-Path $script:Root 'bin\dlss')
-$defaultFsr = Get-Setting $config 'FsrDirectory' (Join-Path $script:Root 'bin\fsr')
-foreach ($name in @('defaultShaders','defaultDlss','defaultFsr')) { if (-not (Test-Path -LiteralPath (Get-Variable $name -ValueOnly) -PathType Container)) { Set-Variable -Name $name -Value '' } }
+function Find-ExistingDirectory([string]$Saved,[string[]]$Candidates) {
+    if (-not [string]::IsNullOrWhiteSpace($Saved) -and (Test-Path -LiteralPath $Saved -PathType Container)) {
+        return (Resolve-Path -LiteralPath $Saved).Path
+    }
+    foreach ($candidate in $Candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate -PathType Container)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return ''
+}
+$binaryDirectory = if (-not [string]::IsNullOrWhiteSpace($defaultExe)) { Split-Path -Parent $defaultExe } else { Join-Path $script:Root 'bin' }
+$defaultShaders = Find-ExistingDirectory (Get-Setting $config 'ShaderReplaceDirectory' '') @(
+    (Join-Path $binaryDirectory 'shader-replace'),
+    (Join-Path $script:Root 'bin\shader-replace'),
+    (Join-Path $script:Root 'target\shader-replace'),
+    (Join-Path $script:Root 'shader-replace'))
+$defaultDlss = Find-ExistingDirectory (Get-Setting $config 'DlssDirectory' '') @(
+    (Join-Path $binaryDirectory 'dlss'), (Join-Path $script:Root 'bin\dlss'), (Join-Path $script:Root 'dlss'))
+$defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
+    (Join-Path $binaryDirectory 'fsr'), (Join-Path $script:Root 'bin\fsr'), (Join-Path $script:Root 'fsr'))
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
