@@ -213,7 +213,7 @@ fn chosen() -> Generator {
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+        _ if can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
 }
