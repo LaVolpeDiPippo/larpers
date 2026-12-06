@@ -2268,6 +2268,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let fingerprint = "8899aabbccddeeff";
+        let strike = strike_line(key, fingerprint, "[\"aa\", \"bb\"]");
+        // A strike alone quarantines nothing, for this reader and older ones.
+        assert!(parse_bad_keys(&strike, fingerprint).is_empty());
+        assert!(has_strike(&strike, key, fingerprint));
+        // Another fingerprint or key: not the same strike.
+        assert!(!has_strike(&strike, key, "0011223344556677"));
+        assert!(!has_strike(&strike, "ffffffffffffffffffffffffffffffff", fingerprint));
+        // The second crash's entry, with the strike before it, lists the key.
+        let both = format!(
+            "{strike}\n{}\n",
+            format_bad_entry(key, fingerprint, "ended the compiler in two runs")
+        );
+        assert_eq!(parse_bad_keys(&both, fingerprint), HashSet::from([key.to_owned()]));
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
