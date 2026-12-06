@@ -24,7 +24,7 @@ mod look;
 mod menu;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
@@ -94,6 +94,9 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
+                "default (0)".to_owned()
+            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -114,6 +117,9 @@ impl Opt {
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
+            }
+            None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
+                format!("{} (0)", larp_core::i18n::text("menu.value.default"))
             }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
@@ -165,6 +171,38 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Opt-in to keeping the title's TAA pass when a PC upscaler is active.
+/// By default it is bypassed to avoid a second temporal filter after DLSS/FSR.
+fn keep_game_taa() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|value| {
+            let value = value.trim();
+            value == "1"
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("on")
+                || value.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+/// Resolves the title's TAA setting. An explicit setting always wins;
+/// only the implicit title default is disabled for an external upscaler.
+fn effective_block_value(
+    key: &str,
+    explicit: Option<f64>,
+    external_upscaler_active: bool,
+    keep_taa: bool,
+) -> Option<f64> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if key == "taa" && external_upscaler_active && !keep_taa {
+        return Some(0.0);
+    }
+    None
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -832,6 +870,8 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -844,7 +884,7 @@ pub unsafe fn applying(block: *mut u8) {
             // a faster clock than the 60 Hz interval it normally requests.
             larp_gpu::frame::setting_rate(written.unwrap_or(was) as u32);
         }
-        match written {
+        match effective_block_value(o.def.key, written, external_upscaler, keep_taa) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -940,13 +980,21 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let external_upscaler = larp_gpu::dlss::external_active();
+    let keep_taa = keep_game_taa();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) = effective_block_value(
+                o.def.key,
+                pick.map(|i| o.def.choices[i].value),
+                external_upscaler,
+                keep_taa,
+            )
+            .or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -987,4 +1035,20 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+
+#[cfg(test)]
+mod taa_tests {
+    use super::effective_block_value;
+
+    #[test]
+    fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
+        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
+        assert_eq!(effective_block_value("taa", None, false, false), None);
+        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
+        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
+        assert_eq!(effective_block_value("taa", None, true, true), None);
+        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
 }
