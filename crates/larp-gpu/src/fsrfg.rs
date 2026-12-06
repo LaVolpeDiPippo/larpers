@@ -265,10 +265,29 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
+        let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+        // Prefer ML Frame Generation 4.0.2 explicitly when the runtime
+        // exposes it. Relying on the provider's default can silently select
+        // the analytical 3.1.x implementation on systems that expose both.
+        let ml = offered.iter().find(|(_, name)| name == "4.0.2").copied();
         let mut version = CreateVersion { header: Header::new(ffx::CREATE_FRAMEGENERATION_VERSION), version: HEADERS_VERSION };
-        // Match AMD's SDK sample chain: create descriptor -> D3D12 backend ->
-        // API header version. Link version after backend, not before it.
+        let mut override_version = ml.map(|(id, _)| ffx::OverrideVersion {
+            header: Header::new(ffx::OVERRIDE_VERSION),
+            version_id: id,
+        });
+        // AMD's SDK sample chain: create descriptor -> D3D12 backend ->
+        // API header version -> optional provider override.
         backend.header.next = &mut version.header;
+        if let Some(override_version) = override_version.as_mut() {
+            version.header.next = &mut override_version.header;
+            tracing::info!(version = "4.0.2", id = format_args!("{:#x}", override_version.version_id),
+                "FSR frame generation: explicitly selecting the ML provider");
+        } else {
+            tracing::warn!(
+                offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+                "FSR frame generation: ML provider 4.0.2 is not exposed; the runtime default will be used"
+            );
+        }
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut backend.header },
             flags,
@@ -288,6 +307,13 @@ impl Context {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
+        if ml.is_some() && provider != "4.0.2" {
+            // Do not silently report an ML context if the runtime ignored
+            // the override. Destroy the context before returning the error.
+            // SAFETY: this context was just created by this runtime.
+            let _ = unsafe { (api.destroy)(&mut handle, std::ptr::null()) };
+            return Err(format!("the runtime exposed FSR Frame Generation 4.0.2 but bound provider {provider:?}"));
+        }
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
@@ -341,8 +367,11 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
+            // The title reports a zero view-space conversion factor.
+            // The ML 4.0.2 provider requires a usable scale; 1.0 is the
+            // SDK's documented neutral value (and the value used by
+            // independent integrations when the engine reports zero).
+            meters: 1.0,
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
