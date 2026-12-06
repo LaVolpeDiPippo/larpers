@@ -1380,19 +1380,25 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads};
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+    const C: u64 = 0x59b1_ba49_4f18_c894;
+    const OTHER: u64 = 0x0123_4567_89ab_cdef;
 
     #[test]
-    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
+    fn unset_takes_only_crash_proven_programs_on_an_amd_host() {
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
-            assert!(asked.takes(true, A));
-            assert!(!asked.takes(false, A));
+            for hash in [A, B, C] {
+                assert!(asked.takes(true, hash));
+                assert!(!asked.takes(false, hash));
+            }
+            assert!(!asked.takes(true, OTHER));
         }
+        assert_eq!(DEFAULT_NO_LIVE_QUADS, [B, C, A]);
     }
 
     #[test]
@@ -1406,6 +1412,7 @@ mod no_live_quads_tests {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
             assert!(asked.takes(true, A) && asked.takes(false, A));
+            assert!(asked.takes(true, OTHER) && asked.takes(false, OTHER));
         }
     }
 
@@ -1416,6 +1423,7 @@ mod no_live_quads_tests {
         for amd in [false, true] {
             assert!(asked.takes(amd, A) && asked.takes(amd, B));
             assert!(!asked.takes(amd, A + 1));
+            assert!(!asked.takes(amd, C));
         }
     }
 
@@ -1426,31 +1434,28 @@ mod no_live_quads_tests {
         }
     }
 
-    /// The cache's key holds the switch only where it takes a program, and one spelling of
-    /// each choice: a host or run it changes nothing for keeps the translations it has, and
-    /// one it changes something for is never served the other form's.
+    /// The cache's key holds the switch only where it takes a program.
     #[test]
     fn the_cache_key_differs_exactly_where_the_translations_do() {
         let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
-        // As before the switch: another vendor's host with it unset or off, an AMD host with it off.
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is `all`, and is keyed as `all` asked for is.
-        assert_eq!(key(None, true).as_deref(), Some("all"));
-        assert_eq!(key(Some("ALL"), false), key(None, true));
-        assert_eq!(key(Some("1"), true), key(None, true));
-        // A list is keyed by its programs, however it is written.
+        let default = Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a");
+        assert_eq!(key(None, true).as_deref(), default);
+        assert_eq!(key(Some("junk"), true).as_deref(), default);
+        assert_eq!(key(Some("default"), true), key(None, true));
+        assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
+        assert_eq!(key(Some("1"), true), key(Some("all"), false));
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
         assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
-        assert_ne!(list, key(Some("all"), true));
+        assert_ne!(list, key(None, true));
         assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
-        // What is keyed takes programs, and what is not keyed takes none.
         for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
             for amd in [false, true] {
                 let asked = parse_no_live_quads(value);
-                let takes_some = asked.takes(amd, A) || asked.takes(amd, B);
+                let takes_some = [A, B, C, OTHER].into_iter().any(|hash| asked.takes(amd, hash));
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
