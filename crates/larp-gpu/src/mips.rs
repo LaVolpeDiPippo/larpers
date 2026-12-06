@@ -1686,6 +1686,15 @@ impl Store {
         }
         let frame = crate::frame::current();
         if self.looked == frame {
+            // Enforce an explicit cap on every keep, not just the first one
+            // in a frame: a frame can release many textures after this check.
+            if let Some(cap) = kept_cap() {
+                while self.kept_bytes > cap {
+                    if self.drop_oldest(frame).is_none() {
+                        break;
+                    }
+                }
+            }
             return;
         }
         self.looked = frame;
