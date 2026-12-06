@@ -227,15 +227,12 @@ struct WaitForPresents {
     header: Header,
 }
 
-/// AMD's swap-chain path is enabled unless explicitly disabled. Set
-/// LARP_FSR_FG_PROXY=0 to use the layer's internal presenter instead.
+/// AMD's presentation path is opt-in while it is being validated. The
+/// launcher exposes this as a checked-by-default option; direct CLI runs
+/// require LARP_FSR_FG_PROXY=1 explicitly.
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        std::env::var("LARP_FSR_FG_PROXY").map_or(true, |v| {
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
+    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// FidelityFX's wrapper context, retained while AMD owns the swap chain.
@@ -274,7 +271,11 @@ pub(crate) fn wrap(
     drop(swap_chain);
 
     let offered = ffx::versions(library, ffx::CREATE_FGSWAPCHAIN_WRAP_DX12);
-    let preferred = offered.iter().find(|(_, name)| name.starts_with('4'));
+    let wanted = std::env::var("LARP_FSR_SWAPCHAIN_VERSION").ok().filter(|v| !v.trim().is_empty());
+    let preferred = match &wanted {
+        Some(version) => offered.iter().find(|(_, name)| name.contains(version.trim())),
+        None => offered.iter().find(|(_, name)| name.starts_with('4')),
+    };
     tracing::info!(
         offered = ?offered.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
         selected = preferred.map_or("runtime default", |(_, name)| name.as_str()),
