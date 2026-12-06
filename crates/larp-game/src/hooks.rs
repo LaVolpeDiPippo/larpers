@@ -1174,6 +1174,18 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's range allocator and its non-atomic slot-ensure race:
+/// two workers can otherwise allocate/link the same range node at once.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(owner, size, slot) -> u64`.
+    pub slot_ensure: Function,
+    /// The allocator's recursive lock token and its enter/leave functions.
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1207,6 +1219,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1640,6 +1653,17 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        lock: 0x76B_8E70,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
