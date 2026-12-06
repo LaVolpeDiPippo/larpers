@@ -272,7 +272,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -460,7 +460,7 @@ impl Drop for Ended {
         drop(framed);
         // A running submission may still read them.
         for resource in resources {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -504,8 +504,20 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         }
         ready
     };
-    drop(ready);
+    let_go(ready);
 }
+
+/// Releases large bursts on the reaper thread instead of on a recording or
+/// submit thread. Small batches retain the previous immediate-drop behavior.
+fn let_go(ready: Vec<Ended>) {
+    if ready.len() >= REAPED_FROM {
+        crate::host::reap_now(0, ready);
+    } else {
+        drop(ready);
+    }
+}
+
+const REAPED_FROM: usize = 32;
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
@@ -550,7 +562,7 @@ impl Live {
             order.ready()
         };
         self.0 = 0;
-        drop(ready);
+        let_go(ready);
     }
 }
 
