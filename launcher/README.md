@@ -39,6 +39,8 @@ For the game folder, it checks the saved path, the legacy `game-dir.txt`, common
 - Replacement shaders (`LARP_SHADER_REPLACE`).
 - Optional DLSS and FSR runtime folders (`LARP_DLSS_PATH`, `LARP_FSR_PATH`).
 
+Shader replacements are searched beside the selected executable first, then in the package's `bin\shader-replace`, the source build output `target\shader-replace`, and the repository root. DLSS and FSR are searched beside the executable and in `bin\dlss` / `bin\fsr`.
+
 The default cache and data folders are `%LOCALAPPDATA%\larp\cache` and `%LOCALAPPDATA%\larp\data`. Pipeline files default to `%LOCALAPPDATA%\larp\cache\pipelines`. They are kept outside the source tree.
 
 ## Actions
