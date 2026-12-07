@@ -202,6 +202,28 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
+/// Alt+Enter switched the visible mode: keep that mode in the menu's
+/// file, unless a higher-priority environment or command-line option fixes it.
+pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
+    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
+        return;
+    };
+    if fixed(i) {
+        return;
+    }
+    let option = &STARTS[i];
+    let wanted = if borderless { "borderless" } else { "windowed" };
+    let to = option.values.iter().position(|(value, _)| *value == wanted).unwrap_or(0);
+    if current(s, i) == to {
+        return;
+    }
+    menu::set_value(s, option.key, (to != 0).then_some(option.values[to].0));
+    println!(
+        "settings       Alt+Enter: display_mode -> {} (kept for the next start)",
+        name(option.values[to].1)
+    );
+}
+
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
     ("upscaler_mode", "ultra performance"),
     ("texture_detail", "2 levels down"),
@@ -423,6 +445,41 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    #[test]
+    fn alt_enter_keeps_the_resulting_display_mode_for_the_next_start() {
+        let index = STARTS.iter().position(|o| o.key == "display_mode").expect("display mode");
+        if fixed(index) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("larp-alt-enter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let mut state = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let kept = |s: &State| menu::value(s, "display_mode");
+        alt_enter_switched(&mut state, true);
+        let after_borderless = kept(&state);
+        let saved_borderless = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut state, true);
+        let after_repeat = kept(&state);
+        alt_enter_switched(&mut state, false);
+        let after_windowed = kept(&state);
+        let saved_windowed = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(after_borderless.as_deref(), Some("borderless"));
+        assert!(saved_borderless.contains("display_mode = borderless"));
+        assert_eq!(after_repeat.as_deref(), Some("borderless"));
+        assert_eq!(after_windowed, None);
+        assert!(!saved_windowed.contains("display_mode"));
     }
 
     #[test]
