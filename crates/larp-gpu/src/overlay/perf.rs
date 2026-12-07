@@ -76,6 +76,50 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
 
 pub(crate) use sampler::frame;
 
+/// Frame times (ms) for the 1% low, 0.1% low and longest frame.
+/// Both low metrics use the mean duration of the slowest fraction.
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = times.len();
+    if count < 100 {
+        return None;
+    }
+    let mut samples: Vec<_> = times.collect();
+    let one = count.div_ceil(100);
+    let tenth = count.div_ceil(1000);
+    let descending = |a: &f32, b: &f32| b.total_cmp(a);
+    samples.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut samples[..one];
+    tail.sort_unstable_by(descending);
+    Some([
+        tail.iter().sum::<f32>() / one as f32,
+        tail[..tenth].iter().sum::<f32>() / tenth as f32,
+        tail[0],
+    ])
+}
+
+#[cfg(test)]
+mod frame_lows_tests {
+    use super::frame_lows;
+
+    #[test]
+    fn frame_lows_match_the_sorted_slow_tail_across_cutoffs_and_ties() {
+        for count in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+            let mut times: Vec<_> = (0..count).map(|i| (i * 37 % 53 + 5) as f32).collect();
+            let got = frame_lows(times.iter().copied());
+            if count < 100 {
+                assert_eq!(got, None);
+                continue;
+            }
+            times.sort_by(|a, b| b.total_cmp(a));
+            let mean = |n: usize| times[..n].iter().sum::<f32>() / n as f32;
+            assert_eq!(
+                got,
+                Some([mean(count.div_ceil(100)), mean(count.div_ceil(1000)), times[0]])
+            );
+        }
+    }
+}
+
 mod sampler {
     use std::collections::VecDeque;
     use std::sync::{Mutex, MutexGuard};
@@ -95,8 +139,6 @@ mod sampler {
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The lows have a figure from this many frames on.
-    const LOWS_LEAST: usize = 100;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -348,19 +390,12 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+            // The last minute's slowest hundredth and thousandth, with
+            // the same mean-tail definition and cutoffs as the F9 figures.
+            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
