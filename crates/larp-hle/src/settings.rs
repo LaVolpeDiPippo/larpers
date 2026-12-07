@@ -408,7 +408,7 @@ fn menu_path(settings: &Path) -> PathBuf {
 /// invalid bytes replaced. PowerShell 5's redirection and Out-File write
 /// UTF-16LE by default, so strict read_to_string would otherwise ignore the
 /// whole file and later save defaults over it.
-fn decode_settings(bytes: &[u8]) -> String {
+pub(crate) fn decode_settings(bytes: &[u8]) -> String {
     let decode_utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let mut words = rest.chunks_exact(2);
         let text: String = char::decode_utf16(words.by_ref().map(|pair| word([pair[0], pair[1]])))
