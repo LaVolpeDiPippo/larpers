@@ -36,8 +36,9 @@
 //! so the same description is passed with the first's type, and the camera's
 //! axes after them are not read.
 
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
@@ -363,18 +364,35 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     unsafe { (api.dispatch)(&mut handle, params) }
 }
 
-/// UI planes to draw over every AMD-presented picture, real and generated.
-#[derive(Clone)]
+/// A frame's UI planes, copied before submission and kept apart from
+/// later frames: AMD's presentation thread can consume several frames
+/// asynchronously, including generated pictures of an earlier frame.
 pub(crate) struct UiPlanes {
     pub planes: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
 }
 
-static INTERFACE: std::sync::Mutex<Option<UiPlanes>> = std::sync::Mutex::new(None);
+/// The swap chain may still be presenting a few earlier frames while the
+/// title records newer ones. Keep enough frame-keyed UI snapshots for that
+/// queue; never reuse the newest UI image for an older frame.
+const UI_FRAMES_RETAINED: u64 = 8;
+static INTERFACES: std::sync::Mutex<BTreeMap<u64, Arc<UiPlanes>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
-pub(crate) fn set_interface(interface: Option<UiPlanes>) {
-    *INTERFACE.lock().unwrap_or_else(|e| e.into_inner()) = interface;
+fn set_interface(frame: u64, interface: UiPlanes) {
+    let mut held = INTERFACES.lock().unwrap_or_else(|e| e.into_inner());
+    let oldest = frame.saturating_sub(UI_FRAMES_RETAINED);
+    held.retain(|&id, _| id >= oldest && id <= frame);
+    held.insert(frame, Arc::new(interface));
+}
+
+fn interface_for(frame: u64) -> Option<Arc<UiPlanes>> {
+    INTERFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&frame).cloned()
+}
+
+fn clear_interfaces() {
+    INTERFACES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// FidelityFX present-callback description (192 bytes on x64).
@@ -470,7 +488,11 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         )
     }) else { return ffx::ERROR };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    let interface = INTERFACE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // The callback may run after newer title frames have already been
+    // recorded. Match the UI snapshot to AMD's frame ID; falling back to
+    // the most recently written UI would freeze menu transitions or pair a
+    // minimap with the wrong scene frame.
+    let interface = interface_for(p.frame);
     let output_size = [p.output.description.width, p.output.description.height];
     let interface = interface.filter(|i| !i.planes.is_empty() && i.size == output_size);
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -539,7 +561,6 @@ impl Drop for Context {
         if onto != 0 {
             // Stop callbacks before destroying their context, then drain the
             // runtime's presents so none can still name our generation callback.
-            set_interface(None);
             let off = Configure {
                 header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
                 swap_chain: onto as *mut c_void,
@@ -563,6 +584,9 @@ impl Drop for Context {
                 // SAFETY: the swap-chain context lives for the process.
                 unsafe { (api.dispatch)(&mut swap, &wait.header) };
             }
+            // No callback can still be using these snapshots after the
+            // runtime's present queue has drained.
+            clear_interfaces();
             // The runtime has been told to stop callbacks and its pending
             // presents have been drained. The host may count incoming
             // Presents normally again.
@@ -609,6 +633,9 @@ pub(crate) struct Frame<'a> {
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
     pub hudless: Option<&'a ID3D12Resource>,
+    /// Display/UI planes copied for this title frame. The AMD proxy takes
+    /// immutable per-frame snapshots before its asynchronous present path.
+    pub ui_planes: &'a [(ID3D12Resource, DXGI_FORMAT)],
 }
 
 impl Context {
@@ -680,6 +707,43 @@ impl Context {
         Ok(Context { library, handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
     }
 
+    /// Copies the UI planes into resources owned by this frame before
+    /// AMD's asynchronous present callback can outlive the next title frame.
+    fn snapshot_ui(list: &ID3D12GraphicsCommandList, frame: u64, f: &Frame) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        };
+        let mut planes = Vec::with_capacity(f.ui_planes.len());
+        for (source, viewed) in f.ui_planes {
+            // The source is dlssfg's frame-local plane copy in PIXEL_SHADER_RESOURCE.
+            // Make a distinct texture for this AMD frame so a later menu/map
+            // update cannot overwrite pixels still queued for presentation.
+            let mut desc = unsafe { source.GetDesc() };
+            desc.Alignment = 0;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let Some(snapshot) = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) else {
+                tracing::warn!(frame, "FSR frame generation: could not allocate a per-frame UI snapshot");
+                continue;
+            };
+            // SAFETY: this is the open title-frame list; both resources are
+            // live, and the source plane is in its documented rest state.
+            unsafe {
+                list.ResourceBarrier(&[
+                    crate::host::transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    crate::host::transition(&snapshot, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(&snapshot, source);
+                list.ResourceBarrier(&[
+                    crate::host::transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    crate::host::transition(&snapshot, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                ]);
+            }
+            planes.push((snapshot, *viewed));
+        }
+        set_interface(frame, UiPlanes { planes, size: f.size, format: f.format });
+    }
+
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
@@ -689,6 +753,9 @@ impl Context {
         let mut handle = self.handle;
         let onto = self.library == ffx::Library::Amd && proxy();
         let own_flags = if onto { 0 } else { NO_SWAP_CHAIN };
+        if onto {
+            Self::snapshot_ui(list, frame, f);
+        }
         let configure = Configure {
             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
             swap_chain: f.swap_chain,
