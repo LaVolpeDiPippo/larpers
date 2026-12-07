@@ -38,7 +38,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
@@ -263,8 +263,17 @@ pub(crate) fn proxy_asked() -> bool {
 /// FidelityFX's wrapper context, retained while AMD owns the swap chain.
 static SWAP_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether AMD's present callback currently owns the output-frame count.
+/// While true, the callback is the authoritative source for both real and
+/// generated pictures; the incoming title Present is only a submission.
+static CALLBACKS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn proxy() -> bool {
     SWAP_CONTEXT.load(Relaxed) != 0
+}
+
+pub(crate) fn callbacks_active() -> bool {
+    CALLBACKS_ACTIVE.load(Relaxed)
 }
 
 /// Give the layer's swap chain to FidelityFX. AMD releases/replaces the
@@ -450,7 +459,6 @@ fn count_proxy_picture() {
 /// interface over it, preventing the HUD from being interpolated/ghosted.
 unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut c_void) -> u32 {
     use windows::Win32::Graphics::Direct3D12::*;
-    count_proxy_picture();
     let Some(host) = crate::host::host() else { return ffx::ERROR };
     // SAFETY: params and its COM pointers are borrowed for this callback.
     let p = unsafe { &*params };
@@ -494,6 +502,11 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     // pictures through this callback. Count only generated pictures, and
     // only after their output copy/composite was successfully recorded, so
     // the F9 overlay reports the frames this path actually hands to DXGI.
+    // This callback is invoked for both AMD-presented real and generated
+    // pictures. In proxy mode it is the authoritative output count: the
+    // title's incoming Present is not itself an output presentation.
+    count_proxy_picture();
+    crate::overlay::perf::presented();
     if p.generated {
         crate::overlay::perf::generated_presented();
     }
@@ -551,6 +564,10 @@ impl Drop for Context {
                 // SAFETY: the swap-chain context lives for the process.
                 unsafe { (api.dispatch)(&mut swap, &wait.header) };
             }
+            // The runtime has been told to stop callbacks and its pending
+            // presents have been drained. The host may count incoming
+            // Presents normally again.
+            CALLBACKS_ACTIVE.store(false, Relaxed);
         }
         // Every list that named the context has run before the destroy.
         // SAFETY: a context the runtime made.
@@ -697,7 +714,10 @@ impl Context {
         if result != OK {
             return Err(format!("configuring returned FidelityFX {result}"));
         }
-        let prepare = Prepare {
+        if onto {
+            CALLBACKS_ACTIVE.store(true, Relaxed);
+        }
+        let prepare = {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
                 // The first preparation's fields: the start of this one
