@@ -680,6 +680,10 @@ pub(crate) struct Frame<'a> {
     /// Display/UI planes copied for this title frame. The AMD proxy takes
     /// immutable per-frame snapshots before its asynchronous present path.
     pub ui_planes: &'a [(ID3D12Resource, DXGI_FORMAT)],
+    /// The output window's size and format (not necessarily the scene's
+    /// render size/format), matching AMD's output swap-chain buffer.
+    pub ui_size: [u32; 2],
+    pub ui_format: DXGI_FORMAT,
 }
 
 impl Context {
@@ -785,7 +789,7 @@ impl Context {
             }
             planes.push((snapshot, *viewed));
         }
-        set_interface(frame, UiPlanes { planes, size: f.size, format: f.format });
+        set_interface(frame, UiPlanes { planes, size: f.ui_size, format: f.ui_format });
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
