@@ -841,15 +841,19 @@ impl Decoder {
     /// Goes on from what another decoder of the same channels carried
     /// ([`Decoder::carry`]); one of other channels is not taken.
     pub fn resume(&mut self, carry: &Carry) -> bool {
-        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels {
+        if carry.samples.len() != FRAME_SAMPLES / 2 * self.channels
+            || (0..self.channels).any(|c| {
+                let len = usize::from(carry.block_len[c]);
+                !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two()
+            })
+        {
             return false;
         }
+        // Validate every channel before resetting any decoder state: a bad
+        // carry must not destroy the valid state already held by this decoder.
         self.reset();
         for c in 0..self.channels {
             let len = usize::from(carry.block_len[c]);
-            if !(MIN_SUBFRAME..=FRAME_SAMPLES).contains(&len) || !len.is_power_of_two() {
-                return false;
-            }
             self.ch[c].prev_block_len = len;
             for i in 0..FRAME_SAMPLES / 2 {
                 self.ch[c].out[i] = f32::from(carry.samples[i * self.channels + c]) / 32768.0;
@@ -2234,5 +2238,29 @@ mod tests {
             );
             assert!(errors == 0 && snr > 40.0);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod resume_validation_tests {
+    use super::{Carry, Decoder, FRAME_SAMPLES};
+
+    #[test]
+    fn rejects_invalid_block_length_without_resetting_decoder_state() {
+        let mut decoder = Decoder::new(2, 48_000);
+        let valid = Carry {
+            block_len: [128, 256],
+            samples: (0..FRAME_SAMPLES).map(|i| (i as i16).wrapping_mul(17)).collect(),
+        };
+        assert!(decoder.resume(&valid));
+        let before = decoder.carry();
+
+        let invalid = Carry {
+            block_len: [256, 100],
+            samples: vec![4096; FRAME_SAMPLES],
+        };
+        assert!(!decoder.resume(&invalid));
+        assert_eq!(decoder.carry(), before);
     }
 }
