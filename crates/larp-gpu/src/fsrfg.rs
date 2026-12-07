@@ -717,7 +717,7 @@ impl Context {
         if onto {
             CALLBACKS_ACTIVE.store(true, Relaxed);
         }
-        let prepare = {
+        let prepare = Prepare {
             header: Header::new(match self.library {
                 ffx::Library::Amd => ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2,
                 // The first preparation's fields: the start of this one
