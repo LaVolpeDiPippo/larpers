@@ -1085,13 +1085,6 @@ impl Presenting {
                 // real/generated frame, so it must not be baked into the
                 // source picture that the FSR model interpolates.
                 let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
-                if amd_ui {
-                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
-                        planes: pictures.over.clone(),
-                        size,
-                        format,
-                    }));
-                }
                 if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
@@ -1694,6 +1687,7 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             hudless: hudless.as_ref(),
+                            ui_planes: &pictures.over,
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
