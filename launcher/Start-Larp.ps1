@@ -215,7 +215,7 @@ function Read-Settings {
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
-        FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
+        FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked }
 }
 function Save-Settings {
@@ -296,7 +296,7 @@ function Start-Larp([bool]$Preload) {
         if (-not $Preload) {
             $log.AppendText("Frame Generation: controllo dal menu F10; su AMD richiede Upscaler = FSR.`r`n")
         }
-        if (-not $Preload -and $settings.FsrFrameGenerationProxy) {
+        if (-not $Preload -and $settings.FsrExperimentalSwapChain) {
             $env:LARP_FSR_FG_PROXY='1'
         } else {
             Remove-Item Env:\LARP_FSR_FG_PROXY -ErrorAction SilentlyContinue
@@ -434,7 +434,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
-    if ($config.PSObject.Properties['FsrFrameGenerationProxy']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
+    if ($config.PSObject.Properties['FsrExperimentalSwapChain']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
     if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
 }
