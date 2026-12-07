@@ -1038,7 +1038,7 @@ mod tests {
     #[test]
     fn truncated_movie_and_sprite_headers_are_refused() {
         // The movie header's first tag would start past its declared body.
-        let truncated_movie = b"GFX\\x0b\\x09\\x00\\x00\\x00\\x00";
+        let truncated_movie = b"GFX\x0b\x09\x00\x00\x00\x00";
         assert!(Movie::parse(truncated_movie).is_none());
 
         // DEFINE_SPRITE has an ID but no frame count.
