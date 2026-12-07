@@ -434,7 +434,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
-    if ($config.PSObject.Properties['FsrExperimentalSwapChain']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
+    if ($config.PSObject.Properties['FsrExperimentalSwapChain']) { $fsrFgProxy.Checked=[bool]$config.FsrExperimentalSwapChain }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
     if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
 }
