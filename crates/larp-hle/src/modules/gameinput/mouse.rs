@@ -486,7 +486,7 @@ fn normalize_rebind_vk(vk: u8) -> u8 {
     }
 }
 
-fn parse_ini_text(text: &str) -> HashMap<String, String> {
+pub(crate) fn parse_ini_text(text: &str) -> HashMap<String, String> {
     let mut custom = HashMap::new();
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let t = line.split([';', '#']).next().unwrap_or("").trim();
@@ -502,6 +502,37 @@ fn parse_ini_text(text: &str) -> HashMap<String, String> {
         }
     }
     custom
+}
+
+/// Reads a controls file in the same way as the settings file: UTF-16 by
+/// BOM, otherwise UTF-8 with invalid bytes replaced.
+fn read_controls(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| crate::settings::decode_settings(&bytes))
+}
+
+/// The first readable controls file, preserving the exact path used for edits.
+fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<String>) {
+    let mut tried = Vec::new();
+    for path in candidates {
+        tried.push(path.display().to_string());
+        if let Some(text) = read_controls(path) {
+            return (Some((path.clone(), text)), tried);
+        }
+    }
+    (None, tried)
+}
+
+/// Add the folder containing the game's settings.ini as the final search
+/// location, avoiding duplicate folders on Windows (case/slash insensitive).
+fn controls_candidates(mut searched: Vec<PathBuf>, settings: &Path) -> Vec<PathBuf> {
+    if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
+        searched.push(dir.join("controls.ini"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    searched.retain(|p| seen.insert(p.to_string_lossy().replace('/', "\\").to_lowercase()));
+    searched
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
@@ -744,22 +775,20 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        let mut tried: Vec<String> = Vec::new();
-        for path in &candidates {
-            tried.push(path.display().to_string());
-            if let Ok(text) = std::fs::read_to_string(path) {
-                custom = parse_ini_text(&text);
-                raw_text = text;
-                loaded_path = Some(path.clone());
-                tracing::info!(
-                    path = %path.display(),
-                    entries = custom.len(),
-                    "loaded custom controls.ini"
-                );
-                break;
-            }
+        let settings_file = crate::runtime::title().settings_file();
+        let candidates = controls_candidates(candidates, &settings_file);
+        let (found, tried) = first_controls(&candidates);
+        if let Some((path, text)) = found {
+            custom = parse_ini_text(&text);
+            raw_text = text;
+            tracing::info!(
+                path = %path.display(),
+                entries = custom.len(),
+                "loaded custom controls.ini"
+            );
+            loaded_path = Some(path);
         }
-        if custom.is_empty() {
+        if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
                 "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
@@ -2043,5 +2072,44 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+}
+
+
+#[cfg(test)]
+mod controls_path_tests {
+    use super::controls_candidates;
+    use std::path::PathBuf;
+
+    #[test]
+    fn adds_settings_folder_after_existing_locations_and_deduplicates() {
+        let searched = vec![
+            PathBuf::from(r"C:\\Larp\\controls.ini"),
+            PathBuf::from(r"C:\\Larp\\bin\\controls.ini"),
+        ];
+        let settings = PathBuf::from(r"C:\\Users\\Player\\AppData\\Larp\\data\\7952987A\\settings.ini");
+        let found = controls_candidates(searched, &settings);
+        assert_eq!(found.len(), 3);
+        assert_eq!(
+            found[2],
+            PathBuf::from(r"C:\\Users\\Player\\AppData\\Larp\\data\\7952987A\\controls.ini")
+        );
+    }
+
+    #[test]
+    fn same_windows_folder_is_added_only_once() {
+        let searched = vec![PathBuf::from(r"C:/Larp/bin/controls.ini")];
+        let settings = PathBuf::from(r"c:\\larp\\bin\\settings.ini");
+        assert_eq!(controls_candidates(searched, &settings).len(), 1);
+    }
+
+    #[test]
+    fn controls_files_support_utf16_from_powershell() {
+        let utf16 = [
+            0xFF, 0xFE, b'm', 0, b'o', 0, b'v', 0, b'e', 0, b'_', 0,
+            b'u', 0, b'p', 0, b' ', 0, b'=', 0, b' ', 0, b'W', 0, 0, 0,
+        ];
+        let text = crate::settings::decode_settings(&utf16);
+        assert_eq!(super::parse_ini_text(&text).get("move_up").map(String::as_str), Some("W"));
     }
 }
