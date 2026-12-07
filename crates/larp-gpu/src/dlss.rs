@@ -56,10 +56,33 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// `LARP_UPSCALER=off` or `0` leaves the title's own, unhooked.
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+}
+
+fn wanted_for(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        let value = value.trim();
+        !(value.eq_ignore_ascii_case("off") || value == "0")
+    })
+}
+
+#[cfg(test)]
+mod wanted_tests {
+    use super::wanted_for;
+
+    #[test]
+    fn upscaler_off_by_text_or_number_is_unhooked() {
+        assert!(wanted_for(None));
+        for value in ["off", " OFF ", "0", " 0 "] {
+            assert!(!wanted_for(Some(value)), "{value:?}");
+        }
+        for value in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
+            assert!(wanted_for(Some(value)), "{value:?}");
+        }
+    }
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -532,6 +555,16 @@ mod result_tests {
     }
 
     #[test]
+    fn negate_jitter_flag_trims_environment_whitespace() {
+        assert!(super::parse_negate_jitter(Some("negate")));
+        assert!(super::parse_negate_jitter(Some(" negate \r\n")));
+        assert!(!super::parse_negate_jitter(None));
+        assert!(!super::parse_negate_jitter(Some("")));
+        assert!(!super::parse_negate_jitter(Some("on")));
+        assert!(!super::parse_negate_jitter(Some("NEGATE")));
+    }
+
+    #[test]
     fn a_feature_init_result_is_shown_as_the_result_code_it_is() {
         // 0xBAD0000B as NGX gives it, in a signed integer.
         let shown = init_result_text(Some(0xBAD0_000B_u32 as i32));
@@ -542,6 +575,10 @@ mod result_tests {
         assert_eq!(init_result_text(Some(1)), "0x1");
         assert_eq!(init_result_text(None), "not given");
     }
+}
+
+fn parse_negate_jitter(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "negate")
 }
 
 // The core's exports (`nvsdk_ngx.h`; `__cdecl`, the Win64 convention).
@@ -963,7 +1000,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
