@@ -153,9 +153,10 @@ fn what(words: &[&str]) -> Result<What, String> {
 }
 
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
+/// A UTF-8 byte order mark before the first line is skipped.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
@@ -212,12 +213,21 @@ impl Scripted {
                 step.what
             );
             match step.what {
+                // The latest explicit state for a button wins. An earlier
+                // timed release must not undo a later down or press.
                 What::Press(bit, held) => {
                     self.buttons |= bit;
+                    self.releases.retain(|&(_, release_bit)| release_bit != bit);
                     self.releases.push((now + held, bit));
                 }
-                What::Down(bit) => self.buttons |= bit,
-                What::Up(bit) => self.buttons &= !bit,
+                What::Down(bit) => {
+                    self.buttons |= bit;
+                    self.releases.retain(|&(_, release_bit)| release_bit != bit);
+                }
+                What::Up(bit) => {
+                    self.buttons &= !bit;
+                    self.releases.retain(|&(_, release_bit)| release_bit != bit);
+                },
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
             }
@@ -337,5 +347,67 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::warn!(path = %path.display(), line, "input script: refused, none is played: {e}");
             host
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoPad;
+
+    impl Source for NoPad {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            None
+        }
+
+        fn keys(&mut self) -> Vec<super::super::KeyState> {
+            Vec::new()
+        }
+
+        fn rumbler(&self) -> super::super::Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    fn scripted(text: &str) -> Scripted {
+        Scripted {
+            host: Box::new(NoPad),
+            started: Instant::now(),
+            pending: parse(text).unwrap(),
+            buttons: 0,
+            releases: Vec::new(),
+            sticks: [None; 2],
+            triggers: [None; 2],
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_refuse_the_script() {
+        let steps = parse("\u{FEFF}1s press X\r\nf10 down X\r\n").expect("the script is read");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
+        assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
+        assert_eq!(steps[1].when, When::Frame(10));
+        assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
+
+    #[test]
+    fn a_held_button_outlasts_an_earlier_press_of_it() {
+        // A down holds the button until an up: the release left by an earlier
+        // press must not let it go.
+        let mut state = scripted("0s press A 1\n0s down A\n");
+        state.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        state.advance();
+        assert_eq!(state.buttons & A, A);
+
+        // A newer press gets its own hold duration; the old release is removed.
+        let mut state = scripted("0s press B 1\n0s press B 10000\n");
+        state.advance();
+        std::thread::sleep(Duration::from_millis(20));
+        state.advance();
+        assert_eq!(state.buttons & B, B);
     }
 }
