@@ -187,8 +187,12 @@ pub fn run() -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let out_dir = if root.join("logs").is_dir() {
-        root.join("logs")
+    let adjacent_logs = bin_dir.join("logs");
+    let root_logs = root.join("logs");
+    let out_dir = if adjacent_logs.is_dir() {
+        adjacent_logs
+    } else if root_logs.is_dir() {
+        root_logs
     } else {
         root.to_path_buf()
     };
