@@ -99,9 +99,9 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: every logical core; must be positive).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<std::num::NonZeroUsize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -207,7 +207,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,
@@ -289,12 +289,21 @@ fn show_config() -> Result<()> {
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
 pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
+    use anyhow::Context;
+
+    let paths = if paths.is_empty() {
+        vec![
+            larp_core::Config::load()?
+                .game_dir
+                .context("no paths given and LARP_GAME_DIR is not set")?,
+        ]
+    } else {
+        paths
+    };
+    for root in &paths {
+        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
     }
-    let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
+    Ok(paths)
 }
 
 
@@ -334,5 +343,33 @@ mod game_dir_description_tests {
         assert!(
             describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory")
         );
+    }
+}
+
+
+#[cfg(test)]
+mod translate_cli_validation_tests {
+    use super::{Cli, default_paths};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn translate_requires_a_positive_worker_count() {
+        let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
+        assert_eq!(
+            zero.err().unwrap().kind(),
+            clap::error::ErrorKind::ValueValidation
+        );
+        assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+    }
+
+    #[test]
+    fn scan_roots_are_checked_even_when_another_root_exists() {
+        let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let missing = file.join("missing");
+        assert!(default_paths(vec![file.clone()]).is_ok());
+        let error = default_paths(vec![file, missing.clone()]).unwrap_err();
+        assert!(error.to_string().contains(&missing.display().to_string()));
     }
 }
