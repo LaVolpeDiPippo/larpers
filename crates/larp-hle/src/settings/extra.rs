@@ -103,46 +103,33 @@ pub(super) fn name(text: &'static str) -> &'static str {
 /// The `controls.ini` the layer reads: the first of its places that is
 /// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
 fn controls_path() -> PathBuf {
-    let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
-    }
-    let exe = std::env::current_exe().ok();
-    if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {
-        places.push(root.join("controls.ini"));
-        places.push(root.join("data").join("7952987A").join("controls.ini"));
-    }
-    let beside = exe.as_deref().and_then(|e| e.parent()).map(|b| b.join("controls.ini"));
-    places.extend(beside.clone());
-    if let Ok(cwd) = std::env::current_dir() {
-        places.push(cwd.join("controls.ini"));
-    }
-    places.into_iter().find(|p| p.is_file()).or(beside).unwrap_or_else(|| PathBuf::from("controls.ini"))
+    // Use the exact same search result as mouse input, including a controls.ini
+    // beside the game's settings.ini in its configured data folder.
+    crate::modules::gameinput::mouse::controls_path()
 }
 
 fn controls_value(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(controls_path()).ok()?;
-    text.lines().find_map(|l| {
-        let t = l.split([';', '#']).next()?.trim();
-        let (k, v) = t.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
-    })
+    let bytes = std::fs::read(controls_path()).ok()?;
+    let text = crate::settings::decode_settings(&bytes);
+    crate::modules::gameinput::mouse::parse_ini_text(&text)
+        .remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
 fn set_controls_value(key: &str, to: &str) -> std::io::Result<()> {
     let path = controls_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = std::fs::read(&path)
+        .map(|bytes| crate::settings::decode_settings(&bytes))
+        .unwrap_or_default();
     let mut found = false;
     let mut out: Vec<String> = text
         .lines()
         .map(|l| {
             let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            if k.is_some_and(|k| k.eq_ignore_ascii_case(key)) {
+            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
-                format!("{key} = {to}")
+                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                format!("{bom}{key} = {to}")
             } else {
                 l.to_owned()
             }
