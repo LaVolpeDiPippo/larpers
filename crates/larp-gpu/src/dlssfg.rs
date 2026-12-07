@@ -1687,7 +1687,6 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             hudless: hudless.as_ref(),
-                            ui_planes: &pictures.over,
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -1729,6 +1728,7 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: hudless.as_ref(),
+                            ui_planes: &pictures.over,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
