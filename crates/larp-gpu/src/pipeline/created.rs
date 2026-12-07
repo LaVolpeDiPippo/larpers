@@ -507,6 +507,48 @@ impl<'a> ListedShaders<'a> {
 /// session age and a hard cap so driver code cannot grow without bound.
 static DRAWN_KEPT: std::sync::OnceLock<(Vec<(String, u32)>, u32)> = std::sync::OnceLock::new();
 static DRAWN_WRITE: Mutex<bool> = Mutex::new(false);
+/// Keys successfully appended in this process, needed if a later append
+/// fails and the file must be compacted and rewritten from a clean boundary.
+static DRAWN_SESSION: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+
+/// End of the last complete drawn-pipeline record. Only a short trailing hex
+/// key is a torn write; a complete 32-digit key without a newline is valid.
+fn drawn_whole(bytes: &[u8]) -> usize {
+    let start = bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+    let tail = &bytes[start..];
+    let key_end = tail.iter().position(|byte| byte.is_ascii_whitespace()).unwrap_or(tail.len());
+    let key = &tail[..key_end];
+    let partial = !key.is_empty() && key.len() < 32 && key.iter().all(u8::is_ascii_hexdigit);
+    if partial { start } else { bytes.len() }
+}
+
+/// Rebuild the age-limited drawn history plus keys already saved in this
+/// process and the new batch, preserving each earlier session number.
+fn drawn_file_text(
+    kept: &[(String, u32)],
+    already_written: &HashSet<String>,
+    fresh: &[String],
+    session: u32,
+) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut text = String::new();
+    for (key, age) in kept {
+        if seen.insert(key.clone()) {
+            text.push_str(&format!("{key} {age}\n"));
+        }
+    }
+    let mut prior: Vec<_> = already_written.iter().filter(|key| seen.insert((*key).clone())).collect();
+    prior.sort_unstable();
+    for key in prior {
+        text.push_str(&format!("{key} {session}\n"));
+    }
+    for key in fresh {
+        if seen.insert(key.clone()) {
+            text.push_str(&format!("{key} {session}\n"));
+        }
+    }
+    text
+}
 
 fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
     let lines: Vec<(&str, Option<u32>)> = text
@@ -536,9 +578,11 @@ fn drawn_list(text: &str, cap: usize, age: u32) -> (Vec<(String, u32)>, u32) {
 
 fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
     DRAWN_KEPT.get_or_init(|| {
-        let text = super::blobs::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
+        let bytes = super::blobs::dir()
+            .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
             .unwrap_or_default();
+        let whole = drawn_whole(&bytes);
+        let text = String::from_utf8_lossy(&bytes[..whole]);
         drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
     })
 }
@@ -563,22 +607,35 @@ fn save_drawn(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let (kept, session) = drawn_kept();
-    let fresh_lines: String = fresh.iter().map(|key| format!("{key} {session}\n")).collect();
     let mut written = DRAWN_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut already_written = DRAWN_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let known: HashSet<&str> = kept
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .chain(already_written.iter().map(String::as_str))
+        .collect();
+    let new: Vec<String> = fresh.into_iter().filter(|key| !known.contains(key.as_str())).collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    let fresh_lines: String = new.iter().map(|key| format!("{key} {session}\n")).collect();
     let result = if *written {
-        OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE))
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(DRAWN_FILE))
             .and_then(|mut file| file.write_all(fresh_lines.as_bytes()))
     } else {
-        let mut text: String = kept.iter().map(|(key, session)| format!("{key} {session}\n")).collect();
-        text.push_str(&fresh_lines);
+        let text = drawn_file_text(kept, &already_written, &new, session);
         let temp = dir.join(format!("{DRAWN_FILE}.new"));
         std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, dir.join(DRAWN_FILE)))
     };
     match result {
         Ok(()) => {
+            already_written.extend(new.iter().cloned());
             *written = true;
             tracing::info!(
-                new = fresh.len(),
+                new = new.len(),
                 kept_from_earlier_sessions = kept.len(),
                 session,
                 "pipelines: previously drawn graphics pipelines recorded for the next run"
@@ -586,8 +643,12 @@ fn save_drawn(dir: &Path) -> io::Result<()> {
             Ok(())
         }
         Err(error) => {
+            // An append may have written only a prefix. Force the next attempt
+            // to atomically rewrite the age-limited history and all successful
+            // writes from this process, rather than appending behind the tail.
+            *written = false;
             if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                noted.fresh_drawn.extend(fresh);
+                noted.fresh_drawn.extend(new);
             }
             Err(error)
         }
@@ -956,5 +1017,40 @@ mod tests {
             assert_eq!(expected.get_or_insert(digest), &digest);
             println!("listed resolver cached={fast} records={} references={used} containers={} ms={:.2}", recipes.len(), stored.0.len(), began.elapsed().as_secs_f64() * 1000.0);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod drawn_recovery_tests {
+    use super::{drawn_file_text, drawn_whole};
+    use std::collections::HashSet;
+
+    #[test]
+    fn short_trailing_hex_key_is_discarded_but_complete_key_without_newline_is_kept() {
+        let key = "a".repeat(32);
+        let prefix = format!("{key} 7\n");
+        for len in [1, 13, 31] {
+            let bytes = format!("{prefix}{}", "b".repeat(len)).into_bytes();
+            assert_eq!(drawn_whole(&bytes), prefix.len(), "tail length {len}");
+        }
+        let full = format!("{prefix}{key}");
+        assert_eq!(drawn_whole(full.as_bytes()), full.len());
+        let unfamiliar = format!("{prefix}legacy-key");
+        assert_eq!(drawn_whole(unfamiliar.as_bytes()), unfamiliar.len());
+    }
+
+    #[test]
+    fn recovery_rewrites_old_history_and_prior_same_run_appends() {
+        let kept = vec![("a".repeat(32), 12), ("b".repeat(32), 10)];
+        let prior: HashSet<String> = HashSet::from(["c".repeat(32), "d".repeat(32)]);
+        let fresh = vec!["e".repeat(32), "c".repeat(32)];
+        let text = drawn_file_text(&kept, &prior, &fresh, 13);
+        assert!(text.contains(&format!("{} 12\n", "a".repeat(32))));
+        assert!(text.contains(&format!("{} 10\n", "b".repeat(32))));
+        assert!(text.contains(&format!("{} 13\n", "c".repeat(32))));
+        assert!(text.contains(&format!("{} 13\n", "d".repeat(32))));
+        assert!(text.contains(&format!("{} 13\n", "e".repeat(32))));
+        assert_eq!(text.lines().count(), 5);
     }
 }
