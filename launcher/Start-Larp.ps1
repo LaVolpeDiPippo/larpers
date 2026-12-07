@@ -226,16 +226,22 @@ function Save-Settings {
 function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
     $exeDirectory = Split-Path -Path $Executable -Parent
     $configuredPath = $Path
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
+    $loaderName = 'amd_fidelityfx_loader_dx12.dll'
+    $configuredUsable = -not [string]::IsNullOrWhiteSpace($Path) -and
+        (Test-Path -LiteralPath $Path -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $Path $loaderName) -PathType Leaf)
+    if (-not $configuredUsable) {
         $fallbackPath = Join-Path $exeDirectory 'fsr'
-        if (Test-Path -LiteralPath $fallbackPath -PathType Container) {
+        $fallbackUsable = (Test-Path -LiteralPath $fallbackPath -PathType Container) -and
+            (Test-Path -LiteralPath (Join-Path $fallbackPath $loaderName) -PathType Leaf)
+        if ($fallbackUsable) {
             $Path = $fallbackPath
             $log.AppendText("AMD FSR: uso il percorso automatico accanto a larp.exe: $Path`r`n")
         } else {
             if ([string]::IsNullOrWhiteSpace($configuredPath)) {
-                $log.AppendText("AMD FSR: percorso personalizzato non impostato e cartella automatica fsr non trovata accanto a larp.exe.`r`n")
+                $log.AppendText("AMD FSR: percorso personalizzato non impostato e loader non trovato nella cartella automatica fsr accanto a larp.exe.`r`n")
             } else {
-                $log.AppendText("AMD FSR: cartella configurata non trovata: $configuredPath; verificata anche la cartella automatica fsr accanto a larp.exe.`r`n")
+                $log.AppendText("AMD FSR: il percorso configurato non contiene $loaderName: $configuredPath; loader automatico non trovato in $fallbackPath.`r`n")
             }
             $Path = $null
         }
@@ -297,7 +303,14 @@ function Start-Larp([bool]$Preload) {
         $optionalPaths=@{ LARP_SHADER_REPLACE=$settings.ShaderReplaceDirectory; LARP_DLSS_PATH=$settings.DlssDirectory; LARP_FSR_PATH=$settings.FsrDirectory }
         foreach ($key in $optionalPaths.Keys) {
             $path=[string]$optionalPaths[$key]
-            if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Container)) { Set-Item -Path ("Env:\"+$key) -Value $path }
+            $validDirectory = -not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Container)
+            if ($key -eq 'LARP_FSR_PATH' -and $validDirectory) {
+                $validDirectory = Test-Path -LiteralPath (Join-Path $path 'amd_fidelityfx_loader_dx12.dll') -PathType Leaf
+                if (-not $validDirectory) {
+                    $log.AppendText("AMD FSR: il percorso selezionato non contiene amd_fidelityfx_loader_dx12.dll; provo il percorso automatico accanto a larp.exe.`r`n")
+                }
+            }
+            if ($validDirectory) { Set-Item -Path ("Env:\"+$key) -Value $path }
             else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
         }
 
