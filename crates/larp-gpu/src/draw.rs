@@ -7302,9 +7302,18 @@ fn describe(view: Option<&View>) -> String {
         Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {
+            // This is diagnostic text only. A buffer in the write-combined
+            // heap may already belong to the GPU: its CPU mapping no longer
+            // holds the bytes the GPU sees. Do not read those stale bytes
+            // merely to print four floats beside a constant descriptor.
+            if crate::regions::touches_taken(*address as usize, 16) {
+                return format!("Constant({address:#x}, {size}) [GPU-owned contents not read]");
+            }
             // Read through the kernel, not in place.
             let mut bytes = [0u8; 16];
-            crate::host::read_into(*address as *const u8, &mut bytes);
+            if !crate::host::read_into(*address as *const u8, &mut bytes) {
+                return format!("Constant({address:#x}, {size}) [contents unreadable]");
+            }
             let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap_or_default()));
             format!("Constant({address:#x}, {size}) {v:?}")
         }
