@@ -405,10 +405,14 @@ struct PresentParams {
     current_ui: Resource,
     output: Resource,
     generated: bool,
+    use_premul_alpha: bool,
     frame: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<PresentParams>() == 192);
+const _: () = {
+    assert!(std::mem::size_of::<PresentParams>() == 192);
+    assert!(std::mem::offset_of!(PresentParams, frame) == 184);
+};
 
 fn d3d12_state(state: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -488,13 +492,53 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         )
     }) else { return ffx::ERROR };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
+    // The AMD callback ABI includes a separate alpha-mode flag for an
+    // optional SDK-registered currentUI resource. The title display planes
+    // below already use the game's premultiplied composition convention.
+    let _sdk_ui_uses_premultiplied_alpha = p.use_premul_alpha;
     // The callback may run after newer title frames have already been
     // recorded. Match the UI snapshot to AMD's frame ID; falling back to
     // the most recently written UI would freeze menu transitions or pair a
     // minimap with the wrong scene frame.
     let interface = interface_for(p.frame);
+    if interface.is_some() {
+        static MATCHED: AtomicU64 = AtomicU64::new(0);
+        let n = MATCHED.fetch_add(1, Relaxed) + 1;
+        if n == 1 {
+            tracing::info!(frame = p.frame, "FSR frame generation: AMD present callback matched its frame-local UI snapshot");
+        }
+    } else {
+        static MISSED: AtomicU64 = AtomicU64::new(0);
+        let n = MISSED.fetch_add(1, Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            let held = INTERFACES.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::warn!(
+                frame = p.frame,
+                queued_oldest = held.keys().next().copied(),
+                queued_newest = held.keys().next_back().copied(),
+                "FSR frame generation: no UI snapshot for AMD's callback frame ID (said first four, then powers of two)"
+            );
+        }
+    }
     let output_size = [p.output.description.width, p.output.description.height];
-    let interface = interface.filter(|i| !i.planes.is_empty() && i.size == output_size);
+    let interface = interface.filter(|i| {
+        if i.planes.is_empty() {
+            return false;
+        }
+        if i.size != output_size {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    frame = p.frame,
+                    ui = format_args!("{}x{}", i.size[0], i.size[1]),
+                    output = format_args!("{}x{}", output_size[0], output_size[1]),
+                    "FSR frame generation: the frame's UI snapshot does not match AMD's output size (said once)"
+                );
+            }
+            return false;
+        }
+        true
+    });
     let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
         if from != next {
             // SAFETY: the runtime supplied an open list and its live resources.
