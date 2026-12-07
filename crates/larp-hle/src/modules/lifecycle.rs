@@ -7,16 +7,19 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
-use windows_sys::core::{PCSTR, PCWSTR, w};
+use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export};
 
@@ -140,8 +143,11 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     CONSTRAINED.unregister(registration);
 }
 
-/// The window procedure a title window had before ours.
-const TITLE_PROC: PCWSTR = w!("larp.wndproc");
+/// The window procedure each subclassed title window had before ours, keyed by
+/// HWND. Keep it in process-local storage rather than a Win32 window property:
+/// SetPropW allocates a global atom and can fail when the session atom table is full.
+static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
@@ -237,12 +243,38 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
-    // SAFETY: a window this thread just created. The title's procedure is
-    // stored before ours can run.
+    let ours = window_proc as *const () as isize;
+    // SAFETY: a window this thread just created. Record its original
+    // procedure before installing ours, so forwarding never needs a global atom.
     unsafe {
-        let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+        let previous = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
+        if previous == 0 || previous == ours {
+            return;
+        }
+        TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hwnd as usize, previous);
+        SetLastError(0);
+        let replaced = wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, ours);
+        if replaced == 0 && GetLastError() != 0 {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(hwnd as usize));
+            tracing::warn!(
+                hwnd = hwnd as usize,
+                error = %std::io::Error::last_os_error(),
+                "title window: failed to install window procedure; leaving original intact"
+            );
+            return;
+        }
+        if replaced != 0 && replaced != previous && replaced != ours {
+            TITLE_PROCS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(hwnd as usize, replaced);
+        }
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
@@ -306,14 +338,25 @@ extern "system" fn window_proc(
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
-    // SAFETY: the procedure `hook` stored, called the way the system would.
-    unsafe {
-        let title = wm::GetPropW(hwnd, TITLE_PROC);
+    let title = {
+        let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
-            wm::RemovePropW(hwnd, TITLE_PROC);
+            procs.remove(&(hwnd as usize))
+        } else {
+            procs.get(&(hwnd as usize)).copied()
         }
-        let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
-        wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    };
+    // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
+    // saved by `hook`. If no procedure was recorded, use the default instead
+    // of calling CallWindowProcW with a null pointer.
+    unsafe {
+        match title.filter(|&p| p != 0) {
+            Some(proc) => {
+                let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
+                wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+            }
+            None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
     }
 }
 
@@ -429,5 +472,109 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+
+#[cfg(test)]
+mod wndproc_tests {
+    use super::*;
+    use std::ffi::CString;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, EndPaint, GetUpdateRect, InvalidateRect, PAINTSTRUCT,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows_sys::core::w;
+
+    const CUSTOM_MSG: u32 = wm::WM_APP + 0x42;
+    static PAINT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CUSTOM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn ansi_title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_PAINT {
+            PAINT_COUNT.fetch_add(1, Ordering::SeqCst);
+            let mut ps = PAINTSTRUCT::default();
+            // SAFETY: valid HWND inside WM_PAINT.
+            unsafe {
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+            }
+            return 0;
+        }
+        if message == CUSTOM_MSG {
+            CUSTOM_COUNT.fetch_add(1, Ordering::SeqCst);
+            return 0x1234;
+        }
+        // SAFETY: unhandled messages are forwarded to the ANSI default procedure.
+        unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn subclassed_ansi_window_forwards_messages_without_global_window_props() {
+        PAINT_COUNT.store(0, Ordering::SeqCst);
+        CUSTOM_COUNT.store(0, Ordering::SeqCst);
+
+        let class_name =
+            CString::new(format!("larp_lifecycle_test_{}", std::process::id())).unwrap();
+        // SAFETY: retrieves the test process's module handle.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(ansi_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            ..Default::default()
+        };
+        // SAFETY: registers a temporary ANSI window class.
+        let atom = unsafe { wm::RegisterClassA(&wc) };
+        assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
+
+        let hwnd = CreateWindowExA(
+            0,
+            class_name.as_ptr().cast(),
+            c"larp-test".as_ptr().cast(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0, 0, 64, 64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null(), "CreateWindowExA failed: {}", std::io::Error::last_os_error());
+        // SAFETY: this live test HWND must not use a window property as storage.
+        assert!(unsafe { wm::GetPropW(hwnd, w!("larp.wndproc")) }.is_null());
+
+        // SAFETY: valid HWND we own.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+        }
+        assert_eq!(PAINT_COUNT.load(Ordering::SeqCst), 1);
+        let mut rect = RECT::default();
+        // SAFETY: valid HWND we own.
+        assert_eq!(unsafe { GetUpdateRect(hwnd, &mut rect, 0) }, 0);
+
+        // SAFETY: valid HWND we own; the message must reach the original ANSI proc.
+        assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+        assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
+
+        // Hooking an already subclassed window is a no-op, not recursion.
+        hook(hwnd);
+        // SAFETY: valid HWND we own.
+        assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
+        assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
+
+        // SAFETY: destroys the test window; WM_NCDESTROY removes our map entry.
+        assert_ne!(unsafe { wm::DestroyWindow(hwnd) }, 0);
+        assert!(!TITLE_PROCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(hwnd as usize)));
+        // SAFETY: unregisters the temporary class after its window is destroyed.
+        unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
     }
 }
