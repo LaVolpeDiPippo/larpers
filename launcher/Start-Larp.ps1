@@ -225,6 +225,12 @@ function Save-Settings {
 }
 function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
     $exeDirectory = Split-Path -Path $Executable -Parent
+    $osVersion = [Environment]::OSVersion.Version
+    if ($osVersion.Major -lt 10 -or ($osVersion.Major -eq 10 -and $osVersion.Build -lt 22000)) {
+        $log.AppendText("AMD FSR: Windows $($osVersion.Major).$($osVersion.Build) rilevato. FSR Frame Generation ML 4.0.2 richiede Windows 11; il runtime può offrire il fallback analitico 3.1.6. Verifica le versioni nel log LARP.`r`n")
+    } else {
+        $log.AppendText("AMD FSR: Windows $($osVersion.Major).$($osVersion.Build) rilevato; requisito OS per FSR Frame Generation ML 4.0.2 soddisfatto.`r`n")
+    }
     $configuredPath = $Path
     $loaderName = 'amd_fidelityfx_loader_dx12.dll'
     $configuredUsable = -not [string]::IsNullOrWhiteSpace($Path) -and
