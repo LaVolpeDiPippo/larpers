@@ -404,7 +404,7 @@ mod tests {
     /// the last non-empty assignment, ignoring comments and a leading BOM.
     #[test]
     fn a_controls_row_shows_the_value_the_game_reads() {
-        let text = "\\u{FEFF}sensitivity = 2\\ninvert_y = 1\\nINVERT_Y = 0\\nwheel_invert = 1\\nwheel_invert =\\n";
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
         assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
@@ -418,10 +418,10 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("scratch folder");
         let wide = dir.join("wide.ini");
         let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("jump = E\\r\\nsensitivity = 2\\r\\n".encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
         std::fs::write(&wide, bytes).expect("write UTF-16 file");
         let bom = dir.join("bom.ini");
-        std::fs::write(&bom, "\\u{FEFF}sensitivity = 1.5\\r\\njump = E\\r\\n").expect("write BOM file");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("write BOM file");
         let values = (
             controls_value_at(&wide, "sensitivity"),
             controls_value_at(&bom, "sensitivity"),
