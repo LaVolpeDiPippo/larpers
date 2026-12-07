@@ -109,10 +109,20 @@ fn controls_path() -> PathBuf {
 }
 
 fn controls_value(key: &str) -> Option<String> {
-    let bytes = std::fs::read(controls_path()).ok()?;
+    let path = controls_path();
+    controls_value_at(&path, key)
+}
+
+/// A key's value in a controls.ini, decoded and parsed exactly as game input
+/// reads it: last assignment wins, an empty later assignment is ignored.
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
     let text = crate::settings::decode_settings(&bytes);
-    crate::modules::gameinput::mouse::parse_ini_text(&text)
-        .remove(&key.to_ascii_lowercase())
+    controls_value_in(&text, key)
+}
+
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
@@ -367,6 +377,37 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F10 shows the same effective value that the game input parser uses:
+    /// the last non-empty assignment, ignoring comments and a leading BOM.
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        let text = "\\u{FEFF}sensitivity = 2\\ninvert_y = 1\\nINVERT_Y = 0\\nwheel_invert = 1\\nwheel_invert =\\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    /// The F10 row reads UTF-16 PowerShell files and UTF-8 files with a BOM.
+    #[test]
+    fn a_controls_row_reads_utf16_and_bom_files() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\\r\\nsensitivity = 2\\r\\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("write UTF-16 file");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\\u{FEFF}sensitivity = 1.5\\r\\njump = E\\r\\n").expect("write BOM file");
+        let values = (
+            controls_value_at(&wide, "sensitivity"),
+            controls_value_at(&bom, "sensitivity"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(values.0.as_deref(), Some("2"));
+        assert_eq!(values.1.as_deref(), Some("1.5"));
+    }
 
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {
