@@ -1160,14 +1160,14 @@ fn voice_log(xma: &Xma) {
 /// helpers' level it takes its turn again; a user of many cores who
 /// rather keeps the decoder out of the way of everything sets 0.
 fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let priority = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map_or(1, |p| p.clamp(-2, 2));
-            tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+    let Some(thread) = DECODER.get_or_init(|| {
+        let priority = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |p| p.clamp(-2, 2));
+        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        decoder_thread(
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(move || {
@@ -1185,10 +1185,26 @@ fn wake_decoder() {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
-                })
-                .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
-        })
-        .unpark();
+                }),
+        )
+    }) else {
+        return;
+    };
+    thread.unpark();
+}
+
+/// The decoder thread if it started. Never substitute the caller: it does
+/// not run the decode loop, so doing so leaves all XMA voices silent.
+fn decoder_thread<T>(
+    spawned: std::io::Result<std::thread::JoinHandle<T>>,
+) -> Option<std::thread::Thread> {
+    match spawned {
+        Ok(handle) => Some(handle.thread().clone()),
+        Err(error) => {
+            tracing::error!(%error, "XMA decoder thread did not start: XMA voices stay silent");
+            None
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -2311,5 +2327,27 @@ mod heap_range_tests {
         assert!(!heap_range_fits(1024, 1023, 2));
         assert!(!heap_range_fits(1024, usize::MAX - 7, 16));
         assert!(!heap_range_fits(1024, usize::MAX, 1));
+    }
+}
+
+
+#[cfg(test)]
+mod decoder_thread_start_tests {
+    use super::decoder_thread;
+
+    #[test]
+    fn failed_spawn_does_not_substitute_the_calling_thread() {
+        let failed: std::io::Result<std::thread::JoinHandle<()>> =
+            Err(std::io::Error::other("injected spawn failure"));
+        assert!(decoder_thread(failed).is_none());
+    }
+
+    #[test]
+    fn started_thread_returns_its_own_thread_handle() {
+        let handle = std::thread::Builder::new().spawn(|| {}).unwrap();
+        let id = handle.thread().id();
+        let started = decoder_thread(Ok(handle)).expect("spawned decoder");
+        assert_eq!(started.id(), id);
+        assert_ne!(started.id(), std::thread::current().id());
     }
 }
