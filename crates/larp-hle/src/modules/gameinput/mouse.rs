@@ -983,6 +983,17 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// The exact controls.ini currently used by input. The F10 editor uses
+/// this instead of reconstructing a second search path, so it displays and
+/// edits the same file the game has loaded.
+pub(crate) fn controls_path() -> PathBuf {
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path
+        .clone()
+}
+
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
