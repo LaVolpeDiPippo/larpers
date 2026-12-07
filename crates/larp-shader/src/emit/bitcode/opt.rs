@@ -71,6 +71,11 @@ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
+/// An index used by a uniform `createHandleFromHeap` handle.
+const UNIFORM_INDEX: u8 = 1;
+/// An index used by a non-uniform `createHandleFromHeap` handle.
+const NON_UNIFORM_INDEX: u8 = 2;
+
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -703,6 +708,31 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// How each SSA value is used as the index of a heap handle:
+    /// uniform, non-uniform, both, or not a heap index.
+    ///
+    /// AMD's RDNA4 shader compiler can dereference a null pointer while
+    /// compiling a buffer `getDimensions` when its non-uniform heap-index
+    /// expression is commoned with the uniform index used by buffer loads.
+    fn heap_index_kinds(&self) -> Vec<u8> {
+        let mut kinds = vec![0u8; self.insts.len()];
+        for inst in &self.insts {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                continue;
+            }
+            // DXIL arguments: opcode, index, samplerHeap, nonUniformIndex.
+            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                continue;
+            };
+            kinds[index as usize] |= match self.int_k(flag) {
+                Some((_, 0)) => UNIFORM_INDEX,
+                _ => NON_UNIFORM_INDEX,
+            };
+        }
+        kinds
+    }
+
     fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
@@ -736,6 +766,16 @@ impl Module {
         if self.blocks.is_empty() {
             return false;
         }
+        let mut index_kinds = self.heap_index_kinds();
+        // Keep values apart only when their nonzero heap-index kinds differ.
+        // Indices of the same kind continue to merge as before.
+        let kinds_apart = |kinds: &[u8], i: u32, first: V| {
+            let V::Inst(f) = first else { return false };
+            let (a, b) = (kinds[i as usize], kinds[f as usize]);
+            a != 0 && b != 0 && a != b
+        };
+        let mut alt_known: HashMap<(Key, u8), V> = HashMap::new();
+        let mut alt_known_undo: Vec<(Key, u8)> = Vec::new();
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
@@ -782,19 +822,23 @@ impl Module {
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
+        let mut alt_read: HashMap<(Key, u8), V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Vec<(Key, u8)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, alt_keys, learned) => {
                     for k in keys {
                         known.remove(&k);
+                    }
+                    for k in alt_keys {
+                        alt_known.remove(&k);
                     }
                     for v in learned.bits {
                         facts.bits.remove(&v);
@@ -806,6 +850,7 @@ impl Module {
                 }
             };
             let mut added = Vec::new();
+            let mut alt_added = Vec::new();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -822,9 +867,11 @@ impl Module {
                 None => v,
             };
             read.clear();
+            alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut alt_joins: HashMap<(u32, u8), u32> = HashMap::new();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -842,9 +889,26 @@ impl Module {
                     // that of another.
                     key.push((ty.0 as usize, V::Global(u32::MAX)));
                     match joins.get(&key) {
-                        Some(&first) => {
+                        Some(&first) if !kinds_apart(&index_kinds, p, first) => {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(first);
                             changed = true;
+                        }
+                        Some(&first) => {
+                            // The first value belongs to the other heap-index kind.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[p as usize]);
+                            match alt_joins.get(&slot) {
+                                Some(&r) => {
+                                    repl[p as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                }
+                                None => {
+                                    alt_joins.insert(slot, p);
+                                }
+                            }
                         }
                         None => {
                             joins.insert(key, V::Inst(p));
@@ -883,12 +947,28 @@ impl Module {
                 };
                 if unchanging && let Some(key) = self.key(i) {
                     if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                        if !kinds_apart(&index_kinds, i, first) {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        // The first expression has the other kind. Keep one
+                        // canonical expression for this key and this kind.
+                        let slot = (key.clone(), index_kinds[i as usize]);
+                        if let Some(&same_kind) = alt_known.get(&slot) {
+                            repl[i as usize] = Some(same_kind);
+                            changed = true;
+                            continue;
+                        }
+                        alt_known.insert(slot.clone(), V::Inst(i));
+                        alt_added.push(slot);
+                    } else {
+                        known.insert(key.clone(), V::Inst(i));
+                        added.push(key);
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -897,14 +977,28 @@ impl Module {
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                        if !kinds_apart(&index_kinds, i, first) {
+                            if let V::Inst(f) = first {
+                                index_kinds[f as usize] |= index_kinds[i as usize];
+                            }
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        let slot = (key.clone(), index_kinds[i as usize]);
+                        if let Some(&same_kind) = alt_read.get(&slot) {
+                            repl[i as usize] = Some(same_kind);
+                            changed = true;
+                            continue;
+                        }
+                        alt_read.insert(slot, V::Inst(i));
+                    } else {
+                        read.insert(key, V::Inst(i));
                     }
-                    read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    alt_read.clear();
                 }
                 kept.push(i);
             }
@@ -913,7 +1007,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, alt_added, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1191,5 +1285,64 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod amd_heap_index_tests {
+    use super::*;
+
+    /// The indices of three equal heap-handle expressions with the given
+    /// uniform/non-uniform marks, after the REUSE pass.
+    fn three_handle_indices(flags: [bool; 3]) -> [V; 3] {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let (k95, k0, k1, k218) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218));
+        let no = m.bool(false);
+        let lane = m.call(b, tid, vec![k95, k0]);
+        let mut handles = Vec::new();
+        for flag in flags {
+            let index = m.bin(b, Bin::Add, lane, k1);
+            handles.push(m.call(b, heap, vec![k218, index, no, m.bool(flag)]));
+        }
+        m.call(b, sink, vec![k0, handles[0], handles[1], handles[2]]);
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE);
+        let index = |m: &Module, h: V| {
+            let V::Inst(i) = h else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        [index(&m, handles[0]), index(&m, handles[1]), index(&m, handles[2])]
+    }
+
+    #[test]
+    fn same_kind_heap_indices_still_merge_around_the_other_kind() {
+        let [uniform, non_uniform_a, non_uniform_b] = three_handle_indices([false, true, true]);
+        assert_ne!(uniform, non_uniform_a);
+        assert_eq!(non_uniform_a, non_uniform_b);
+
+        let [non_uniform, uniform_a, uniform_b] = three_handle_indices([true, false, false]);
+        assert_ne!(non_uniform, uniform_a);
+        assert_eq!(uniform_a, uniform_b);
+
+        let [a, b, c] = three_handle_indices([true, true, true]);
+        assert_eq!(a, b);
+        assert_eq!(b, c);
     }
 }
