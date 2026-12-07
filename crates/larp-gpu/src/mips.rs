@@ -1699,8 +1699,18 @@ impl Store {
         }
         self.looked = frame;
         let Some(f) = crate::cardmem::figures() else {
-            premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            premise(KEPT_NO_BUDGET, || {
+                "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
+                    .into()
+            });
+            // Without a driver-reported budget keep nothing by default, but
+            // honour an explicit cap instead of silently ignoring it.
+            let cap = kept_cap().unwrap_or(0);
+            while self.kept_bytes > cap {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
             return;
         };
         let finished = crate::host::finished();
