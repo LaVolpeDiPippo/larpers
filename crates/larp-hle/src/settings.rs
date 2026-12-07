@@ -702,6 +702,14 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    larp_gpu::on_alt_enter(alt_enter_switched);
+}
+
+/// The window changed modes on its own message-loop thread after Alt+Enter.
+fn alt_enter_switched(borderless: bool) {
+    if let Some(state) = state().as_mut() {
+        extra::alt_enter_switched(state, borderless);
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
