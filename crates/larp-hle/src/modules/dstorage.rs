@@ -592,7 +592,10 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Drain the pending commands but retain this lane's Vec capacity
+        // for its next submission; repeated small submits otherwise allocate
+        // and free a command buffer every time.
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
