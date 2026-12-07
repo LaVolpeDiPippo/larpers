@@ -1729,6 +1729,8 @@ pub(crate) fn present(
                             forward,
                             hudless: hudless.as_ref(),
                             ui_planes: &pictures.over,
+                            ui_size: window,
+                            ui_format: format,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
