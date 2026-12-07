@@ -176,6 +176,9 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 /// The tags in `range` of `bytes`, up to and including the first end tag.
 /// `None` when a tag runs past the range.
 fn tags(bytes: &[u8], range: Range<usize>) -> Option<Vec<Tag>> {
+    if range.start > range.end || range.end > bytes.len() {
+        return None;
+    }
     let mut found = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -1031,5 +1034,19 @@ mod tests {
         assert!(names_movie(&header, 32));
         assert!(!names_movie(&header, 31));
         assert!(!names_movie(b"CFX\x0b\x20\0\0\0", 32));
+    }    
+    #[test]
+    fn truncated_movie_and_sprite_headers_are_refused() {
+        // The movie header's first tag would start past its declared body.
+        let truncated_movie = b"GFX\\x0b\\x09\\x00\\x00\\x00\\x00";
+        assert!(Movie::parse(truncated_movie).is_none());
+
+        // DEFINE_SPRITE has an ID but no frame count.
+        let truncated_sprite = movie(&[tag(DEFINE_SPRITE, &[1, 0]), tag(END, &[])]);
+        assert!(Movie::parse(&truncated_sprite).unwrap().sprites().is_none());
+
+        assert_eq!(tags(&[], 1..0), None);
+        assert_eq!(tags(&[0, 0], 0..3), None);
     }
+
 }
