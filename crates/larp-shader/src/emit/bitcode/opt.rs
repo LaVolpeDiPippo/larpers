@@ -775,7 +775,6 @@ impl Module {
             a != 0 && b != 0 && a != b
         };
         let mut alt_known: HashMap<(Key, u8), V> = HashMap::new();
-        let mut alt_known_undo: Vec<(Key, u8)> = Vec::new();
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
@@ -1318,7 +1317,8 @@ mod amd_heap_index_tests {
         let mut handles = Vec::new();
         for flag in flags {
             let index = m.bin(b, Bin::Add, lane, k1);
-            handles.push(m.call(b, heap, vec![k218, index, no, m.bool(flag)]));
+            let non_uniform = m.bool(flag);
+            handles.push(m.call(b, heap, vec![k218, index, no, non_uniform]));
         }
         m.call(b, sink, vec![k0, handles[0], handles[1], handles[2]]);
         m.terminate(b, Term::Ret);
