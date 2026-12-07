@@ -386,7 +386,7 @@ fn library_path(library: Library) -> Result<String, String> {
                 Some(folder) => folder.clone(),
                 None => beside_exe("fsr")?,
             };
-            let dll = format!(r"{}\\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
             if configured.is_none() && !std::path::Path::new(&dll).is_file() {
                 return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
             }
