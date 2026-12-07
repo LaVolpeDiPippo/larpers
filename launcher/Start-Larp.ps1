@@ -9,6 +9,9 @@ $script:ConfigFile = Join-Path $script:ConfigDir 'settings.json'
 $script:Boxes = @{}
 $script:Process = $null
 $script:ProgressFile = $null
+$script:LogDirectory = ''
+$script:RuntimeLog = ''
+$script:ConsoleLog = ''
 $gameExeName = 'game_scarlett_master.exe'
 
 function Test-GameFolder([string]$Path) {
@@ -16,7 +19,7 @@ function Test-GameFolder([string]$Path) {
     Test-Path -LiteralPath (Join-Path $Path $gameExeName) -PathType Leaf
 }
 function Find-LarpExecutable {
-    $paths = @('bin\larp.exe','target\release\larp.exe','target\debug\larp.exe','larp.exe') | ForEach-Object { Join-Path $script:Root $_ }
+    $paths = @('bin\larp.exe','target\diag\larp.exe','target\release\larp.exe','target\debug\larp.exe','larp.exe') | ForEach-Object { Join-Path $script:Root $_ }
     foreach ($path in $paths) { if (Test-Path -LiteralPath $path -PathType Leaf) { return (Resolve-Path -LiteralPath $path).Path } }
     return ''
 }
@@ -145,6 +148,10 @@ $detect = New-Object System.Windows.Forms.Button; $detect.Text='Rileva percorsi'
 $detect.Location=New-Object System.Drawing.Point(22,466); $detect.Size=New-Object System.Drawing.Size(145,32); $detect.FlatStyle='Flat'; $form.Controls.Add($detect)
 $save = New-Object System.Windows.Forms.Button; $save.Text='Salva percorsi'
 $save.Location=New-Object System.Drawing.Point(177,466); $save.Size=New-Object System.Drawing.Size(145,32); $save.FlatStyle='Flat'; $form.Controls.Add($save)
+$openLogs = New-Object System.Windows.Forms.Button; $openLogs.Text='Apri cartella log'
+$openLogs.Location=New-Object System.Drawing.Point(332,466); $openLogs.Size=New-Object System.Drawing.Size(145,32); $openLogs.FlatStyle='Flat'; $form.Controls.Add($openLogs)
+$exportLogs = New-Object System.Windows.Forms.Button; $exportLogs.Text='Crea ZIP log'
+$exportLogs.Location=New-Object System.Drawing.Point(487,466); $exportLogs.Size=New-Object System.Drawing.Size(145,32); $exportLogs.FlatStyle='Flat'; $form.Controls.Add($exportLogs)
 $consoleLabel = New-Object System.Windows.Forms.Label; $consoleLabel.Text='Profilo console'
 $consoleLabel.Location=New-Object System.Drawing.Point(22,515); $consoleLabel.Size=New-Object System.Drawing.Size(98,22); $form.Controls.Add($consoleLabel)
 $console = New-Object System.Windows.Forms.ComboBox; $console.DropDownStyle='DropDownList'
@@ -222,6 +229,16 @@ function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
     Read-Settings | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:ConfigFile -Encoding UTF8
     $log.AppendText("Configurazione salvata.`r`n")
+}
+function Get-LarpLogDirectory {
+    $settings = Read-Settings
+    if ([string]::IsNullOrWhiteSpace($settings.LarpExecutable)) { throw 'Seleziona prima larp.exe.' }
+    $exeDirectory = Split-Path -Path $settings.LarpExecutable -Parent
+    $directory = Join-Path $exeDirectory 'logs'
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    return $directory
 }
 function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
     $exeDirectory = Split-Path -Path $Executable -Parent
@@ -305,6 +322,8 @@ function Start-Larp([bool]$Preload) {
         $env:LARP_CACHE_DIR=$settings.CacheDirectory
         $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        # Release builds cap logging at INFO; diagnostic builds also emit DEBUG counters.
+        $env:LARP_LOG='debug'
 
         $optionalPaths=@{ LARP_SHADER_REPLACE=$settings.ShaderReplaceDirectory; LARP_DLSS_PATH=$settings.DlssDirectory; LARP_FSR_PATH=$settings.FsrDirectory }
         foreach ($key in $optionalPaths.Keys) {
@@ -379,13 +398,18 @@ function Start-Larp([bool]$Preload) {
             $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
             $commandText='larp.exe run "' + $game + '" --console ' + $consoleName + ' --execute'
         }
-        $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -PassThru
+        $script:LogDirectory = Get-LarpLogDirectory
+        $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $script:ConsoleLog = Join-Path $script:LogDirectory "larp-console-$stamp.log"
+        $script:RuntimeLog = Join-Path $script:LogDirectory "larp-runtime-$stamp.log"
+        $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -RedirectStandardOutput $script:ConsoleLog -RedirectStandardError $script:RuntimeLog -PassThru
         $timer.Start()
         $preload.Enabled=$false
         $launch.Enabled=$false
         $taskName=if ($Preload) {'precaricamento offline shader/pipeline'} else {'gioco'}
         $status.Text="LARP: $taskName avviato (PID $($script:Process.Id))."
         $log.AppendText('Avviato: ' + $commandText + [Environment]::NewLine)
+        $log.AppendText("Log runtime: $script:RuntimeLog`r`nLog console: $script:ConsoleLog`r`n")
         if ($Preload) { $log.AppendText("Il gioco NON e' stato avviato ne' mappato. Al completamento premi Avvia LARP." + [Environment]::NewLine) }
     } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null }
 }
@@ -398,6 +422,30 @@ $detect.Add_Click({
     $exe=Find-LarpExecutable; if ($exe) { $script:Boxes.LarpExecutable.Text=$exe }
 })
 $save.Add_Click({ try { Save-Settings; $status.Text="Percorsi salvati in $script:ConfigFile" } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher') | Out-Null } })
+$openLogs.Add_Click({
+    try {
+        $directory = Get-LarpLogDirectory
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $directory + '"')
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null }
+})
+$exportLogs.Add_Click({
+    try {
+        if ($null -ne $script:Process -and -not $script:Process.HasExited) {
+            throw 'Chiudi prima LARP/GTA 6, poi crea il pacchetto diagnostico.'
+        }
+        $settings = Read-Settings
+        if ([string]::IsNullOrWhiteSpace($settings.LarpExecutable) -or -not (Test-Path -LiteralPath $settings.LarpExecutable -PathType Leaf)) {
+            throw 'larp.exe non trovato: selezionalo nel primo campo.'
+        }
+        $directory = Get-LarpLogDirectory
+        if (-not [string]::IsNullOrWhiteSpace($settings.DataDirectory)) { $env:LARP_DATA_DIR = $settings.DataDirectory }
+        $zipProcess = Start-Process -FilePath $settings.LarpExecutable -ArgumentList @('zip-logs') -WorkingDirectory $script:Root -Wait -PassThru -NoNewWindow
+        if ($zipProcess.ExitCode -ne 0) { throw "larp zip-logs terminato con codice $($zipProcess.ExitCode)." }
+        $status.Text = 'Pacchetto diagnostico creato.'
+        $log.AppendText("Pacchetto diagnostico creato in $directory. Allegalo alla chat.`r`n")
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $directory + '"')
+    } catch { [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null }
+})
 $preload.Add_Click({ Start-Larp $true })
 $launch.Add_Click({ Start-Larp $false })
 function Update-PreloadProgress {
