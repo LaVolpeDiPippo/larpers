@@ -689,6 +689,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
                 nth,
+                frame,
+                pso = %p.key(),
+                quad = p.base.is_some(),
+                base_pso = p.base.as_ref().map(|base| base.key()),
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
