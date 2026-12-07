@@ -13883,7 +13883,12 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     // Count only a present accepted with S_OK: positive DXGI status codes
     // such as OCCLUDED do not mean that a frame reached the visible output.
     if result.0 == 0 {
-        crate::overlay::perf::presented();
+        // With AMD's proxy active, this is the title's incoming frame
+        // submission, not necessarily a picture presented to the output.
+        // fsrfg::present_callback counts every real/generated output image.
+        if !crate::fsrfg::callbacks_active() {
+            crate::overlay::perf::presented();
+        }
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
