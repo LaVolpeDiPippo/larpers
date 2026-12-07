@@ -94,8 +94,8 @@ $defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(940,833)
-$form.MinimumSize = New-Object System.Drawing.Size(880,773)
+$form.Size = New-Object System.Drawing.Size(940,858)
+$form.MinimumSize = New-Object System.Drawing.Size(880,798)
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
@@ -160,30 +160,37 @@ $threadLabel.Location=New-Object System.Drawing.Point(22,553); $threadLabel.Size
 $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='DropDownList'
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
+$fsrFgEnabled = New-Object System.Windows.Forms.CheckBox
+$fsrFgEnabled.Text='Attiva AMD FSR Frame Generation (2x)'
+$fsrFgEnabled.Checked=$true
+$fsrFgEnabled.Location=New-Object System.Drawing.Point(282,550)
+$fsrFgEnabled.Size=New-Object System.Drawing.Size(360,24)
+$fsrFgEnabled.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
+$form.Controls.Add($fsrFgEnabled)
 $fsrFgProxy = New-Object System.Windows.Forms.CheckBox
-$fsrFgProxy.Text='AMD FSR Frame Generation (swap chain sperimentale)'
+$fsrFgProxy.Text='Usa swap chain AMD proprietaria (sperimentale)'
 $fsrFgProxy.Checked=$true
-$fsrFgProxy.Location=New-Object System.Drawing.Point(282,550)
+$fsrFgProxy.Location=New-Object System.Drawing.Point(282,575)
 $fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
 $fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($fsrFgProxy)
 $antiLag2 = New-Object System.Windows.Forms.CheckBox
 $antiLag2.Text='AMD Radeon Anti-Lag 2 (pausa automatica con Frame Generation)'
 $antiLag2.Checked=$false
-$antiLag2.Location=New-Object System.Drawing.Point(282,575)
+$antiLag2.Location=New-Object System.Drawing.Point(282,600)
 $antiLag2.Size=New-Object System.Drawing.Size(380,22)
 $antiLag2.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($antiLag2)
 $pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
 $pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
 $pipelineHoldDrawn.Checked=$false
-$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,600)
+$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,625)
 $pipelineHoldDrawn.Size=New-Object System.Drawing.Size(620,22)
 $pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($pipelineHoldDrawn)
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
-$hint.Location=New-Object System.Drawing.Point(22,624); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$hint.Location=New-Object System.Drawing.Point(22,649); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
 $preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
@@ -191,15 +198,15 @@ $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
 $launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
 $launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
 $progressLabel = New-Object System.Windows.Forms.Label; $progressLabel.Text='Preload: nessuna attivita'
-$progressLabel.Location=New-Object System.Drawing.Point(22,650); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
+$progressLabel.Location=New-Object System.Drawing.Point(22,675); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
 $progressLabel.ForeColor=[System.Drawing.Color]::FromArgb(210,218,232); $form.Controls.Add($progressLabel)
 $progress = New-Object System.Windows.Forms.ProgressBar; $progress.Minimum=0; $progress.Maximum=1000; $progress.Value=0; $progress.Style='Continuous'
-$progress.Location=New-Object System.Drawing.Point(22,673); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
+$progress.Location=New-Object System.Drawing.Point(22,698); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
 $status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
-$status.Location=New-Object System.Drawing.Point(22,697); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
+$status.Location=New-Object System.Drawing.Point(22,722); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
 $status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
 $log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
-$log.Location=New-Object System.Drawing.Point(22,723); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.Location=New-Object System.Drawing.Point(22,748); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
@@ -209,7 +216,7 @@ function Read-Settings {
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
-        FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
+        FsrFrameGenerationEnabled=[bool]$fsrFgEnabled.Checked; FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked }
 }
 function Save-Settings {
@@ -283,7 +290,15 @@ function Start-Larp([bool]$Preload) {
             else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
         }
 
-        if (-not $Preload -and $settings.FsrFrameGenerationProxy) {
+        if (-not $Preload -and $settings.FsrFrameGenerationEnabled) {
+            # The game's layer default is Frame Generation OFF. Explicitly ask for
+            # AMD FSR 2x so the launcher actually enables interpolation at startup.
+            $env:LARP_FRAME_GENERATION='2x'
+            $env:LARP_FRAME_GENERATOR='fsr'
+        } else {
+            Remove-Item Env:\LARP_FRAME_GENERATION,Env:\LARP_FRAME_GENERATOR -ErrorAction SilentlyContinue
+        }
+        if (-not $Preload -and $settings.FsrFrameGenerationEnabled -and $settings.FsrFrameGenerationProxy) {
             $env:LARP_FSR_FG_PROXY='1'
         } else {
             Remove-Item Env:\LARP_FSR_FG_PROXY -ErrorAction SilentlyContinue
@@ -421,6 +436,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
+    if ($config.PSObject.Properties['FsrFrameGenerationEnabled']) { $fsrFgEnabled.Checked=[bool]$config.FsrFrameGenerationEnabled }
     if ($config.PSObject.Properties['FsrFrameGenerationProxy']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
     if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
