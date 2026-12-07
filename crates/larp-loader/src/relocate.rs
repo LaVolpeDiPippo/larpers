@@ -123,7 +123,9 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let end = at + size as usize;
         while at + 8 <= end {
             let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-            if block < 8 {
+            // A malformed relocation block must stay inside the
+            // relocation directory, not merely have a plausible header.
+            if block < 8 || at + block > end {
                 break;
             }
             for e in (at + 8..at + block).step_by(2) {
