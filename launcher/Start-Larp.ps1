@@ -160,16 +160,15 @@ $threadLabel.Location=New-Object System.Drawing.Point(22,553); $threadLabel.Size
 $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='DropDownList'
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
-$fsrFgEnabled = New-Object System.Windows.Forms.CheckBox
-$fsrFgEnabled.Text='Attiva AMD FSR Frame Generation (2x)'
-$fsrFgEnabled.Checked=$true
-$fsrFgEnabled.Location=New-Object System.Drawing.Point(282,550)
-$fsrFgEnabled.Size=New-Object System.Drawing.Size(360,24)
-$fsrFgEnabled.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
-$form.Controls.Add($fsrFgEnabled)
+$fgHelp = New-Object System.Windows.Forms.Label
+$fgHelp.Text='Frame Generation: gestiscila dal menu F10; su AMD richiede Upscaler = FSR.'
+$fgHelp.Location=New-Object System.Drawing.Point(282,550)
+$fgHelp.Size=New-Object System.Drawing.Size(590,24)
+$fgHelp.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
+$form.Controls.Add($fgHelp)
 $fsrFgProxy = New-Object System.Windows.Forms.CheckBox
 $fsrFgProxy.Text='Usa swap chain AMD proprietaria (sperimentale)'
-$fsrFgProxy.Checked=$true
+$fsrFgProxy.Checked=$false
 $fsrFgProxy.Location=New-Object System.Drawing.Point(282,575)
 $fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
 $fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
@@ -216,7 +215,7 @@ function Read-Settings {
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
-        FsrFrameGenerationEnabled=[bool]$fsrFgEnabled.Checked; FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
+        FsrFrameGenerationProxy=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked }
 }
 function Save-Settings {
@@ -290,15 +289,14 @@ function Start-Larp([bool]$Preload) {
             else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
         }
 
-        if (-not $Preload -and $settings.FsrFrameGenerationEnabled) {
-            # The game's layer default is Frame Generation OFF. Explicitly ask for
-            # AMD FSR 2x so the launcher actually enables interpolation at startup.
-            $env:LARP_FRAME_GENERATION='2x'
-            $env:LARP_FRAME_GENERATOR='fsr'
-        } else {
-            Remove-Item Env:\LARP_FRAME_GENERATION,Env:\LARP_FRAME_GENERATOR -ErrorAction SilentlyContinue
+        # Frame generation and its provider remain user-editable in the in-game
+        # F10 menu. Never pin them in the launcher environment: that marks both
+        # settings as fixed and prevents turning interpolation on or off there.
+        Remove-Item Env:\LARP_FRAME_GENERATION,Env:\LARP_FRAME_GENERATOR -ErrorAction SilentlyContinue
+        if (-not $Preload) {
+            $log.AppendText("Frame Generation: controllo dal menu F10; su AMD richiede Upscaler = FSR.`r`n")
         }
-        if (-not $Preload -and $settings.FsrFrameGenerationEnabled -and $settings.FsrFrameGenerationProxy) {
+        if (-not $Preload -and $settings.FsrFrameGenerationProxy) {
             $env:LARP_FSR_FG_PROXY='1'
         } else {
             Remove-Item Env:\LARP_FSR_FG_PROXY -ErrorAction SilentlyContinue
@@ -436,7 +434,6 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
-    if ($config.PSObject.Properties['FsrFrameGenerationEnabled']) { $fsrFgEnabled.Checked=[bool]$config.FsrFrameGenerationEnabled }
     if ($config.PSObject.Properties['FsrFrameGenerationProxy']) { $fsrFgProxy.Checked=[bool]$config.FsrFrameGenerationProxy }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
     if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
