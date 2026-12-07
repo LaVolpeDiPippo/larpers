@@ -1,8 +1,8 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
 //! with the Windows username stripped out for safe bug reporting.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,21 +67,71 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+/// Validates the classic-ZIP fields before any values are narrowed to
+/// their on-disk u16/u32 representations.
+fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
+    if entries.len() > usize::from(u16::MAX) {
+        anyhow::bail!("zip has too many entries for the classic format: {}", entries.len());
+    }
+    let mut offset = 0u64;
+    let mut central = 0u64;
+    for (name, len) in entries {
+        let len = u64::try_from(*len).unwrap_or(u64::MAX);
+        let name_len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+        if name_len > u64::from(u16::MAX) {
+            anyhow::bail!("zip entry name is too long: {name:?} ({name_len} bytes)");
+        }
+        offset = offset.saturating_add(30).saturating_add(name_len).saturating_add(len);
+        central = central.saturating_add(46).saturating_add(name_len);
+        if len > u32::MAX as u64 || offset > u32::MAX as u64 {
+            anyhow::bail!("zip entry {name:?} exceeds the 32-bit classic ZIP limit");
+        }
+    }
+    if central > u32::MAX as u64 {
+        anyhow::bail!("zip central directory exceeds the 32-bit classic ZIP limit");
+    }
+    Ok(())
+}
+
+/// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
+fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
+    let first = out_dir.join(format!("larp-logs-{stamp}.zip"));
+    if !first.exists() {
+        return first;
+    }
+    for suffix in 1u64.. {
+        let candidate = out_dir.join(format!("larp-logs-{stamp}-{suffix}.zip"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the finite directory cannot contain every u64 suffix")
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
-    let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
+    validate_zip_sizes(&sizes)?;
+    // create_new closes the race between choosing an available name and creating it.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
     let mut offset = 0u32;
 
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
-        let size = data.len() as u32;
+        // Checked by validate_zip_sizes before the archive is created.
+        let size = u32::try_from(data.len()).expect("zip entry size validated");
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
         local.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        const UTF8_NAMES: u16 = 1 << 11;
+        local.extend_from_slice(&UTF8_NAMES.to_le_bytes()); // UTF-8 filenames
         local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -99,7 +149,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&UTF8_NAMES.to_le_bytes()); // UTF-8 filenames
         central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -115,15 +165,15 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(&offset.to_le_bytes());
         central.extend_from_slice(name_bytes);
 
-        offset = offset.wrapping_add((local.len() + data.len()) as u32);
+        offset += u32::try_from(local.len() + data.len()).expect("zip entry size validated");
     }
 
     let cd_offset = offset;
-    let cd_size = central.len() as u32;
+    let cd_size = u32::try_from(central.len()).expect("zip central directory size validated");
     f.write_all(&central)?;
 
     // End of central directory record
-    let count = entries.len() as u16;
+    let count = u16::try_from(entries.len()).expect("zip entry count validated");
     f.write_all(&0x0605_4B50u32.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
@@ -133,6 +183,28 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     f.write_all(&cd_offset.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
     Ok(())
+}
+
+/// Writes without overwriting an earlier archive. If another process
+/// creates the same timestamped name after it was checked, retry with a suffix.
+fn write_zip_unique(
+    out_dir: &Path,
+    stamp: u64,
+    entries: &[(String, Vec<u8>)],
+) -> Result<PathBuf> {
+    loop {
+        let dest = next_zip_path(out_dir, stamp);
+        match write_zip(&dest, entries) {
+            Ok(()) => return Ok(dest),
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+                }) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -196,8 +268,9 @@ pub fn run() -> Result<()> {
     } else {
         root.to_path_buf()
     };
-    let zip_path = out_dir.join(format!("larp-logs-{stamp}.zip"));
-    write_zip(&zip_path, &entries)?;
+    fs::create_dir_all(&out_dir)
+        .with_context(|| format!("creating log output folder {}", out_dir.display()))?;
+    let zip_path = write_zip_unique(&out_dir, stamp, &entries)?;
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
@@ -265,5 +338,40 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+}
+
+
+#[cfg(test)]
+mod zip_safety_tests {
+    use super::{next_zip_path, validate_zip_sizes, write_zip_unique};
+    use std::path::Path;
+
+    #[test]
+    fn rejects_classic_zip_overflow_before_writing() {
+        assert!(validate_zip_sizes(&[("ok.log", 32)]).is_ok());
+        assert!(validate_zip_sizes(&[("large.log", u32::MAX as usize + 1)]).is_err());
+        assert!(validate_zip_sizes(&[(&"n".repeat(usize::from(u16::MAX) + 1), 0)]).is_err());
+        let too_many = vec![("a", 0); usize::from(u16::MAX) + 1];
+        assert!(validate_zip_sizes(&too_many).is_err());
+    }
+
+    #[test]
+    fn chooses_a_new_name_when_a_same_second_archive_exists() {
+        let root = std::env::temp_dir().join(format!("larp-zip-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("larp-logs-123.zip");
+        std::fs::write(&first, b"keep").unwrap();
+        assert_eq!(
+            next_zip_path(&root, 123),
+            root.join("larp-logs-123-1.zip")
+        );
+        let entries = vec![("log.txt".to_owned(), b"hello".to_vec())];
+        let created = write_zip_unique(&root, 123, &entries).unwrap();
+        assert_eq!(created.file_name().unwrap(), "larp-logs-123-1.zip");
+        assert_eq!(std::fs::read(&first).unwrap(), b"keep");
+        assert!(std::fs::metadata(&created).unwrap().len() > 0);
+        let _ = std::fs::remove_dir_all(&root);
+        let _: &Path = &root;
     }
 }
