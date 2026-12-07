@@ -4,13 +4,15 @@
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
 //! of the title's.
 //!
-//! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
-//! generation"): AMD's replacement swap chain is not made, since
-//! [`crate::dlssfg`] shows and paces the pictures itself. The configuration
-//! and the preparation name `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`
-//! (the generation has no flags), which keeps the
-//! context off the swap chain, as AMD's sample does where it has no
-//! replacement swap chain (`fsrapirendermodule.cpp`).
+//! By default it is driven by hand (`frame-interpolation-api.md`, "Dispatch
+//! frame generation"): AMD's replacement swap chain is not made, since
+//! [`crate::dlssfg`] shows and paces the pictures itself. The opt-in
+//! `LARP_FSR_FG_PROXY=1` path instead lets AMD wrap and present the swap
+//! chain while its callbacks record generation. In the direct path the
+//! configuration and preparation name
+//! `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` (generation has
+//! no flags), keeping the context off the swap chain, as AMD's sample does
+//! where it has no replacement swap chain (`fsrapirendermodule.cpp`).
 //!
 //! A frame of the title's is given to it by three calls, in the order FSR 4
 //! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
@@ -251,8 +253,8 @@ struct WaitForPresents {
 }
 
 /// AMD's presentation path is opt-in while it is being validated. The
-/// launcher exposes this as a checked-by-default option; direct CLI runs
-/// require LARP_FSR_FG_PROXY=1 explicitly.
+/// launcher leaves it unchecked by default; direct CLI runs require
+/// LARP_FSR_FG_PROXY=1 explicitly.
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
