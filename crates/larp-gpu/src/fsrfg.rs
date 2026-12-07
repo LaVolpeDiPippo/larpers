@@ -499,12 +499,11 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
     // FSR's proxy presents both the title's real picture and its generated
-    // pictures through this callback. Count only generated pictures, and
-    // only after their output copy/composite was successfully recorded, so
-    // the F9 overlay reports the frames this path actually hands to DXGI.
-    // This callback is invoked for both AMD-presented real and generated
-    // pictures. In proxy mode it is the authoritative output count: the
-    // title's incoming Present is not itself an output presentation.
+    // pictures through this callback. Count every picture after its output
+    // copy/composite was successfully recorded; separately mark generated
+    // pictures so the F9 overlay can show both total output and the FG rate.
+    // In proxy mode this callback is authoritative: the title's incoming
+    // Present is a submission, not itself an output presentation.
     count_proxy_picture();
     crate::overlay::perf::presented();
     if p.generated {
