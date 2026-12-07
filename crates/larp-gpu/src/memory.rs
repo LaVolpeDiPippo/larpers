@@ -555,6 +555,15 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Drops the per-heap raw-memory view run when its owning HostHeap is
+/// destroyed. The descriptor heap address may be reused later.
+pub(crate) fn forget_heap(host: &HostHeap) {
+    let gone = memory()
+        .as_mut()
+        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+    drop(gone);
+}
+
 /// Where the directory is (diagnostics): 0 not made yet, 1 the PC's
 /// memory, 2 the card's.
 #[cfg(feature = "diagnostics")]
