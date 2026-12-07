@@ -11,6 +11,9 @@ pub const NT_SIGNATURE_SIZE: usize = 4;
 /// Size of `IMAGE_FILE_HEADER`.
 pub const FILE_HEADER_SIZE: usize = 20;
 
+/// `IMAGE_FILE_HEADER::SizeOfOptionalHeader` (u16).
+pub const FILE_HEADER_SIZE_OF_OPTIONAL_HEADER: usize = 16;
+
 /// `IMAGE_FILE_HEADER::Characteristics` (u16).
 pub const FILE_HEADER_CHARACTERISTICS: usize = 18;
 
@@ -78,13 +81,28 @@ pub fn file_header_offset(data: &[u8]) -> Option<usize> {
 
 /// Offset of data directory `index` from the start of the file.
 pub fn data_directory_offset(data: &[u8], index: usize) -> Option<usize> {
+    let file = file_header_offset(data)?;
+    let size_of_opt =
+        read_u16(data, file.checked_add(FILE_HEADER_SIZE_OF_OPTIONAL_HEADER)?)? as usize;
     let opt = optional_header_offset(data)?;
     let count = read_u32(data, opt.checked_add(OPT_NUMBER_OF_RVA_AND_SIZES)?)? as usize;
     if index >= count {
         return None;
     }
-    opt.checked_add(OPT_DATA_DIRECTORY)?
-        .checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)
+    let rel = OPT_DATA_DIRECTORY.checked_add(index.checked_mul(DATA_DIRECTORY_SIZE)?)?;
+    if rel.checked_add(DATA_DIRECTORY_SIZE)? > size_of_opt {
+        return None;
+    }
+    let at = opt.checked_add(rel)?;
+    if at.checked_add(DATA_DIRECTORY_SIZE)? > data.len() {
+        return None;
+    }
+    Some(at)
+}
+
+pub fn read_u16(data: &[u8], at: usize) -> Option<u16> {
+    let end = at.checked_add(2)?;
+    Some(u16::from_le_bytes(data.get(at..end)?.try_into().ok()?))
 }
 
 pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
@@ -95,4 +113,50 @@ pub fn read_u32(data: &[u8], at: usize) -> Option<u32> {
 pub fn read_u64(data: &[u8], at: usize) -> Option<u64> {
     let end = at.checked_add(8)?;
     Some(u64::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+}
+
+
+#[cfg(test)]
+mod data_directory_bounds_tests {
+    use super::*;
+
+    fn minimal_pe_header(size_of_opt: u16, count: u32, total_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        let lfanew: u32 = 0x40;
+        buf[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        let file = lfanew as usize + NT_SIGNATURE_SIZE;
+        buf[file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER..file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER + 2]
+            .copy_from_slice(&size_of_opt.to_le_bytes());
+        let opt = file + FILE_HEADER_SIZE;
+        buf[opt + OPT_NUMBER_OF_RVA_AND_SIZES..opt + OPT_NUMBER_OF_RVA_AND_SIZES + 4]
+            .copy_from_slice(&count.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn accepts_a_directory_inside_both_declared_header_and_buffer() {
+        let size = (OPT_DATA_DIRECTORY + 16 * DATA_DIRECTORY_SIZE) as u16;
+        let opt = 0x40 + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let buf = minimal_pe_header(size, 16, opt + usize::from(size));
+        assert_eq!(
+            data_directory_offset(&buf, dir::BOUND_IMPORT),
+            Some(opt + OPT_DATA_DIRECTORY + dir::BOUND_IMPORT * DATA_DIRECTORY_SIZE)
+        );
+    }
+
+    #[test]
+    fn refuses_directories_past_optional_header_even_when_buffer_is_longer() {
+        let size = (OPT_DATA_DIRECTORY + 6 * DATA_DIRECTORY_SIZE) as u16;
+        let buf = minimal_pe_header(size, 16, 0x200);
+        assert!(data_directory_offset(&buf, dir::BASERELOC).is_some());
+        assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn refuses_directories_past_the_end_of_the_buffer() {
+        let size = (OPT_DATA_DIRECTORY + 16 * DATA_DIRECTORY_SIZE) as u16;
+        let buf = minimal_pe_header(size, 16, 0xC8);
+        assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
+        assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
 }
