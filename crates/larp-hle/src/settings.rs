@@ -240,11 +240,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => {
+            // Accept the same preset names as upscaler_mode in settings.ini,
+            // as well as an explicit numeric scale.
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|choice| choice.text.eq_ignore_ascii_case(t))
+                .map(|choice| choice.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        },
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1140,5 +1145,53 @@ mod settings_text_tests {
         assert_eq!(decode_settings(b"\xEF\xBB\xBFpipeline_cache_dir = default\n"), "pipeline_cache_dir = default\n");
         assert!(decode_settings(&[0xFF, 0xFE, b'A', 0]).starts_with('A'));
         assert!(decode_settings(&[0xFF, 0xFE, b'A']).contains('\u{FFFD}'));
+    }
+}
+
+
+#[cfg(test)]
+mod upscaler_scale_env_tests {
+    use super::*;
+    use larp_game::settings::{Setting, Target, SETTINGS};
+
+    fn scale_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
+        let default = SETTINGS
+            .iter()
+            .find(|setting| setting.target == Target::UpscalerScale)
+            .expect("upscaler scale setting");
+        let setting = Setting {
+            env: Some(VAR),
+            ..*default
+        };
+        // SAFETY: this test uses a unique variable name and removes it before returning.
+        unsafe { std::env::set_var(VAR, value) };
+        let parsed = env(&setting);
+        // SAFETY: paired with the set above; no other code reads this test-only variable.
+        unsafe { std::env::remove_var(VAR) };
+        parsed
+    }
+
+    #[test]
+    fn upscaler_scale_environment_accepts_menu_preset_names() {
+        assert_eq!(
+            scale_from_env("quality"),
+            Some(("quality".to_owned(), 2.0 / 3.0))
+        );
+        assert_eq!(
+            scale_from_env(" Ultra Performance "),
+            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
+        );
+        assert_eq!(
+            scale_from_env("NATIVE"),
+            Some(("NATIVE".to_owned(), 1.0))
+        );
+    }
+
+    #[test]
+    fn upscaler_scale_environment_keeps_numeric_compatibility() {
+        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
+        assert_eq!(scale_from_env("0.2"), None);
+        assert_eq!(scale_from_env("junk"), None);
     }
 }
