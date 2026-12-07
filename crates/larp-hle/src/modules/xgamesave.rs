@@ -307,6 +307,9 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     out.sort();
+    // Recovery can see both the committed destination and an old layout
+    // whose removal was interrupted by a crash. Report each container once.
+    out.dedup();
     out
 }
 
