@@ -1679,6 +1679,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
+    let on_any = |vks: &[u8]| -> f32 {
+        if vks.iter().copied().any(|vk| key_held(keys, vk)) {
+            1.0
+        } else {
+            0.0
+        }
+    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
