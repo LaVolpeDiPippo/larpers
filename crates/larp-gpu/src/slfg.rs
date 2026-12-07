@@ -833,8 +833,14 @@ pub(crate) fn after_present() {
     if code != 0 {
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let actually_presented = state.num_frames_actually_presented.max(1);
+    FG_PER.store(actually_presented, Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    // Streamline's count includes the title's real frame. F9's FG figure
+    // must count only the additional interpolated frames it actually showed.
+    for _ in 1..actually_presented {
+        crate::overlay::perf::generated_presented();
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
