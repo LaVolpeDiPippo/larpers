@@ -14605,6 +14605,16 @@ extern "system" fn window_proc(
 /// buffers keep the title's size and stretch to the window, as they do to
 /// a window of any size, so neither the copy into them nor frame
 /// generation (made for the picture's size) is told anything.
+/// What the layer does after Alt+Enter changed the visible window:
+/// the F10 menu keeps the resulting mode so it stays consistent with the
+/// next launch. Only the user's Alt+Enter key path invokes this callback.
+static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Registers the settings callback for Alt+Enter mode changes.
+pub fn on_alt_enter(switched: fn(bool)) {
+    let _ = ON_ALT_ENTER.set(switched);
+}
+
 /// Private message posted from the render thread to switch `hwnd` to
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
@@ -14686,8 +14696,18 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
         switch_borderless(HWND(hwnd));
+        report_key_switch(ON_ALT_ENTER.get());
     }
     true
+}
+
+/// Reports the mode actually left on screen. If a switch failed, WINDOWED
+/// remains unchanged, so the callback receives the unchanged mode.
+fn report_key_switch(switched: Option<&fn(bool)>) {
+    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if let Some(switched) = switched {
+        switched(borderless);
+    }
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.
@@ -14832,3 +14852,53 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+
+#[cfg(test)]
+mod alt_enter_callback_tests {
+    use super::{WINDOWED, Windowed, report_key_switch};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_DESC;
+    use windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT;
+
+    static GIVEN: AtomicU8 = AtomicU8::new(0);
+
+    fn record(borderless: bool) {
+        GIVEN.store(if borderless { 2 } else { 1 }, Ordering::SeqCst);
+    }
+
+    fn set_windowed(value: Option<Windowed>) {
+        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+
+    fn previous_window() -> Windowed {
+        Windowed {
+            hwnd: 1,
+            style: 0,
+            ex_style: 0,
+            placement: WINDOWPLACEMENT::default(),
+            topmost: false,
+        }
+    }
+
+    #[test]
+    fn reports_the_resulting_window_mode() {
+        let callback: fn(bool) = record;
+        set_windowed(Some(previous_window()));
+        report_key_switch(Some(&callback));
+        let borderless = GIVEN.load(Ordering::SeqCst);
+
+        set_windowed(None);
+        report_key_switch(Some(&callback));
+        let windowed = GIVEN.load(Ordering::SeqCst);
+
+        GIVEN.store(0, Ordering::SeqCst);
+        report_key_switch(None);
+        let unregistered = GIVEN.load(Ordering::SeqCst);
+        set_windowed(None);
+
+        assert_eq!(borderless, 2);
+        assert_eq!(windowed, 1);
+        assert_eq!(unregistered, 0);
+    }
+}
