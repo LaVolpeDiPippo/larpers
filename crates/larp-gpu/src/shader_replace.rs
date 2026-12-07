@@ -235,7 +235,19 @@ pub fn open() -> Result<(), String> {
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|value| off_value(&value))
+}
+
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|text| !text.is_empty()).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -248,21 +260,30 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
+        return Ok(dir);
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
+    let looked = candidates(at);
+    looked.iter().find(|dir| dir.is_dir()).cloned().ok_or_else(|| {
+        let looked: Vec<String> = looked.iter().map(|dir| dir.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
     })
+}
+
+/// Search the executable's folder first, then the ordinary Cargo target folder
+/// (plain cargo build), then the target folder for an explicit --target build.
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("shader-replace"))
+        .collect()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -280,6 +301,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
     });
     paths.sort();
+    // Keep the names from the single directory enumeration for the warning below.
+    let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -366,6 +389,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -375,6 +401,100 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         "shader replacements: folder read"
     );
     Ok(files)
+}
+
+/// The file names of the paths already enumerated (non-Unicode names omitted).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
+        .collect()
+}
+
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Explain why a folder with no usable DXIL replacements is probably the
+/// source directory, rather than the compiled folder. With zero replacements,
+/// translated ray-tracing programs may not work correctly under host RT.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|name| is_hlsl(name)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL source files (.hlsl), not compiled .dxil files; use target\\shader-replace (or bin\\shader-replace in a package). Without them ray-traced shadows and reflections may be missing"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated; ray-traced shadows and reflections may be missing (use LARP_SHADER_REPLACE=0 to disable replacements deliberately)".to_owned()
+    })
+}
+
+#[cfg(test)]
+mod replacement_env_tests {
+    use super::{candidates, file_names, is_hlsl, named_folder, nothing_usable, off_value};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn replacement_disable_values_are_case_and_space_insensitive() {
+        for value in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(value), "{value:?}");
+        }
+        for value in ["1", r"D:\\shaders", "offline"] {
+            assert!(!off_value(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn named_folder_trims_command_prompt_trailing_space() {
+        assert_eq!(
+            named_folder(OsStr::new(r"D:\\larp\\shader-replace ")),
+            Some(PathBuf::from(r"D:\\larp\\shader-replace"))
+        );
+        assert_eq!(named_folder(OsStr::new("   ")), None);
+        assert_eq!(
+            named_folder(OsStr::new(r"D:\\larp\\shader-replace")),
+            Some(PathBuf::from(r"D:\\larp\\shader-replace"))
+        );
+    }
+
+    #[test]
+    fn replacement_candidates_cover_plain_and_explicit_target_builds() {
+        let target = Path::new("repo").join("target");
+        let plain = target.join("release");
+        assert_eq!(
+            candidates(&plain),
+            vec![
+                plain.join("shader-replace"),
+                target.join("shader-replace"),
+                Path::new("repo").join("shader-replace")
+            ]
+        );
+        let explicit = target.join("x86_64-pc-windows-msvc").join("release");
+        assert_eq!(candidates(&explicit)[2], target.join("shader-replace"));
+    }
+
+    #[test]
+    fn source_only_replacement_folder_is_explained() {
+        let names = vec![
+            "1234567890abcdef.compute.hlsl".to_owned(),
+            "1234567890abcdef.compute.views".to_owned(),
+        ];
+        let warning = nothing_usable(0, &names).unwrap();
+        assert!(warning.contains("1 HLSL source"));
+        assert!(warning.contains("target\\shader-replace"));
+        assert!(nothing_usable(0, &[]).unwrap().contains("no usable replacement"));
+        assert_eq!(nothing_usable(1, &names), None);
+        assert!(is_hlsl("shader.HLSL"));
+        assert!(!is_hlsl("shader.dxil"));
+        assert_eq!(file_names(&[PathBuf::from("a.dxil")]), ["a.dxil"]);
+    }
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
