@@ -81,6 +81,23 @@ During this operation, the launcher shows a live counter (`processed / total`), 
 
 The offline preloader still uses RAM for shader containers, translations and simultaneous driver compiles, but it does not load the game's executable/assets/working set. The optional thread selector sets `LARP_PRELOAD_THREADS`; use **low** or **medium** to reduce compile concurrency and memory pressure, or **Automatico** to let LARP choose based on CPU and system RAM.
 
+## Runtime logs and diagnostic ZIP
+
+When you start the game or the offline preloader from the launcher, it now captures both process streams automatically. Files are created beside the selected `larp.exe`:
+
+- `logs\larp-runtime-<timestamp>.log`: tracing output, including FSR/Frame Generation provider selection, context creation and runtime errors.
+- `logs\larp-console-<timestamp>.log`: normal console output from LARP.
+
+The launcher sets `LARP_LOG=debug`. A regular release build is intentionally capped at INFO, so it records startup, selected providers, Frame Generation activation and errors. For periodic DEBUG counters (including generated/presented frame statistics), build the diagnostic profile:
+
+```powershell
+cargo build --profile diag -p larp --features diagnostics
+```
+
+The diagnostic executable is `target\diag\larp.exe`. Use **Rileva percorsi** after building it; the launcher checks the diagnostic executable before the ordinary release build.
+
+After closing the game, use **Apri cartella log** to inspect the two files or **Crea ZIP log** to generate a redacted diagnostic archive in the same `logs` folder. The ZIP command also includes available LARP settings and crash logs; it removes the current Windows username from text files before packaging. Send me the ZIP rather than only the launcher status text.
+
 ## Source build vs. ready-to-run package
 
 The supplied source ZIP does not contain a compiled Windows executable or the packaged `bin\` runtime folders. In a source checkout, build the executable with:
