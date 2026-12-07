@@ -373,10 +373,10 @@ pub(crate) struct UiPlanes {
     pub format: DXGI_FORMAT,
 }
 
-/// The swap chain may still be presenting a few earlier frames while the
-/// title records newer ones. Keep enough frame-keyed UI snapshots for that
-/// queue; never reuse the newest UI image for an older frame.
-const UI_FRAMES_RETAINED: u64 = 8;
+/// The swap chain may still be presenting earlier frames while the
+/// title records newer ones. Keep the current frame and three preceding
+/// snapshots as a small safety margin for the asynchronous callback queue.
+const UI_FRAMES_RETAINED: u64 = 3;
 static INTERFACES: std::sync::Mutex<BTreeMap<u64, Arc<UiPlanes>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
