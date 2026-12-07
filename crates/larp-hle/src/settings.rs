@@ -404,9 +404,37 @@ fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }
 
+/// Decodes a settings file as text: UTF-16 by BOM, otherwise UTF-8 with
+/// invalid bytes replaced. PowerShell 5's redirection and Out-File write
+/// UTF-16LE by default, so strict read_to_string would otherwise ignore the
+/// whole file and later save defaults over it.
+fn decode_settings(bytes: &[u8]) -> String {
+    let decode_utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let mut words = rest.chunks_exact(2);
+        let text: String = char::decode_utf16(words.by_ref().map(|pair| word([pair[0], pair[1]])))
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect();
+        if words.remainder().is_empty() {
+            text
+        } else {
+            format!("{text}\u{FFFD}")
+        }
+    };
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => decode_utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => decode_utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned()
+}
+
+fn read_text(path: &Path) -> std::io::Result<String> {
+    Ok(decode_settings(&std::fs::read(path)?))
+}
+
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
+    let text = read_text(&menu_path(settings)).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
@@ -429,8 +457,19 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir"];
 /// settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    layer_value_in(&text, key)
+    let text = read_text(settings).ok()?;
+    // A replacement character in a path (for example an ANSI code-page
+    // byte) cannot identify an existing directory, so treat that key as
+    // absent rather than using a corrupted value.
+    let value = layer_value_in(&text, key)?;
+    if value.contains('\u{FFFD}') {
+        tracing::warn!(
+            "settings: {} `{key}` contains a byte that is not valid UTF-8/UTF-16 text; value ignored",
+            settings.display()
+        );
+        return None;
+    }
+    Some(value)
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -520,7 +559,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -544,6 +583,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Say where malformed bytes were replaced before a later save
+    // normalizes the file to UTF-8.
+    for (i, line) in text.lines().enumerate() {
+        if line.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} line {} contains a byte that is not valid UTF-8/UTF-16 text; read as U+FFFD",
+                path.display(),
+                i + 1
+            );
+        }
+    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -1050,5 +1100,45 @@ mod taa_tests {
         assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
         assert_eq!(effective_block_value("taa", None, true, true), None);
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    }
+}
+
+
+#[cfg(test)]
+mod settings_text_tests {
+    use super::{decode_settings, layer_value_in};
+
+    fn utf16(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut bytes = if little_endian { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        bytes.extend(text.encode_utf16().flat_map(|w| {
+            if little_endian { w.to_le_bytes() } else { w.to_be_bytes() }
+        }));
+        bytes
+    }
+
+    #[test]
+    fn reads_utf16_settings_written_by_windows_tools() {
+        let text = "pipeline_cache_dir = D:\\cache\\pipelines\r\n";
+        assert_eq!(decode_settings(&utf16(text, true)), text);
+        assert_eq!(decode_settings(&utf16(text, false)), text);
+    }
+
+    #[test]
+    fn reads_ansi_comment_bytes_but_does_not_use_a_corrupted_path() {
+        let text = decode_settings(b"; r\\xE9glages\npipeline_cache_dir = D:\\cache\n");
+        assert!(text.contains("U+FFFD") || text.contains('\u{FFFD}'));
+        assert_eq!(layer_value_in("pipeline_cache_dir = D:\\cache\n", "pipeline_cache_dir").as_deref(), Some(r"D:\cache"));
+        assert_eq!(
+            layer_value_in("pipeline_cache_dir = D:\\cach\u{FFFD}\n", "pipeline_cache_dir")
+                .filter(|value| !value.contains('\u{FFFD}')),
+            None
+        );
+    }
+
+    #[test]
+    fn strips_utf8_bom_and_replaces_truncated_utf16() {
+        assert_eq!(decode_settings(b"\xEF\xBB\xBFpipeline_cache_dir = default\n"), "pipeline_cache_dir = default\n");
+        assert!(decode_settings(&[0xFF, 0xFE, b'A', 0]).starts_with('A'));
+        assert!(decode_settings(&[0xFF, 0xFE, b'A']).contains('\u{FFFD}'));
     }
 }
