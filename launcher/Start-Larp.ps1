@@ -241,7 +241,7 @@ function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
             if ([string]::IsNullOrWhiteSpace($configuredPath)) {
                 $log.AppendText("AMD FSR: percorso personalizzato non impostato e loader non trovato nella cartella automatica fsr accanto a larp.exe.`r`n")
             } else {
-                $log.AppendText("AMD FSR: il percorso configurato non contiene $loaderName: $configuredPath; loader automatico non trovato in $fallbackPath.`r`n")
+                $log.AppendText("AMD FSR: il percorso configurato non contiene ${loaderName}: $configuredPath; loader automatico non trovato in $fallbackPath.`r`n")
             }
             $Path = $null
         }
