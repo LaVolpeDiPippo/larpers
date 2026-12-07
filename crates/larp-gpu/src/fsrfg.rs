@@ -488,6 +488,13 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     }
     to(output, last, output_state);
     to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    // FSR's proxy presents both the title's real picture and its generated
+    // pictures through this callback. Count only generated pictures, and
+    // only after their output copy/composite was successfully recorded, so
+    // the F9 overlay reports the frames this path actually hands to DXGI.
+    if p.generated {
+        crate::overlay::perf::generated_presented();
+    }
     OK
 }
 
