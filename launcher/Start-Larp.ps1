@@ -216,6 +216,22 @@ $log.Location=New-Object System.Drawing.Point(22,748); $log.Size=New-Object Syst
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
+function Read-OptionsValue([string]$Name) {
+    $optionsPath = Join-Path $script:Root 'options.ini'
+    if (-not (Test-Path -LiteralPath $optionsPath -PathType Leaf)) { return $null }
+    # File.ReadAllText honours UTF-8/UTF-16 BOMs, including files saved by PowerShell 5.
+    $contents = [System.IO.File]::ReadAllText($optionsPath)
+    foreach ($line in ($contents -split '\r?\n')) {
+        $entry = ($line -split '[;#]', 2)[0].Trim()
+        if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+        $parts = $entry -split '=', 2
+        if ($parts.Count -eq 2 -and [string]::Equals($parts[0].Trim(), $Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $parts[1].Trim()
+        }
+    }
+    return $null
+}
+
 function Read-Settings {
     return @{ LarpExecutable=$script:Boxes.LarpExecutable.Text.Trim(); GameDirectory=$script:Boxes.GameDirectory.Text.Trim();
         CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
@@ -322,6 +338,14 @@ function Start-Larp([bool]$Preload) {
         $env:LARP_CACHE_DIR=$settings.CacheDirectory
         $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        # AMD's release option is kept in options.ini; the runtime consumes the
+        # same value through LARP_FSR_FG_VERSION. Blank/missing leaves any
+        # caller-provided environment value untouched.
+        $fsrFgVersion = Read-OptionsValue 'fsr_fg_version'
+        if (-not [string]::IsNullOrWhiteSpace($fsrFgVersion)) {
+            $env:LARP_FSR_FG_VERSION = $fsrFgVersion
+            $log.AppendText("AMD FSR Frame Generation provider: $fsrFgVersion (options.ini)." + [Environment]::NewLine)
+        }
         # Release builds cap logging at INFO; diagnostic builds also emit DEBUG counters.
         $env:LARP_LOG='debug'
 
