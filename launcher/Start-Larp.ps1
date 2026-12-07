@@ -224,44 +224,56 @@ function Save-Settings {
     $log.AppendText("Configurazione salvata.`r`n")
 }
 function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        $log.AppendText("AMD FSR: percorso SDK non configurato; FSR rimane non disponibile.`r`n")
-        return
+    $exeDirectory = Split-Path -Path $Executable -Parent
+    $configuredPath = $Path
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
+        $fallbackPath = Join-Path $exeDirectory 'fsr'
+        if (Test-Path -LiteralPath $fallbackPath -PathType Container) {
+            $Path = $fallbackPath
+            $log.AppendText("AMD FSR: uso il percorso automatico accanto a larp.exe: $Path`r`n")
+        } else {
+            if ([string]::IsNullOrWhiteSpace($configuredPath)) {
+                $log.AppendText("AMD FSR: percorso personalizzato non impostato e cartella automatica fsr non trovata accanto a larp.exe.`r`n")
+            } else {
+                $log.AppendText("AMD FSR: cartella configurata non trovata: $configuredPath; verificata anche la cartella automatica fsr accanto a larp.exe.`r`n")
+            }
+            $Path = $null
+        }
     }
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
-        $log.AppendText("AMD FSR: cartella SDK non trovata: $Path`r`n")
-        return
+
+    if ($Path) {
+        $expected = @(
+            'amd_fidelityfx_loader_dx12.dll',
+            'amd_fidelityfx_upscaler_dx12.dll',
+            'amd_fidelityfx_framegeneration_dx12.dll'
+        )
+        $missing = @()
+        foreach ($file in $expected) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Path $file) -PathType Leaf)) { $missing += $file }
+        }
+        if ($missing.Count -gt 0) {
+            $log.AppendText("AMD FSR: cartella incompleta ($Path); DLL mancanti: $($missing -join ', '). Il runtime potrebbe non offrire upscaling o Frame Generation.`r`n")
+        } else {
+            $badSignatures = @()
+            foreach ($file in $expected) {
+                try {
+                    $signature = Get-AuthenticodeSignature -FilePath (Join-Path $Path $file) -ErrorAction Stop
+                    if ($signature.Status -ne 'Valid') { $badSignatures += "$file ($($signature.Status))" }
+                } catch { $badSignatures += "$file (verifica non riuscita)" }
+            }
+            if ($badSignatures.Count -eq 0) {
+                $log.AppendText("AMD FSR: loader, upscaler e frame generation presenti; firme Authenticode valide. Il log LARP confermerà le versioni effettivamente offerte.`r`n")
+            } else {
+                $log.AppendText("AMD FSR: attenzione, firme Authenticode non valide o non verificabili: $($badSignatures -join ', ').`r`n")
+            }
+        }
     }
-    $expected = @(
-        'amd_fidelityfx_loader_dx12.dll',
-        'amd_fidelityfx_upscaler_dx12.dll',
-        'amd_fidelityfx_framegeneration_dx12.dll'
-    )
-    $missing = @()
-    foreach ($file in $expected) {
-        if (-not (Test-Path -LiteralPath (Join-Path $Path $file) -PathType Leaf)) { $missing += $file }
-    }
-    if ($missing.Count -gt 0) {
-        $log.AppendText("AMD FSR: cartella incompleta; DLL mancanti: $($missing -join ', '). FSR 4.1.2 / Frame Generation 4.0.2 potrebbero non essere disponibili.`r`n")
-        return
-    }
-    $badSignatures = @()
-    foreach ($file in $expected) {
-        try {
-            $signature = Get-AuthenticodeSignature -FilePath (Join-Path $Path $file) -ErrorAction Stop
-            if ($signature.Status -ne 'Valid') { $badSignatures += "$file ($($signature.Status))" }
-        } catch { $badSignatures += "$file (verifica non riuscita)" }
-    }
-    if ($badSignatures.Count -eq 0) {
-        $log.AppendText("AMD FSR: loader + upscaler + frame generation DLL presenti; firme Authenticode valide. Controlla il log LARP per verificare le versioni effettivamente offerte.`r`n")
-    } else {
-        $log.AppendText("AMD FSR: attenzione, firme Authenticode non valide o non verificabili: $($badSignatures -join ', '). Usa i DLL firmati del pacchetto ufficiale AMD SDK 2.4.`r`n")
-    }    $exeDirectory = Split-Path -Path $Executable -Parent
+
     $agilityCore = Join-Path $exeDirectory 'D3D12\D3D12Core.dll'
     if (Test-Path -LiteralPath $agilityCore -PathType Leaf) {
         $log.AppendText("D3D12 Agility: D3D12Core.dll presente accanto a larp.exe.`r`n")
     } else {
-        $log.AppendText("D3D12 Agility: D3D12\D3D12Core.dll non trovato accanto a larp.exe; FSR Frame Generation 4.0.2 richiede Agility SDK 1.4.9 o superiore. Verifica il runtime Direct3D 12 del pacchetto.`r`n")
+        $log.AppendText("D3D12 Agility: D3D12\D3D12Core.dll non trovato accanto a larp.exe; verifica che il pacchetto includa il runtime D3D12 Agility richiesto dalla versione FSR FG installata.`r`n")
     }
 }
 function Start-Larp([bool]$Preload) {
