@@ -153,14 +153,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot, or accelerate in a vehicle.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot, or brake/reverse in a vehicle.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -1824,6 +1824,16 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    /// W / S drive only with keyboard_driving on; the controls help says so.
+    #[test]
+    fn gas_and_brake_rows_name_the_keyboard_driving_toggle() {
+        for key in ["move_up", "move_down"] {
+            let meta = CONTROLS.iter().find(|m| m.key == key).expect("a row");
+            assert!(meta.about.contains("Keyboard driving"), "{key}: {}", meta.about);
+            assert!(meta.about.contains("restart"), "{key}: {}", meta.about);
+        }
     }
 
     #[test]
