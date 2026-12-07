@@ -58,10 +58,6 @@ struct UpscaleVersion {
 /// `ffxApiMessage`.
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
-/// FFX_UPSCALER_VERSION from the AMD FSR SDK 2.4 headers (ffx_upscale.h).
-/// The title's Xbox header version is not the version of the PC SDK ABI.
-const UPSCALER_VERSION_4_1_2: u32 = (4 << 22) | (1 << 12) | 2;
-
 /// `ffxDispatchDescUpscale` (its booleans as bytes, as the title writes
 /// them).
 #[repr(C)]
@@ -287,41 +283,35 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     };
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    // This is the PC runtime's API header version, not the title's original
-    // Xbox-side version. The configured AMD runtime is the SDK 2.4 package,
-    // whose sample always passes FFX_UPSCALER_VERSION (4.1.2), even when
-    // hardware causes the effect itself to fall back to FSR 3.1.6. DittoSR
-    // retains the title version because it is a separate, older runtime.
-    let header_version = match library {
-        ffx::Library::Amd => Some(UPSCALER_VERSION_4_1_2),
-        ffx::Library::Ditto => title_version(desc),
-    };
-    let available_versions = ffx::versions(library, ffx::CREATE_UPSCALE);
+    // Use the version the title supplied in its FFX header, as the AMD 1.2.0
+    // build does. This is the API header version, separate from the provider
+    // selected below (which may be FSR 4 or 3.1 depending on the card).
+    let version = title_version(desc);
     let mut version_desc = UpscaleVersion {
         header: Header::new(ffx::CREATE_UPSCALE_VERSION),
-        version: header_version.unwrap_or(0),
+        version: version.unwrap_or(0),
     };
     let mut override_desc = std::env::var("LARP_FSR_VERSION")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .and_then(|want| {
-            available_versions
-                .iter()
-                .find(|(_, name)| name.as_str() == want.as_str() || name.starts_with(&format!("{want}.")))
+            ffx::versions(library, ffx::CREATE_UPSCALE)
+                .into_iter()
+                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
                 .map(|(id, name)| {
                     tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
                     ffx::OverrideVersion {
                         header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: *id,
+                        version_id: id,
                     }
                 })
         });
     let mut flags = title.flags;
-    if without_auto_exposure() {
+    if library == ffx::Library::Amd && without_auto_exposure() {
         flags &= !AUTO_EXPOSURE;
     }
-    if header_version.is_some() {
+    if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
         }
@@ -358,7 +348,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
-        headers = header_version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
+        headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );
