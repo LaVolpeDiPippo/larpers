@@ -172,6 +172,38 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest
+/// core class. In `ccd` mode, choose one sufficiently large equal-sized L3
+/// domain when the CPU has multiple CCDs.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if one_domain
+        && masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where the
 /// sizes of those caches differ (a processor with the stacked cache on one
@@ -192,8 +224,7 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
@@ -201,6 +232,8 @@ fn better() -> Option<u64> {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    /// `fast`, but choose one sufficiently large L3 domain on a symmetric multi-CCD CPU.
+    Ccd,
     Title,
     Free,
 }
@@ -210,11 +243,12 @@ fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+            Ok("ccd") => Mode::Ccd,
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, ccd, title and free; fast is used");
                 Mode::Fast
             }
         };
@@ -242,7 +276,7 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
 }
 
 fn chosen() -> Option<usize> {
@@ -509,5 +543,32 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+
+#[cfg(test)]
+mod ccd_selection_tests {
+    use super::{largest_cache_mask, CONSOLE_PROCESSORS};
+
+    #[test]
+    fn ccd_mode_picks_one_sufficient_equal_sized_l3_domain() {
+        let fast = (1u64 << 32) - 1;
+        let half = (1u64 << 16) - 1;
+        let caches = [(32, half), (32, half << 16)];
+
+        assert_eq!(largest_cache_mask(&caches, fast, false), fast);
+        assert_eq!(largest_cache_mask(&caches, fast, true), half);
+    }
+
+    #[test]
+    fn ccd_mode_keeps_the_union_when_no_domain_can_host_the_title() {
+        let fast = (1u64 << 16) - 1;
+        let half = (1u64 << 8) - 1;
+        let caches = [(32, half), (32, half << 8)];
+
+        assert_eq!(largest_cache_mask(&caches, fast, true), fast);
+        assert_eq!(half.count_ones() * 2, 16);
+        assert!(half.count_ones() < CONSOLE_PROCESSORS as u32);
     }
 }
