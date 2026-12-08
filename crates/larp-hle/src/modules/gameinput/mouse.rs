@@ -888,10 +888,6 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
-pub(crate) fn controls_path() -> PathBuf {
-    store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
-}
-
 pub(crate) fn set_capturing_rebind(capturing: bool) {
     REBIND_CAPTURING.store(capturing, Ordering::Relaxed);
     REBIND_MOUSE_VK.store(0, Ordering::Relaxed);
