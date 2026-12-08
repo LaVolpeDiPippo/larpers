@@ -191,9 +191,27 @@ $pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
 $pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
 $pipelineHoldDrawn.Checked=$false
 $pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,625)
-$pipelineHoldDrawn.Size=New-Object System.Drawing.Size(620,22)
+$pipelineHoldDrawn.Size=New-Object System.Drawing.Size(410,22)
 $pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($pipelineHoldDrawn)
+$descriptorStripesLabel = New-Object System.Windows.Forms.Label
+$descriptorStripesLabel.Text='Lock descrittori'
+$descriptorStripesLabel.Location=New-Object System.Drawing.Point(445,628)
+$descriptorStripesLabel.Size=New-Object System.Drawing.Size(108,22)
+$form.Controls.Add($descriptorStripesLabel)
+$descriptorStripes = New-Object System.Windows.Forms.ComboBox
+$descriptorStripes.DropDownStyle='DropDownList'
+[void]$descriptorStripes.Items.AddRange(@(
+    '0 - Standard | 64 lock | 4 KiB',
+    '1 - Bilanciato | 1.024 lock | 64 KiB',
+    '2 - Parallelismo alto | 16.384 lock | 1 MiB'
+))
+$descriptorStripes.SelectedIndex=0
+$descriptorStripes.Location=New-Object System.Drawing.Point(560,623)
+$descriptorStripes.Size=New-Object System.Drawing.Size(340,26)
+$form.Controls.Add($descriptorStripes)
+$descriptorStripesTip = New-Object System.Windows.Forms.ToolTip
+$descriptorStripesTip.SetToolTip($descriptorStripes, 'Sceglie quante stripe di lock proteggono gli slot dei descrittori. Il runtime legge la scelta quando crea gli heap; la modifica richiede un nuovo avvio di LARP.')
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
 $hint.Location=New-Object System.Drawing.Point(22,649); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
@@ -239,7 +257,8 @@ function Read-Settings {
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
         FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
-        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked }
+        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
+        DescriptorStripes=[int]$descriptorStripes.SelectedIndex }
 }
 function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
@@ -346,6 +365,20 @@ function Start-Larp([bool]$Preload) {
             $env:LARP_FSR_FG_VERSION = $fsrFgVersion
             $log.AppendText("AMD FSR Frame Generation provider: $fsrFgVersion (options.ini)." + [Environment]::NewLine)
         }
+
+        # Descriptor lock striping is selected before larp.exe starts. The
+        # runtime reads it when each descriptor heap is created, so changing
+        # the selection requires starting a new LARP process.
+        if (-not $Preload) {
+            $descriptorMode = [Math]::Max(0,[Math]::Min(2,[int]$settings.DescriptorStripes))
+            $descriptorLockCounts = @(64,1024,16384)
+            $descriptorMemory = @('4 KiB','64 KiB','1 MiB')
+            $env:LARP_DESCRIPTOR_STRIPES = [string]$descriptorMode
+            $log.AppendText(("Lock descrittori: modalità {0} — {1:N0} lock, circa {2} per heap." -f $descriptorMode,$descriptorLockCounts[$descriptorMode],$descriptorMemory[$descriptorMode]) + [Environment]::NewLine)
+        } else {
+            Remove-Item Env:\LARP_DESCRIPTOR_STRIPES -ErrorAction SilentlyContinue
+        }
+
         # Release builds cap logging at INFO; diagnostic builds also emit DEBUG counters.
         $env:LARP_LOG='debug'
 
@@ -540,6 +573,11 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['FsrExperimentalSwapChain']) { $fsrFgProxy.Checked=[bool]$config.FsrExperimentalSwapChain }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
     if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
+    if ($config.PSObject.Properties['DescriptorStripes']) {
+        $mode = [int]$config.DescriptorStripes
+        if ($mode -lt 0 -or $mode -gt 2) { $mode = 0 }
+        $descriptorStripes.SelectedIndex = $mode
+    }
 }
 if (-not $defaultExe) { $status.Text='larp.exe non trovato. Compila con cargo build --release -p larp oppure seleziona il binario.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
 elseif (-not $defaultGame) { $status.Text='Gioco non trovato: seleziona la cartella con game_scarlett_master.exe.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
