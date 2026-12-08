@@ -323,7 +323,9 @@ function Ensure-D3D12AgilityRuntime([string]$Executable) {
         }
 
         $extractDirectory = Join-Path $workDirectory 'extract'
-        Expand-Archive -LiteralPath $packagePath -DestinationPath $extractDirectory -Force
+        # NuGet packages are ZIP containers, but Expand-Archive rejects the .nupkg extension on Windows PowerShell 5.1.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($packagePath, $extractDirectory)
         $sourceDirectory = Join-Path $extractDirectory 'build\native\bin\x64'
         $sourceCore = Join-Path $sourceDirectory 'D3D12Core.dll'
         $sourceLayers = Join-Path $sourceDirectory 'd3d12SDKLayers.dll'
