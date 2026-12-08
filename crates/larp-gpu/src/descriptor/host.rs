@@ -531,6 +531,14 @@ impl HostHeap {
             .and_then(|value| value.trim().parse::<u8>().ok())
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, stripe_mode);
+        static STRIPES_REPORTED: std::sync::Once = std::sync::Once::new();
+        STRIPES_REPORTED.call_once(|| {
+            tracing::info!(
+                mode = stripe_mode,
+                locks = stripes.len(),
+                "descriptor locks: selected mode for host descriptor heaps"
+            );
+        });
         let h = HostHeap {
             heap,
             cpu,
