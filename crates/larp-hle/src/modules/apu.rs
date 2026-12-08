@@ -430,10 +430,14 @@ impl Stream {
             result.error = E_INVALIDARG;
             return;
         }
+        // Count frames already buffered from earlier commands before adding
+        // this command's input. Those frames can become convertible now too.
+        let unconverted_before = converter.input.len() / channels;
+        let mut frames: Vec<f32> = Vec::new();
         if input_length > 0 {
             // SAFETY: non-null input in the title's connection memory with a non-zero length.
             let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-            let frames: Vec<f32> = match &mut self.decoder {
+            frames = match &mut self.decoder {
                 Some(decoder) => {
                     let mut pcm = vec![0f32; MAX_FRAMES * channels];
                     let Ok(decoded) = decoder.decode(bytes, MAX_FRAMES, &mut pcm) else {
