@@ -1,4 +1,4 @@
-#requires -version 5.1
+﻿#requires -version 5.1
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -374,7 +374,8 @@ function Start-Larp([bool]$Preload) {
             $descriptorLockCounts = @(64,1024,16384)
             $descriptorMemory = @('4 KiB','64 KiB','1 MiB')
             $env:LARP_DESCRIPTOR_STRIPES = [string]$descriptorMode
-            $log.AppendText(("Lock descrittori: modalità {0} — {1:N0} lock, circa {2} per heap." -f $descriptorMode,$descriptorLockCounts[$descriptorMode],$descriptorMemory[$descriptorMode]) + [Environment]::NewLine)
+            $lockMessage = 'Descriptor locks: mode ' + [string]$descriptorMode + ' (' + [string]$descriptorLockCounts[$descriptorMode] + ' locks, about ' + $descriptorMemory[$descriptorMode] + ' per heap).'
+            $log.AppendText($lockMessage + [Environment]::NewLine)
         } else {
             Remove-Item Env:\LARP_DESCRIPTOR_STRIPES -ErrorAction SilentlyContinue
         }
