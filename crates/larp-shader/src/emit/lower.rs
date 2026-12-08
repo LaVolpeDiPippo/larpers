@@ -2021,6 +2021,31 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// Whether dynamic, uniform pixel-shader heap indices are scalarized before the heap clamp.
+/// Windows AMD drivers can miscompile a VGPR descriptor index in `createHandleFromHeap`
+/// (RDNA 2/3/4, including the Tourist Trap pair in #2711); WaveReadLaneFirst keeps the
+/// index scalar. Compute shaders are deliberately not changed.
+/// Enabled by default on Windows AMD only; `LARP_HEAP_FIRST_LANE=0|1` overrides it.
+pub fn heap_first_lane_enabled() -> bool {
+    heap_first_lane_for(
+        host_is_amd(),
+        super::on_wine(),
+        std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
+    )
+}
+
+pub(super) fn heap_first_lane_for(
+    is_amd: bool,
+    on_wine: bool,
+    override_val: Option<&str>,
+) -> bool {
+    match override_val.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd && !on_wine,
+    }
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2169,6 +2194,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     LANE_PAIRS.set(was);
     r
+}
+
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
