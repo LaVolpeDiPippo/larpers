@@ -95,6 +95,11 @@ impl Cache {
             let _ = std::fs::remove_file(&tmp);
         }
         published?;
+        // Release the per-path mutex before Flight removes its registry entry.
+        // Flight borrows `path`, so it must also be dropped before moving the PathBuf.
+        drop(_zone);
+        drop(_guard);
+        drop(flight);
         Ok(path)
     }
 }
