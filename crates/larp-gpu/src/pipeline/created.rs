@@ -509,7 +509,8 @@ static DRAWN_KEPT: std::sync::OnceLock<(Vec<(String, u32)>, u32)> = std::sync::O
 static DRAWN_WRITE: Mutex<bool> = Mutex::new(false);
 /// Keys successfully appended in this process, needed if a later append
 /// fails and the file must be compacted and rewritten from a clean boundary.
-static DRAWN_SESSION: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+static DRAWN_SESSION: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// End of the last complete drawn-pipeline record. Only a short trailing hex
 /// key is a torn write; a complete 32-digit key without a newline is valid.
@@ -630,7 +631,7 @@ fn save_drawn(dir: &Path) -> io::Result<()> {
             .open(dir.join(DRAWN_FILE))
             .and_then(|mut file| file.write_all(fresh_lines.as_bytes()))
     } else {
-        let text = drawn_file_text(kept, &already_written, &new, session);
+        let text = drawn_file_text(kept, &already_written, &new, *session);
         let temp = dir.join(format!("{DRAWN_FILE}.new"));
         std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, dir.join(DRAWN_FILE)))
     };
