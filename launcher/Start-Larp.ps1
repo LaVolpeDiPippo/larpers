@@ -275,6 +275,88 @@ function Get-LarpLogDirectory {
     }
     return $directory
 }
+function Ensure-D3D12AgilityRuntime([string]$Executable) {
+    $exeDirectory = Split-Path -Path $Executable -Parent
+    $runtimeDirectory = Join-Path $exeDirectory 'D3D12'
+    $corePath = Join-Path $runtimeDirectory 'D3D12Core.dll'
+    $layersPath = Join-Path $runtimeDirectory 'd3d12SDKLayers.dll'
+
+    $currentVersion = ''
+    if (Test-Path -LiteralPath $corePath -PathType Leaf) {
+        try { $currentVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($corePath).FileVersion } catch {}
+    }
+    $versionMatch = [regex]::Match([string]$currentVersion, '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)')
+    $usableVersion = $false
+    if ($versionMatch.Success) {
+        $major = [int]$versionMatch.Groups['major'].Value
+        $minor = [int]$versionMatch.Groups['minor'].Value
+        $patch = [int]$versionMatch.Groups['patch'].Value
+        $usableVersion = ($major -eq 1 -and ($minor -gt 620 -or ($minor -eq 620 -and $patch -ge 2)))
+    }
+    if ($usableVersion) {
+        $log.AppendText(("D3D12 Agility: runtime {0} trovato accanto a larp.exe." -f $currentVersion) + [Environment]::NewLine)
+        if (-not (Test-Path -LiteralPath $layersPath -PathType Leaf)) {
+            $log.AppendText("D3D12 Agility: d3d12SDKLayers.dll non presente; DRED verrà comunque richiesto al runtime." + [Environment]::NewLine)
+        }
+        return
+    }
+
+    $packageUrl = 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg'
+    $expectedSha512 = 'd683ff7f5726906c3f43d299f6cdd4b1cad22f8329ccd27b3492d0a1413d9904102b8d543419bec3b3545c86bf49f6a500ebf42d95c999aa0969e5d693032735'
+    $workDirectory = Join-Path $env:TEMP ('LarpLauncher-D3D12-' + [Guid]::NewGuid().ToString('N'))
+    $packagePath = Join-Path $workDirectory 'Microsoft.Direct3D.D3D12.1.620.2.nupkg'
+
+    try {
+        New-Item -ItemType Directory -Path $workDirectory -Force | Out-Null
+        $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $log.AppendText("D3D12 Agility: download del runtime Microsoft 1.620.2 da NuGet..." + [Environment]::NewLine)
+            Invoke-WebRequest -Uri $packageUrl -OutFile $packagePath -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop | Out-Null
+        } finally {
+            [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+        }
+
+        $actualSha512 = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA512 -ErrorAction Stop).Hash.ToLowerInvariant()
+        if ($actualSha512 -ne $expectedSha512) {
+            throw 'Hash SHA-512 del pacchetto NuGet non corrispondente; il runtime non verrà installato.'
+        }
+
+        $extractDirectory = Join-Path $workDirectory 'extract'
+        Expand-Archive -LiteralPath $packagePath -DestinationPath $extractDirectory -Force
+        $sourceDirectory = Join-Path $extractDirectory 'build\native\bin\x64'
+        $sourceCore = Join-Path $sourceDirectory 'D3D12Core.dll'
+        $sourceLayers = Join-Path $sourceDirectory 'd3d12SDKLayers.dll'
+        foreach ($sourceFile in @($sourceCore,$sourceLayers)) {
+            if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+                throw ("Il pacchetto verificato non contiene {0}." -f [System.IO.Path]::GetFileName($sourceFile))
+            }
+        }
+
+        $downloadedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($sourceCore).FileVersion
+        if ($downloadedVersion -notmatch '^1\.620\.2(\.|$)') {
+            throw ("Versione inattesa di D3D12Core.dll nel pacchetto: {0}." -f $downloadedVersion)
+        }
+
+        New-Item -ItemType Directory -Path $runtimeDirectory -Force | Out-Null
+        Copy-Item -LiteralPath $sourceCore -Destination $corePath -Force
+        Copy-Item -LiteralPath $sourceLayers -Destination $layersPath -Force
+        $installedVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($corePath).FileVersion
+        if ($installedVersion -notmatch '^1\.620\.2(\.|$)') {
+            throw ("Verifica finale di D3D12Core.dll non riuscita: {0}." -f $installedVersion)
+        }
+        $log.AppendText(("D3D12 Agility: Microsoft runtime {0} installato e hash SHA-512 verificato in {1}." -f $installedVersion,$runtimeDirectory) + [Environment]::NewLine)
+    } catch {
+        $failure = $_.Exception.Message
+        $log.AppendText(("D3D12 Agility: installazione automatica non riuscita: {0}" -f $failure) + [Environment]::NewLine)
+        throw ("LARP non è stato avviato perché manca il runtime D3D12 Agility SDK richiesto. Connettiti a NuGet e riprova. Dettaglio: {0}" -f $failure)
+    } finally {
+        if (Test-Path -LiteralPath $workDirectory -PathType Container) {
+            Remove-Item -LiteralPath $workDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Write-FsrSdkDiagnostics([string]$Path,[string]$Executable) {
     $exeDirectory = Split-Path -Path $Executable -Parent
     $osVersion = [Environment]::OSVersion.Version
@@ -350,6 +432,7 @@ function Start-Larp([bool]$Preload) {
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         }
         Save-Settings
+        Ensure-D3D12AgilityRuntime $settings.LarpExecutable
         if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory $settings.LarpExecutable }
         $env:LARP_ROOT=$script:Root
         if (-not $Preload -and -not [string]::IsNullOrWhiteSpace($settings.GameDirectory)) { $env:LARP_GAME_DIR=$settings.GameDirectory }
@@ -379,6 +462,12 @@ function Start-Larp([bool]$Preload) {
         } else {
             Remove-Item Env:\LARP_DESCRIPTOR_STRIPES -ErrorAction SilentlyContinue
         }
+
+        # DRED is low-overhead and records the exact GPU command/page fault on device removal.
+        # Keep the full D3D12 debug layer off unless a later DRED report asks for it.
+        $env:LARP_D3D12_DRED='1'
+        Remove-Item Env:\LARP_AGILITY -ErrorAction SilentlyContinue
+        $log.AppendText("D3D12 diagnostics: DRED breadcrumbs and page-fault data enabled." + [Environment]::NewLine)
 
         # Release builds cap logging at INFO; diagnostic builds also emit DEBUG counters.
         $env:LARP_LOG='debug'
