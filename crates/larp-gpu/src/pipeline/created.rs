@@ -537,7 +537,11 @@ fn drawn_file_text(
             text.push_str(&format!("{key} {age}\n"));
         }
     }
-    let mut prior: Vec<_> = already_written.iter().filter(|key| seen.insert((*key).clone())).collect();
+    let mut prior: Vec<String> = already_written
+        .iter()
+        .filter(|key| seen.insert((**key).clone()))
+        .cloned()
+        .collect();
     prior.sort_unstable();
     for key in prior {
         text.push_str(&format!("{key} {session}\n"));
