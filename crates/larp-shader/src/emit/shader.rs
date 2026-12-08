@@ -1279,7 +1279,7 @@ impl Shader {
 #[cfg(test)]
 mod heap_first_lane_tests {
     use super::*;
-    use super::lower::{heap_first_lane_for, with_lane_pairs};
+    use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
 
     #[test]
     fn heap_first_lane_decision_table() {
