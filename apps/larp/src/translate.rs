@@ -18,6 +18,16 @@ use larp_shader::{io, resource};
 use crate::shader::{MAX_FILE, Source, sources};
 use larp_hle::modules::d3d12x::shader_replace;
 
+/// The offline translator's RDNA4 target switches (also documented in the environment reference).
+pub(crate) const ENV_HELP: &str = "\
+RDNA4 environment switches:
+  LARP_RDNA4=1         Translate this whole offline run for an AMD RDNA4 (gfx12) target.
+                       Unset or any value but 1 (0 included) uses the generic target.
+                       This does not change run-time adapter detection.
+  LARP_RDNA4_F16=0     With LARP_RDNA4=1, use the generic f32-to-f16 lowering instead.
+                       1 or unset leaves the RDNA4 form enabled; neither can force it
+                       on for an unsupported run-time adapter.";
+
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -179,6 +189,8 @@ pub fn run(
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
+    // Pin the offline translation target before any host device can be created.
+    larp_shader::emit::pin_host_rdna4(std::env::var("LARP_RDNA4").is_ok_and(|v| v.trim() == "1"));
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
