@@ -102,6 +102,7 @@ pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
