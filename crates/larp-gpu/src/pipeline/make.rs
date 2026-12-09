@@ -1702,16 +1702,20 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    // AMD's compiler can crash under broad parallel compile load. Cap only
-    // the automatic worker count; explicit user overrides still take effect.
+    // AMD's compiler can crash under broad parallel compile load. Keep the
+    // menu/preload burst at most eight, but leave more CPU headroom once the
+    // title is running: workers past the steady count leave when the menu
+    // hold ends. This is especially important on 6-core / 12-thread CPUs,
+    // where eight driver compiles can compete with the title when new
+    // pipelines arrive during gameplay. Explicit overrides still take effect.
     if asked.is_none() && amd_host() {
-        workers = workers.min(8);
+        workers = workers.min(amd_gameplay_worker_cap(logical));
         while_held = while_held.min(8);
         tracing::info!(
             workers,
             while_held,
             logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+            "host pipeline workers: AMD gameplay pool leaves CPU headroom; menu preload pool capped at 8 (amdxc64 compiler safety, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
@@ -2784,5 +2788,26 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+}
+
+/// Automatic AMD worker count that remains after the menu hold.
+/// Keep at most half the logical processors busy with background pipeline
+/// compiles during gameplay, while the existing menu pool remains capped at eight.
+fn amd_gameplay_worker_cap(logical: usize) -> usize {
+    (logical / 2).clamp(2, 8)
+}
+
+#[cfg(test)]
+mod amd_worker_count_tests {
+    use super::amd_gameplay_worker_cap;
+
+    #[test]
+    fn gameplay_workers_leave_half_the_logical_processors_free_up_to_eight() {
+        assert_eq!(amd_gameplay_worker_cap(4), 2);
+        assert_eq!(amd_gameplay_worker_cap(8), 4);
+        assert_eq!(amd_gameplay_worker_cap(12), 6);
+        assert_eq!(amd_gameplay_worker_cap(24), 8);
+        assert_eq!(amd_gameplay_worker_cap(32), 8);
     }
 }
