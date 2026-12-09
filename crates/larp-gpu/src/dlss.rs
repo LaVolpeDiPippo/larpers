@@ -182,6 +182,11 @@ pub fn missing(upscaler: u32, why: &str) {
 /// Asks for a render size of `scale` of the output size (to the title's
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
+/// Why an upscaler runtime could not be prepared in this run.
+pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
+    MISSING.get(upscaler.checked_sub(1)? as usize)?.get().map(String::as_str)
+}
+
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }

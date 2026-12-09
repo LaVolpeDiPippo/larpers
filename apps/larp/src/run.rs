@@ -405,6 +405,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        // Frame generation depends on the layer's upscaler; say explicitly
+        // when this run has no FSR/DLSS runtime beside larp.exe.
+        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            println!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -773,5 +779,28 @@ mod loader_lock_tests {
         );
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         let _ = worker.join();
+    }
+}
+
+
+/// What to say when neither runtime folder is beside larp.exe. An UPDATE
+/// archive is intended to be extracted over a FULL installation.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
+        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    #[test]
+    fn the_hint_is_given_only_where_both_runtime_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
