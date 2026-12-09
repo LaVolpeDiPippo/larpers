@@ -136,7 +136,7 @@ fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, m
 }
 
 fn pump() {
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 fn check_runs_once(host: &Host, words: &GuestWords, case: &str) {
@@ -231,6 +231,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
+    let _guard = crate::queue::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
