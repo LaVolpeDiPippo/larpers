@@ -337,6 +337,15 @@ const NON_PRESENTING_BACKSTOP_PRESENTS: u32 = 120;
 /// pass unmet waits. A non-presenting queue that makes no progress for
 /// 120 presents has only its head wait released as a last-resort backstop.
 fn drain_held(presenting: Option<usize>) {
+    drain_held_with_value(presenting, value_met);
+}
+
+/// The production drain's value-wait check is injected so regression tests
+/// can exercise queue ordering without reading arbitrary process memory.
+fn drain_held_with_value(
+    presenting: Option<usize>,
+    mut check_value: impl FnMut(&crate::list::ValueWait) -> Option<[u64; 2]>,
+) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -360,7 +369,7 @@ fn drain_held(presenting: Option<usize>) {
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) => match value_met(wait) {
+                    Some(Held::Value(wait)) => match check_value(wait) {
                         None if !force => {
                             at_value = true;
                             break;
@@ -1257,9 +1266,9 @@ mod present_wait_tests {
         }
     }
 
-    fn make_queue() -> GuestObject {
+    fn make_queue_with_kind(kind: u32) -> GuestObject {
         let desc = QueueDesc {
-            kind: 0,
+            kind,
             priority: 0,
             flags: 0,
             nodes: 1,
@@ -1270,6 +1279,24 @@ mod present_wait_tests {
             S_OK
         );
         GuestObject(result)
+    }
+
+    fn make_queue() -> GuestObject {
+        make_queue_with_kind(0)
+    }
+
+    fn queue_value_wait(q: This, word: &'static std::sync::atomic::AtomicU64) {
+        let wait = crate::list::ValueWait::for_test(
+            word.as_ptr() as u64,
+            3,
+            1,
+            Some(u32::MAX),
+        );
+        lock(&queue(q).held).push(Held::Value(wait));
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(q as usize)) {
+            waiting.push(q as usize);
+        }
     }
 
     fn make_fence() -> GuestObject {
@@ -1325,5 +1352,65 @@ mod present_wait_tests {
 
         // Ensure the global list does not retain test-owned COM pointers.
         lock(&WAITING).retain(|&q| q != presenting.0 as usize && q != other.0 as usize);
+    }
+
+    #[test]
+    fn present_value_wait_override_is_scoped_to_presenting_queue() {
+        let _tests = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static PRESENTING_WORD: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static OTHER_WORD: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+
+        // A compute queue and a second direct queue are both unrelated to
+        // the graphics queue that presents.
+        for other_kind in [2u32, 0u32] {
+            PRESENTING_WORD.store(0, Ordering::Release);
+            OTHER_WORD.store(0, Ordering::Release);
+
+            let presenting = make_queue_with_kind(0);
+            let other = make_queue_with_kind(other_kind);
+            let presenting_done = make_fence();
+            let other_done = make_fence();
+
+            queue_value_wait(presenting.0, &PRESENTING_WORD);
+            assert_eq!(signal(presenting.0, presenting_done.0, 5), S_OK);
+            queue_value_wait(other.0, &OTHER_WORD);
+            assert_eq!(signal(other.0, other_done.0, 7), S_OK);
+
+            let other_addr = OTHER_WORD.as_ptr() as usize;
+            let mut other_ready = false;
+            {
+                let _guard = releasing(Releaser::Present);
+                RECHECK.store(false, Ordering::SeqCst);
+                // Only the presenting queue may pass its unmet value wait.
+                drain_held_with_value(Some(presenting.0 as usize), |wait| {
+                    (other_ready && wait.place().0 == other_addr).then_some([0; 2])
+                });
+            }
+
+            assert_eq!(crate::fence::value(presenting_done.0), 5);
+            assert_eq!(crate::fence::value(other_done.0), 0);
+            assert!(!lock(&WAITING).contains(&(presenting.0 as usize)));
+            assert!(lock(&WAITING).contains(&(other.0 as usize)));
+
+            // Once the unrelated queue's own value wait is satisfied, the
+            // normal watcher pass drains it and its signal in order.
+            other_ready = true;
+            {
+                let _guard = releasing(Releaser::Watcher);
+                RECHECK.store(false, Ordering::SeqCst);
+                drain_held_with_value(None, |wait| {
+                    (other_ready && wait.place().0 == other_addr).then_some([0; 2])
+                });
+            }
+
+            assert_eq!(crate::fence::value(other_done.0), 7);
+            assert!(!lock(&WAITING).contains(&(other.0 as usize)));
+
+            lock(&WAITING).retain(|&q| {
+                q != presenting.0 as usize && q != other.0 as usize
+            });
+        }
     }
 }
