@@ -2,6 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
@@ -36,7 +37,7 @@ struct Queue {
     desc: QueueDesc,
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
-    held: std::sync::Mutex<Vec<Held>>,
+    held: std::sync::Mutex<VecDeque<Held>>,
     /// Number of presents at which a non-presenting queue has stood at the
     /// same unmet head wait. Reset whenever the queue makes progress.
     stalled_presents: AtomicU32,
@@ -378,7 +379,7 @@ fn drain_held_with_value(
                     },
                     Some(_) => None,
                 };
-                match held.remove(0) {
+                match held.pop_front().expect("front was checked above") {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
@@ -416,7 +417,7 @@ fn drain_held_with_value(
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -490,7 +491,7 @@ fn drain_held_with_value(
                     }
                     queue_ref.stalled_presents.store(0, Ordering::Relaxed);
                     let kind = queue_ref.kind;
-                    match held.remove(0) {
+                    match held.pop_front().expect("front was checked above") {
                         Held::Wait(fence, value) => {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
