@@ -124,6 +124,8 @@ fn build() -> &'static [u8; 32] {
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        // RDNA4 uses a different, adapter-gated f32-to-f16 shader lowering.
+        hash.update(&[u8::from(crate::perf_flags::is_rdna4())]);
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), whether AMD BVH atomic fences are active, and the
         // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
