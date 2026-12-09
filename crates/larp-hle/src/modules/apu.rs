@@ -932,7 +932,8 @@ mod tests {
         command.id.options = 0;
         command.input_length = 4;
         let bad = run(handle, (&raw const command).cast());
-        assert_eq!(bad.error, E_INVALIDARG);
+        let bad_error = bad.error;
+        assert_eq!(bad_error, E_INVALIDARG);
 
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
