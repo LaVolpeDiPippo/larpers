@@ -1886,7 +1886,16 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // RDNA4-only shader lowering is enabled only for exact, verified AMD
+            // adapter IDs on native Windows. Unknown IDs and Wine use the generic path.
+            let (vendor_id, device_id) = host.adapter_ids().unwrap_or_default();
+            let rdna4 = crate::perf_flags::is_rdna4_adapter(vendor_id == 0x1002, device_id) && !on_wine();
+            crate::perf_flags::set_rdna4(rdna4);
+            larp_shader::emit::set_host_rdna4(rdna4);
+            tracing::info!(rdna4, vendor_id, device_id, "host adapter architecture");
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
