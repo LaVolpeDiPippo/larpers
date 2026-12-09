@@ -632,6 +632,20 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 /// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
+    // RDNA4 issue #386: this compute shader (CS_GenerateShadowMasks_HairOnly)
+    // incurs 172 group barriers inside its loop when a console Wave64 is
+    // emulated by two host Wave32s. Its native Wave64 form was measured to
+    // remove the cutscene/close-face GPU spikes. Keep the exception exact:
+    // only this shader, only a positively identified RDNA4 adapter, and only
+    // when the rest of the device is using the Wave32 compatibility path.
+    const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
+    if native.stage == HwStage::Cs
+        && lower::host_is_rdna4()
+        && lower::host_uses_wave32()
+        && by_hash::hash(c) == RDNA4_HAIR_SHADOW
+    {
+        return lower::with_native_wave64(|| structure::without_live_quads(|| translate_structured(c, native, p)));
+    }
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
