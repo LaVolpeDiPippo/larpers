@@ -1045,6 +1045,34 @@ fn must_note(r: Refused, held: bool) -> bool {
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
+/// A launch budget that refuses this many streamed allocations in one
+/// report period is likely holding the pool below the title's own budget.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Only warn when a budget was explicitly supplied at launch. The title's
+/// automatic/default budget must not produce an actionable "raise it" warning.
+fn starved_by_asked_budget(refused: Refused, asked: u64) -> bool {
+    asked != 0 && refused.budget >= STARVED_REFUSALS
+}
+
+fn starved_line(refused: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let elapsed = since.map_or_else(
+        || "since the start".to_owned(),
+        |duration| format!("in the last {} s", duration.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \\
+         refused for it {elapsed}; the title asks for them again, so streamed models and textures stay \\
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \\
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        refused.budget,
+    )
+}
+
+/// Whether the single actionable starvation warning has already been said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 fn title_use() -> (u64, u64) {
     let title = title();
     // SAFETY: the title's counters are aligned u64 values in its mapped image.
@@ -1104,6 +1132,10 @@ pub(crate) fn line(frames: f64) {
     if let Some((refused, since)) = said {
         let (used, budget) = title_use();
         tracing::info!("{}", refusal_line(refused, since, used, budget));
+        let asked = ASKED.load(Relaxed);
+        if starved_by_asked_budget(refused, asked) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(refused, since, asked));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1165,7 +1197,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod refusal_log_tests {
-    use super::{must_note, refusal_line, Refused, Refusals, REFUSALS_EVERY};
+    use super::{
+        must_note, refusal_line, starved_by_asked_budget, starved_line, Refused, Refusals,
+        REFUSALS_EVERY,
+    };
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1191,6 +1226,31 @@ mod refusal_log_tests {
             Some((Refused { budget: 3, budget_bytes: 5 << 20, room: 0, room_bytes: 0 }, Some(REFUSALS_EVERY)))
         );
         assert!(!state.held());
+    }
+
+    #[test]
+    fn only_a_user_asked_budget_with_thousands_of_refusals_warns() {
+        let storm = Refused {
+            budget: 28_034_417,
+            budget_bytes: 4_842_576_000_000,
+            room: 0,
+            room_bytes: 0,
+        };
+        assert!(starved_by_asked_budget(storm, 2600 << 20));
+        assert!(!starved_by_asked_budget(storm, 0));
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let refused = Refused { budget: n, ..Refused::default() };
+            assert_eq!(starved_by_asked_budget(refused, 2600 << 20), warns);
+        }
+        let room_only = Refused { room: 1_000_000, ..Refused::default() };
+        assert!(!starved_by_asked_budget(room_only, 2600 << 20));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"));
+        assert!(line.contains("28034417 streamed loads"));
+        assert!(line.contains("in the last 60 s"));
+        assert!(line.contains("stream_budget"));
+        assert!(line.contains("--stream-budget"));
     }
 
     #[test]
