@@ -166,7 +166,7 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
             })
         });
         if met {
@@ -303,7 +303,7 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -326,7 +326,7 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     if held.is_empty() {
         return false;
     }
-    held.push(what());
+    held.push_back(what());
     true
 }
 
@@ -363,7 +363,7 @@ fn drain_held_with_value(
             let queue_ref = unsafe { &*(q as *const Queue) };
             let mut held = lock(&queue_ref.held);
             loop {
-                let met = match held.first() {
+                let met = match held.front() {
                     None => break,
                     Some(&Held::Wait(fence, value))
                         if !force && crate::fence::value(fence as This) < value =>
@@ -482,7 +482,7 @@ fn drain_held_with_value(
                     // SAFETY: a live queue while `RELEASING` is held ([`release`]).
                     let queue_ref = unsafe { &*(q as *const Queue) };
                     let mut held = lock(&queue_ref.held);
-                    if !matches!(held.first(), Some(Held::Wait(..) | Held::Value(_))) {
+                    if !matches!(held.front(), Some(Held::Wait(..) | Held::Value(_))) {
                         continue;
                     }
                     let waited = queue_ref.stalled_presents.fetch_add(1, Ordering::Relaxed) + 1;
@@ -612,7 +612,7 @@ pub(crate) fn held_report() -> Vec<String> {
             lines.push(format!("queue {q:#x} kind {}: what it holds is locked", queue.kind));
             continue;
         };
-        let stands = match held.first() {
+        let stands = match held.front() {
             None => "nothing".to_string(),
             Some(&Held::Wait(fence, value)) => {
                 format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
@@ -896,7 +896,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push_back(Held::Wait(fence as usize, value));
             }
             behind
         };
@@ -1334,14 +1334,14 @@ mod present_wait_tests {
         // queue must remain blocked and begin accumulating the backstop count.
         presenting_pass(presenting.0);
         assert!(lock(&queue(presenting.0).held).is_empty());
-        assert!(matches!(lock(&queue(other.0).held).first(), Some(Held::Wait(..))));
+        assert!(matches!(lock(&queue(other.0).held).front(), Some(Held::Wait(..))));
         assert_eq!(queue(other.0).stalled_presents.load(Ordering::Relaxed), 1);
 
         // A non-presenting queue is retained until the documented threshold.
         for _ in 0..118 {
             presenting_pass(presenting.0);
         }
-        assert!(matches!(lock(&queue(other.0).held).first(), Some(Held::Wait(..))));
+        assert!(matches!(lock(&queue(other.0).held).front(), Some(Held::Wait(..))));
         assert_eq!(
             queue(other.0).stalled_presents.load(Ordering::Relaxed),
             NON_PRESENTING_BACKSTOP_PRESENTS - 1
