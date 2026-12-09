@@ -2136,6 +2136,10 @@ pub fn set_host_max_wave(lanes: u32) {
 }
 
 thread_local! {
+    /// The one RDNA4 compute program whose Wave64 lane operations are cheaper
+    /// on the adapter's native 64-lane waves than the two-Wave32 LDS exchange.
+    /// Scoped to that program's translation only; it is not a global wave policy.
+    static NATIVE_WAVE64: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// See [`with_console_branches`].
@@ -2320,11 +2324,21 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
 
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
-    // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
-    if LANE_PAIRS.get() {
+    // One known RDNA4 shader has a native Wave64 form that avoids the
+    // repeated LDS barriers of the split-Wave32 translation.
+    if NATIVE_WAVE64.get() || LANE_PAIRS.get() {
         return false;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Translates one known RDNA4 compute program for native 64-lane waves,
+/// without changing the wave policy for any other shader on the device.
+pub(super) fn with_native_wave64<R>(f: impl FnOnce() -> R) -> R {
+    let was = NATIVE_WAVE64.replace(true);
+    let result = f();
+    NATIVE_WAVE64.set(was);
+    result
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
