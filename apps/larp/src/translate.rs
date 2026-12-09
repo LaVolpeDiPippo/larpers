@@ -846,8 +846,8 @@ mod host_max_wave_tests {
     #[test]
     fn host_max_wave_accepts_shell_whitespace() {
         assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
-        assert_eq!(host_max_wave_from_env(Some(" 64\\n")), Some(64));
-        assert_eq!(host_max_wave_from_env(Some("\\t32\\r\\n")), Some(32));
+        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
+        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
     }
 
     #[test]
