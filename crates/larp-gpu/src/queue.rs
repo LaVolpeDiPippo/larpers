@@ -2,7 +2,7 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -37,6 +37,9 @@ struct Queue {
     /// What the queue was given after a wait for a fence that had not been
     /// reached, in order; it runs when the fence gets there.
     held: std::sync::Mutex<Vec<Held>>,
+    /// Number of presents at which a non-presenting queue has stood at the
+    /// same unmet head wait. Reset whenever the queue makes progress.
+    stalled_presents: AtomicU32,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
@@ -305,7 +308,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -322,30 +325,39 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+/// A non-presenting queue may stand at the same unmet wait for a while.
+/// After this many presents, force only that head wait as a liveness backstop.
+const NON_PRESENTING_BACKSTOP_PRESENTS: u32 = 120;
+
+/// Drains ready work on every queue, allowing only the presenting queue to
+/// pass unmet waits. A non-presenting queue that makes no progress for
+/// 120 presents has only its head wait released as a last-resort backstop.
+fn drain_held(presenting: Option<usize>) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut checked_backstop = false;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
         let mut moved = false;
-        for q in queues {
+        for &q in &queues {
+            let force = presenting == Some(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let queue_ref = unsafe { &*(q as *const Queue) };
+            let mut held = lock(&queue_ref.held);
             loop {
                 let met = match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                        if !force && crate::fence::value(fence as This) < value =>
                     {
                         break;
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
+                        None if !force => {
                             at_value = true;
                             break;
                         }
@@ -365,35 +377,27 @@ fn drain_held(all: bool) {
                                 *b = (*b).max(a);
                             }
                         }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
+                        if force && met.is_none() {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
+                                    "queues: the presenting queue passed a memory-value wait that was not met"
                                 );
                             }
                         }
                     }
                     Held::Run(lists, order, after) => {
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
                         let _released = crate::heapfeed::Released::part();
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held submission of {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {force})",
                                 order.len()
                             )
                         });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
                         {
                             let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
@@ -407,10 +411,7 @@ fn drain_held(all: bool) {
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            let kind = queue_ref.kind;
                             host.execute_late(lists, order, crate::queues::for_kind(kind), after);
                         } else {
                             let _ = after;
@@ -425,30 +426,28 @@ fn drain_held(all: bool) {
                                     None => false,
                                 }
                             };
-                            // They have run: their host lists are used again.
                             if ran {
                                 crate::list::recycle(lists, &order);
                             }
                         }
-                        if all {
+                        if force {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
                             static ONCE: AtomicBool = AtomicBool::new(false);
                             if !ONCE.swap(true, Ordering::Relaxed) {
                                 tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
+                                    "queues: the presenting queue still held a submission at a wait; it was allowed to run"
                                 );
                             }
                         }
                     }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
                     Held::Signal(fence, value) => {
                         if !crate::host::late_signal(fence, value) {
                             crate::fence::set(fence as This, value);
                         }
                     }
                 }
+                queue_ref.stalled_presents.store(0, Ordering::Relaxed);
                 moved = true;
             }
             if held.is_empty() {
@@ -456,19 +455,78 @@ fn drain_held(all: bool) {
             }
         }
         if !moved {
+            // Count only non-presenting queues that remain at the same kind
+            // of unsatisfied head wait. Once the threshold is reached, release
+            // that one wait and re-run the regular ready-work pass.
+            if presenting.is_some() && !checked_backstop {
+                checked_backstop = true;
+                let mut forced_backstop = false;
+                for &q in &queues {
+                    if presenting == Some(q) {
+                        continue;
+                    }
+                    // SAFETY: a live queue while `RELEASING` is held ([`release`]).
+                    let queue_ref = unsafe { &*(q as *const Queue) };
+                    let mut held = lock(&queue_ref.held);
+                    if !matches!(held.first(), Some(Held::Wait(..) | Held::Value(_))) {
+                        continue;
+                    }
+                    let waited = queue_ref.stalled_presents.fetch_add(1, Ordering::Relaxed) + 1;
+                    if waited < NON_PRESENTING_BACKSTOP_PRESENTS {
+                        continue;
+                    }
+                    queue_ref.stalled_presents.store(0, Ordering::Relaxed);
+                    let kind = queue_ref.kind;
+                    match held.remove(0) {
+                        Held::Wait(fence, value) => {
+                            static SEEN: AtomicU64 = AtomicU64::new(0);
+                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    queue = format_args!("{q:#x}"),
+                                    kind,
+                                    presents = waited,
+                                    fence = format_args!("{fence:#x}"),
+                                    want = value,
+                                    now = crate::fence::value(fence as This),
+                                    "queues: non-presenting queue stood at an unmet fence wait across presents; forcing only that wait"
+                                );
+                            }
+                        }
+                        Held::Value(wait) => {
+                            static SEEN: AtomicU64 = AtomicU64::new(0);
+                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    queue = format_args!("{q:#x}"),
+                                    kind,
+                                    presents = waited,
+                                    ?wait,
+                                    "queues: non-presenting queue stood at an unmet memory-value wait across presents; forcing only that wait"
+                                );
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    if held.is_empty() {
+                        lock(&WAITING).retain(|&w| w != q);
+                    }
+                    forced_backstop = true;
+                }
+                if forced_backstop {
+                    continue;
+                }
+            }
             break;
         }
     }
     stands_at_value(at_value);
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
+/// Runs ready work in each waiting queue's submission order. Called
 /// where a fence may have moved: after a signal and after a submission (a
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
-pub(crate) fn release_held(all: bool, by: Releaser) {
+pub(crate) fn release_held(by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -477,7 +535,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
-    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+    let mut guard = if opt && !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
             Ok(g) => g,
@@ -489,7 +547,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(None);
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -502,10 +560,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
-fn release_held_at_present(late: bool) {
+/// At a present, run ready work on every queue first when submissions are
+/// deferred, then allow only the presenting queue to pass an unmet wait.
+/// This preserves waits on unrelated compute/direct queues.
+fn release_held_at_present(late: bool, presenting: This) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -513,12 +571,12 @@ fn release_held_at_present(late: bool) {
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        drain_held(None);
     }
-    drain_held(true);
+    drain_held(Some(presenting as usize));
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Present);
+        release_held(Releaser::Present);
     }
 }
 
@@ -610,6 +668,7 @@ pub(crate) extern "system" fn create(
         kind: desc.kind,
         desc,
         held: Default::default(),
+        stalled_presents: AtomicU32::new(0),
     });
     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
 }
@@ -675,7 +734,7 @@ extern "system" fn release(this: This) -> u32 {
     // Hand off any speculative rescan that saw `RELEASING` busy while this
     // queue was being destroyed.
     if held_releasing && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Queue);
+        release_held(Releaser::Queue);
     }
     count
 }
@@ -732,7 +791,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false, Releaser::Queue);
+        release_held(Releaser::Queue);
         return;
     }
     let _ = this;
@@ -846,7 +905,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false, Releaser::Queue);
+            release_held(Releaser::Queue);
         }
     }
     let _ = (this, value);
@@ -971,7 +1030,7 @@ pub(crate) fn presented() -> u64 {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1006,7 +1065,7 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    release_held_at_present(crate::host::late(), this);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1169,3 +1228,98 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+
+#[cfg(test)]
+mod present_wait_tests {
+    use super::*;
+    use std::mem::transmute;
+    use std::ptr::null;
+
+    struct GuestObject(This);
+
+    impl GuestObject {
+        fn slot(&self, index: usize) -> *const () {
+            // SAFETY: this test owns a live COM object and reads its vtable.
+            unsafe { *(*self.0).table().add(index) }
+        }
+    }
+
+    impl Drop for GuestObject {
+        fn drop(&mut self) {
+            let release: extern "system" fn(This) -> u32 =
+                unsafe { transmute(self.slot(2)) };
+            release(self.0);
+        }
+    }
+
+    fn make_queue() -> GuestObject {
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 1,
+        };
+        let mut result = null();
+        assert_eq!(
+            create(null(), &desc, &PAGEABLE_IIDS[0], &mut result),
+            S_OK
+        );
+        GuestObject(result)
+    }
+
+    fn make_fence() -> GuestObject {
+        let mut result = null();
+        assert_eq!(
+            crate::fence::create(null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut result),
+            S_OK
+        );
+        GuestObject(result)
+    }
+
+    fn presenting_pass(presenting: This) {
+        let _guard = releasing(Releaser::Present);
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(Some(presenting as usize));
+    }
+
+    #[test]
+    fn present_wait_override_is_scoped_and_has_a_liveness_backstop() {
+        let _tests = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let presenting = make_queue();
+        let other = make_queue();
+        let gate = make_fence();
+
+        {
+            lock(&queue(presenting.0).held).push(Held::Wait(gate.0 as usize, 1));
+            lock(&queue(other.0).held).push(Held::Wait(gate.0 as usize, 1));
+            let mut waiting = lock(&WAITING);
+            waiting.push(presenting.0 as usize);
+            waiting.push(other.0 as usize);
+        }
+
+        // The presenting queue may pass its own unmet wait; the unrelated
+        // queue must remain blocked and begin accumulating the backstop count.
+        presenting_pass(presenting.0);
+        assert!(lock(&queue(presenting.0).held).is_empty());
+        assert!(matches!(lock(&queue(other.0).held).first(), Some(Held::Wait(..))));
+        assert_eq!(queue(other.0).stalled_presents.load(Ordering::Relaxed), 1);
+
+        // A non-presenting queue is retained until the documented threshold.
+        for _ in 0..118 {
+            presenting_pass(presenting.0);
+        }
+        assert!(matches!(lock(&queue(other.0).held).first(), Some(Held::Wait(..))));
+        assert_eq!(
+            queue(other.0).stalled_presents.load(Ordering::Relaxed),
+            NON_PRESENTING_BACKSTOP_PRESENTS - 1
+        );
+
+        // At the threshold, only its head wait is released as a liveness fallback.
+        presenting_pass(presenting.0);
+        assert!(lock(&queue(other.0).held).is_empty());
+
+        // Ensure the global list does not retain test-owned COM pointers.
+        lock(&WAITING).retain(|&q| q != presenting.0 as usize && q != other.0 as usize);
+    }
+}
