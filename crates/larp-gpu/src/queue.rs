@@ -1293,7 +1293,7 @@ mod present_wait_tests {
             1,
             Some(u32::MAX),
         );
-        lock(&queue(q).held).push(Held::Value(wait));
+        lock(&queue(q).held).push_back(Held::Value(wait));
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(q as usize)) {
             waiting.push(q as usize);
@@ -1323,8 +1323,8 @@ mod present_wait_tests {
         let gate = make_fence();
 
         {
-            lock(&queue(presenting.0).held).push(Held::Wait(gate.0 as usize, 1));
-            lock(&queue(other.0).held).push(Held::Wait(gate.0 as usize, 1));
+            lock(&queue(presenting.0).held).push_back(Held::Wait(gate.0 as usize, 1));
+            lock(&queue(other.0).held).push_back(Held::Wait(gate.0 as usize, 1));
             let mut waiting = lock(&WAITING);
             waiting.push(presenting.0 as usize);
             waiting.push(other.0 as usize);
