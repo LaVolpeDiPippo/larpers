@@ -632,20 +632,6 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 /// one `LARP_NO_LIVE_QUADS` takes ([`NoLiveQuads`]), without the first form being tried.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
-    // RDNA4 issue #386: this compute shader (CS_GenerateShadowMasks_HairOnly)
-    // incurs 172 group barriers inside its loop when a console Wave64 is
-    // emulated by two host Wave32s. Its native Wave64 form was measured to
-    // remove the cutscene/close-face GPU spikes. Keep the exception exact:
-    // only this shader, only a positively identified RDNA4 adapter, and only
-    // when the rest of the device is using the Wave32 compatibility path.
-    const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
-    if native.stage == HwStage::Cs
-        && lower::host_is_rdna4()
-        && lower::host_uses_wave32()
-        && by_hash::hash(c) == RDNA4_HAIR_SHADOW
-    {
-        return lower::with_native_wave64(|| structure::without_live_quads(|| translate_structured(c, native, p)));
-    }
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -741,16 +727,35 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+    // RDNA4 issue #386: this compute shader (CS_GenerateShadowMasks_HairOnly)
+    // incurs 172 group barriers inside its loop when a console Wave64 is
+    // emulated by two host Wave32s. Its native Wave64 form was measured to
+    // remove the cutscene/close-face GPU spikes. Put the exception here so
+    // runtime translation and the offline translator's direct emit path use
+    // the same form.
+    const RDNA4_HAIR_SHADOW: u64 = 0x0a5e_cfee_6b79_e13b;
+    let native_wave64 = native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_is_rdna4()
+        && lower::host_uses_wave32()
+        && by_hash::hash(c) == RDNA4_HAIR_SHADOW;
+    let emit = || {
+        ir::with_gone(by_hash::stripped_gone(c), || {
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
-        }
-    })
+        })
+    };
+    if native_wave64 {
+        lower::with_native_wave64(emit)
+    } else {
+        emit()
+    }
 }
 
 /// [`emit`]: the forms tried.
