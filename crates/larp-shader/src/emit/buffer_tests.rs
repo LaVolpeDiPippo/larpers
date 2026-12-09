@@ -729,4 +729,109 @@ mod gpu {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    // RDNA4 f32-to-f16 narrowing: compare both the generic fallback and the
+    // hardware-specific path against the console's exact 16-bit results.
+    mod rdna4_f16_tests {
+        use super::*;
+
+        const INF: u32 = 0x7F80_0000;
+        const F16_EDGES: &[u32] = &[
+            0x477F_E000, 0x477F_F000, 0x477F_FFFF, 0x4780_0000,
+            0x4974_2400, 0x7F7F_FFFF, INF, 0xFF80_0000,
+            0xC974_2400, 0x7FC0_0000, 0xFFC0_0000, 0x7FFF_E000,
+            0x7FA0_0000, 0xFFBF_E000, 0x7F80_2000, 0x7F80_0001,
+            0x3F80_0000, 0x3F80_0001, 0x3F7F_FFFF, 0x3F80_1000,
+            0x3F80_3000, 0x3880_0000, 0x387F_FFFF, 0x3580_0000,
+            0x33C0_0000, 0x3300_0000, 0x3340_0000, 0xB580_0000,
+            0xB300_0000, 0xB2FF_FFFF, 0xB340_0000, 0x0000_0001,
+            0x8000_0001, 0x807F_FFFF, 0x8000_0000, 0,
+        ];
+
+        const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+        }
+
+        fn toward_zero(bits: u32) -> u16 {
+            let sign = (bits >> 16 & 0x8000) as u16;
+            let a = bits & 0x7FFF_FFFF;
+            let value = if a > INF {
+                0x7E00 | (a >> 13 & 0x3FF) as u16
+            } else if a == INF {
+                0x7C00
+            } else if a >= 0x4780_0000 {
+                0x7BFF
+            } else if a >= 0x3880_0000 {
+                ((a - 0x3800_0000) >> 13) as u16
+            } else if a >> 23 == 0 {
+                0
+            } else {
+                let mant = (a & 0x7F_FFFF) | 0x80_0000;
+                (mant >> (126 - (a >> 23)).min(31)) as u16
+            };
+            sign | value
+        }
+
+        fn nearest_even(bits: u32) -> u16 {
+            let sign = (bits >> 16 & 0x8000) as u16;
+            let a = bits & 0x7FFF_FFFF;
+            let value = if a > INF {
+                0x7E00 | (a >> 13 & 0x3FF) as u16
+            } else if a >= 0x3880_0000 {
+                let r = a - 0x3800_0000;
+                ((r + 0xFFF + (r >> 13 & 1)) >> 13).min(0x7C00) as u16
+            } else if a >> 23 == 0 {
+                0
+            } else {
+                let mant = (a & 0x7F_FFFF) | 0x80_0000;
+                let shift = (126 - (a >> 23)).min(31);
+                let q = mant >> shift;
+                let halfway = mant >> (shift - 1) & 1;
+                let rest = mant & ((1 << (shift - 1)) - 1) != 0;
+                let round_up = halfway & u32::from(rest || q & 1 != 0);
+                (q + round_up) as u16
+            };
+            sign | value
+        }
+
+        fn cases(rdna4: bool, body: &[u32], packed: bool, want: fn(u32) -> u16) {
+            lower::TEST_HOST_RDNA4.set(Some(rdna4));
+            lower::TEST_SWITCHES.with(|s| {
+                let mut s = s.borrow_mut();
+                s.retain(|(name, _)| *name != "LARP_RDNA4_F16");
+                s.push(("LARP_RDNA4_F16", None));
+            });
+            let shader = build_valu_cs(body);
+            let input: Vec<[u32; 4]> = F16_EDGES.iter().map(|&x| [x, x, 0, 0]).collect();
+            let mut wrong = Vec::new();
+            run_cases(&shader, &input, |backend, case, got| {
+                let expected = want(case[0]);
+                let actual = if packed {
+                    [got as u16, (got >> 16) as u16]
+                } else {
+                    [got as u16, expected]
+                };
+                if actual[0] != expected || (packed && actual[1] != expected) {
+                    wrong.push(format!(
+                        "{backend}, rdna4={rdna4}, input={:#010x}: got [{:#06x}, {:#06x}], expected {expected:#06x}",
+                        case[0], actual[0], actual[1]
+                    ));
+                }
+            });
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        #[test]
+        fn both_rdna4_and_generic_f16_paths_match_console_bits() {
+            let nearest = [vop1(0x00A, 0, vgpr(1))];
+            let packed_rtz = [vop2(0x2F, 0, vgpr(1), 2)];
+            for rdna4 in [false, true] {
+                cases(rdna4, &nearest, false, nearest_even);
+                cases(rdna4, &packed_rtz, true, toward_zero);
+            }
+            lower::TEST_HOST_RDNA4.set(None);
+            lower::TEST_SWITCHES.with(|s| s.borrow_mut().retain(|(name, _)| *name != "LARP_RDNA4_F16"));
+        }
+    }
+
 }
