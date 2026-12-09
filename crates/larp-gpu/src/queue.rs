@@ -64,6 +64,10 @@ enum Held {
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Serializes tests that touch the process-wide waiting-queue list.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// One pass of [`release_held`] at a time. A queue's own submissions keep
 /// their order without it: a pass holds the queue's `held` lock from
 /// taking a submission off its front until the submission is sent, so a
@@ -80,7 +84,7 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
+/// Set when a speculative `release_held` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
@@ -173,7 +177,7 @@ fn watch_values() {
                     "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
                 );
             }
-            release_held(false, Releaser::Watcher);
+            release_held(Releaser::Watcher);
         }
     }
 }
