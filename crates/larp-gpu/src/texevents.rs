@@ -433,6 +433,16 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// Serializes creation between speculative [`Hosted::try_precreate`] and
+    /// authoritative [`Hosted::texture`] so at most one D3D12MA allocation
+    /// runs per `Hosted` and a successful pre-create can never be raced or
+    /// discarded by a concurrent `get_or_init -> None`.
+    make_lock: Mutex<()>,
+    /// True once [`Hosted::try_precreate`] installed `made`; cleared on `Drop`.
+    precreated_alive: AtomicBool,
+    /// True while a pre-created texture has not yet been consumed by
+    /// [`Hosted::texture`] or dropped.
+    precreated_pending: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -487,9 +497,17 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Live and peak `[count, gpu_bytes]` for textures installed via
+/// [`Hosted::try_precreate`], tracked both over their full lifetime (`LIVE` /
+/// `PEAK`) and strictly during the speculative window before [`Hosted::texture`]
+/// consumes them (`PENDING` / `PEAK_PENDING`).
+static PRECREATED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -501,6 +519,44 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// Speculative off-submit pre-creation for a mip handle change before
+    /// the submit/drain path consumes it.
+    Precreate = 3,
+}
+
+/// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
+/// caching a transient `None` failure. Returns `true` only when this call
+/// installed the value.
+fn try_init_non_caching<T>(
+    cell: &OnceLock<Option<T>>,
+    lock: &Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+) -> bool {
+    if cell.get().is_some() {
+        return false;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if cell.get().is_some() {
+        return false;
+    }
+    let Some(val) = make() else {
+        return false;
+    };
+    cell.set(Some(val)).is_ok()
+}
+
+/// Authoritatively populates `cell` under `lock` (caching `None` on failure),
+/// serialized against [`try_init_non_caching`].
+fn get_or_init_serialized<'a, T>(
+    cell: &'a OnceLock<Option<T>>,
+    lock: &Mutex<()>,
+    make: impl FnOnce() -> Option<T>,
+) -> &'a Option<T> {
+    if let Some(existing) = cell.get() {
+        return existing;
+    }
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    cell.get_or_init(make)
 }
 
 impl Hosted {
@@ -513,6 +569,9 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            make_lock: Mutex::new(()),
+            precreated_alive: AtomicBool::new(false),
+            precreated_pending: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -572,8 +631,7 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
-            .get_or_init(|| {
+        get_or_init_serialized(&self.made, &self.make_lock, || {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
                 let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
@@ -608,7 +666,87 @@ impl Hosted {
                 Some((texture, bytes))
             })
             .as_ref()
-            .map(|(texture, _)| texture)
+            .map(|(texture, bytes)| {
+                if self.precreated_pending.swap(false, Relaxed) {
+                    PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
+                    PRECREATED_PENDING[1].fetch_sub(*bytes, Relaxed);
+                }
+                texture
+            })
+    }
+
+    /// Speculatively pre-creates the host texture off the submit thread
+    /// without caching transient allocation failures in `self.made`.
+    ///
+    /// Serialized via `self.make_lock` with [`Hosted::texture`] so at most one
+    /// allocation runs per `Hosted` and a successful pre-create is never
+    /// discarded. If allocation fails transiently (e.g. VRAM pressure before a
+    /// trim), `self.made` stays uninitialized and `NOT_MADE` is not incremented,
+    /// so the authoritative [`Hosted::texture`] call on the submit/drain path
+    /// can still retry once memory frees up.
+    pub(crate) fn try_precreate(&self) -> bool {
+        let mut installed_bytes = 0u64;
+        let installed = try_init_non_caching(&self.made, &self.make_lock, || {
+            let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
+            let host = crate::host::host()?;
+            let texture = crate::resource::placed_host_texture(&self.title)?;
+            // SAFETY: plain queries on a live resource and device.
+            let (made, bytes) = unsafe {
+                let made = texture.GetDesc();
+                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+            };
+            let d = &self.desc;
+            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+                tracing::error!(
+                    ?made,
+                    described = ?d,
+                    "texture events: a host texture was made with another description than the one its levels' \
+                     footprints were worked out from (said once; counted)"
+                );
+            }
+            installed_bytes = bytes;
+            Some((texture, bytes))
+        });
+        if installed {
+            ALIVE[0].fetch_add(1, Relaxed);
+            ALIVE[1].fetch_add(installed_bytes, Relaxed);
+            let sized = &ALIVE_BY[size_class(installed_bytes)];
+            sized[0].fetch_add(1, Relaxed);
+            sized[1].fetch_add(installed_bytes, Relaxed);
+            MADE[self.kind].fetch_add(1, Relaxed);
+            MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
+            self.precreated_alive.store(true, Relaxed);
+            self.precreated_pending.store(true, Relaxed);
+            let live_n = PRECREATED_LIVE[0].fetch_add(1, Relaxed) + 1;
+            let live_b = PRECREATED_LIVE[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            let prev_peak_b = PRECREATED_PEAK[1].fetch_max(live_b, Relaxed);
+            PRECREATED_PEAK[0].fetch_max(live_n, Relaxed);
+            let pend_n = PRECREATED_PENDING[0].fetch_add(1, Relaxed) + 1;
+            let pend_b = PRECREATED_PENDING[1].fetch_add(installed_bytes, Relaxed) + installed_bytes;
+            let prev_pend_b = PRECREATED_PEAK_PENDING[1].fetch_max(pend_b, Relaxed);
+            PRECREATED_PEAK_PENDING[0].fetch_max(pend_n, Relaxed);
+            if (live_b > prev_peak_b && (live_b >> 22) > (prev_peak_b >> 22))
+                || (pend_b > prev_pend_b && (pend_b >> 19) > (prev_pend_b >> 19))
+            {
+                let pk_n = PRECREATED_PEAK[0].load(Relaxed);
+                let pk_b = PRECREATED_PEAK[1].load(Relaxed);
+                let pp_n = PRECREATED_PEAK_PENDING[0].load(Relaxed);
+                let pp_b = PRECREATED_PEAK_PENDING[1].load(Relaxed);
+                tracing::debug!(
+                    peak_alive_count = pk_n,
+                    peak_alive_gpu_bytes = pk_b,
+                    peak_alive_host_bytes = pk_n * std::mem::size_of::<Hosted>() as u64,
+                    peak_pending_count = pp_n,
+                    peak_pending_gpu_bytes = pp_b,
+                    peak_pending_host_bytes = pp_n * std::mem::size_of::<Hosted>() as u64,
+                    "texture events: pre-created mip peak"
+                );
+            }
+        }
+        installed
     }
 
     /// The texture if it was made.
@@ -671,6 +809,14 @@ impl Drop for Hosted {
         let by = &ALIVE_BY[size_class(bytes)];
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
+        if self.precreated_pending.swap(false, Relaxed) {
+            PRECREATED_PENDING[0].fetch_sub(1, Relaxed);
+            PRECREATED_PENDING[1].fetch_sub(bytes, Relaxed);
+        }
+        if self.precreated_alive.swap(false, Relaxed) {
+            PRECREATED_LIVE[0].fetch_sub(1, Relaxed);
+            PRECREATED_LIVE[1].fetch_sub(bytes, Relaxed);
+        }
         RETIRED[self.kind].fetch_add(1, Relaxed);
         // A running submission may still read it.
         crate::host::retire(texture);
@@ -4289,7 +4435,6 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let three = |a: &[AtomicU64; 3]| format!("{}/{}/{}", a[0].load(Relaxed), a[1].load(Relaxed), a[2].load(Relaxed));
     let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
@@ -4304,8 +4449,9 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
+         first, the texture thread/a drain/a bind or copy making a slot/off-submit pre-create {}, the host had no memory for {}, made with \
+         another description than their footprints' {} (expected 0); pre-created retained: alive {} ({:.1} MB, peak {} / {:.1} MB GPU, {} B host), \
+         pending before submit {} ({:.1} MB, peak {} / {:.1} MB GPU, {} B host)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4317,9 +4463,19 @@ pub(crate) fn report(frames: f64) {
         ALIVE[1].load(Relaxed) as f64 / 1e6,
         kinds(&MADE),
         kinds(&RETIRED),
-        three(&MADE_BY),
+        kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
+        PRECREATED_LIVE[0].load(Relaxed),
+        PRECREATED_LIVE[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK[0].load(Relaxed),
+        PRECREATED_PEAK[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK[0].load(Relaxed) * std::mem::size_of::<Hosted>() as u64,
+        PRECREATED_PENDING[0].load(Relaxed),
+        PRECREATED_PENDING[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK_PENDING[0].load(Relaxed),
+        PRECREATED_PEAK_PENDING[1].load(Relaxed) as f64 / 1e6,
+        PRECREATED_PEAK_PENDING[0].load(Relaxed) * std::mem::size_of::<Hosted>() as u64,
     );
     tracing::debug!(
         "  texture events per frame, video planes (tex_bink_writeback_frame_planes): write-backs {:.2}, of them of the \
@@ -4906,5 +5062,71 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod precreate_tests {
+    use super::{get_or_init_serialized, try_init_non_caching};
+    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+
+    #[test]
+    fn transient_failure_does_not_poison_oncelock() {
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let lock = Mutex::new(());
+        assert!(!try_init_non_caching(&cell, &lock, || None));
+        // Must remain uninitialized so `unmade()` stays false and a later
+        // authoritative `get_or_init_serialized` can still succeed once VRAM frees up.
+        assert!(cell.get().is_none());
+        let val = get_or_init_serialized(&cell, &lock, || Some(42));
+        assert_eq!(*val, Some(42));
+    }
+
+    #[test]
+    fn successful_precreate_installs_once_without_overwriting() {
+        let cell: OnceLock<Option<u32>> = OnceLock::new();
+        let lock = Mutex::new(());
+        assert!(try_init_non_caching(&cell, &lock, || Some(7)));
+        assert_eq!(cell.get(), Some(&Some(7)));
+        // Second call sees cell already populated and returns false without
+        // invoking the closure or overwriting the value.
+        let mut called = false;
+        assert!(!try_init_non_caching(&cell, &lock, || {
+            called = true;
+            Some(99)
+        }));
+        assert!(!called);
+        assert_eq!(cell.get(), Some(&Some(7)));
+    }
+
+    #[test]
+    fn concurrent_precreate_and_authoritative_none_ends_with_some() {
+        let state = Arc::new((OnceLock::<Option<u32>>::new(), Mutex::new(())));
+        let entered = Arc::new(Barrier::new(2));
+
+        let s_pre = state.clone();
+        let b_pre = entered.clone();
+        let pre = std::thread::spawn(move || {
+            try_init_non_caching(&s_pre.0, &s_pre.1, || {
+                // Signal the authoritative caller while holding `make_lock`.
+                b_pre.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Some(42)
+            })
+        });
+
+        entered.wait();
+        // Concurrent authoritative caller whose allocation would fail (`None`)
+        // must wait on `make_lock` and observe `Some(42)` without running its
+        // closure or poisoning `OnceLock` with `Some(None)`.
+        let mut auth_ran = false;
+        let got = get_or_init_serialized(&state.0, &state.1, || {
+            auth_ran = true;
+            None
+        });
+        assert!(pre.join().unwrap());
+        assert!(!auth_ran);
+        assert_eq!(*got, Some(42));
+        assert_eq!(state.0.get(), Some(&Some(42)));
     }
 }
