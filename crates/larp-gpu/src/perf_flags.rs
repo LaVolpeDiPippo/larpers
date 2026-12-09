@@ -56,6 +56,44 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+
+/// Whether the active adapter is a verified AMD RDNA4 device.
+static RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record the architecture before the first translation or GPU submission.
+pub(crate) fn set_rdna4(on: bool) {
+    RDNA4.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active native adapter was positively identified as RDNA4.
+pub(crate) fn is_rdna4() -> bool {
+    RDNA4.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Exact DXGI IDs confirmed for RDNA4 products. Unknown IDs deliberately stay on
+/// the generic shader lowering; do not replace this whitelist with a broad range.
+const RDNA4_DEVICE_IDS: [u32; 3] = [
+    0x7550, // RX 9070 XT / 9070 / 9070 GRE
+    0x7551, // Radeon AI PRO R9700
+    0x7590, // RX 9060 XT / RX 9060
+];
+
+pub(crate) fn is_rdna4_adapter(is_amd: bool, device_id: u32) -> bool {
+    is_amd && RDNA4_DEVICE_IDS.contains(&device_id)
+}
+
+#[cfg(test)]
+mod rdna4_tests {
+    use super::is_rdna4_adapter;
+    #[test]
+    fn exact_rdna4_allowlist_is_vendor_gated() {
+        assert!(is_rdna4_adapter(true, 0x7590));
+        assert!(!is_rdna4_adapter(false, 0x7590));
+        assert!(!is_rdna4_adapter(true, 0x7591));
+        assert!(!is_rdna4_adapter(true, 0x744C));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
