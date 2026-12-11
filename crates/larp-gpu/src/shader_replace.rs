@@ -288,12 +288,8 @@ pub(crate) fn identity() -> [u8; 32] {
         Ok(dir) => {
             hash.update(dir.to_string_lossy().as_bytes());
             let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .collect();
+                .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_file()).collect())
+                .unwrap_or_default();
             paths.sort();
             for path in paths {
                 if let Some(name) = path.file_name() {
