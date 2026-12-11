@@ -40,6 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -69,6 +70,29 @@ pub fn use_pipeline_cache(dir: PathBuf) {
 /// The folder they are kept in, if any.
 pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
+}
+
+/// The pipeline blob folder after adapter/driver scoping.
+pub(crate) fn scoped_dir() -> Option<PathBuf> {
+    store().and_then(|store| store.entries.clone())
+}
+
+/// Whether a blob is already on disk or in the writer's queue.
+pub(crate) fn on_disk(name: &str) -> bool {
+    store().is_some_and(|store| store.on_disk(name))
+}
+
+thread_local! {
+    /// The last blob name described by this thread's HostPipeline creation.
+    static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn forget_last_name() {
+    LAST_NAME.with(|last| *last.borrow_mut() = None);
+}
+
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|last| last.borrow_mut().take())
 }
 
 /// Whether this process can persist native pipeline blobs for the selected
@@ -247,6 +271,9 @@ pub(crate) fn save_created() {
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
+    }
+    if let Some(Err(error)) = super::manifest::flush() {
+        tracing::warn!(error = %error, "pipeline warm manifest: could not be saved");
     }
 }
 
@@ -543,6 +570,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     pipeline_in(store(), name, kind, create, cached_blob)
 }
 
