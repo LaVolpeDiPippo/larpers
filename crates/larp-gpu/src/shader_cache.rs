@@ -100,6 +100,11 @@ pub(crate) fn counts() -> (u64, u64) {
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// Identity of the translator and its effective shader-translation settings.
+pub(crate) fn identity() -> [u8; 32] {
+    *build()
+}
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
