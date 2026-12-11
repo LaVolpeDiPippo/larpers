@@ -276,6 +276,49 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// Identity of the replacement set, including DXIL and its sidecar declarations.
+/// A change to a replacement must never let a warm manifest skip its new PSO.
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    if switched_off() {
+        hash.update(b"shader-replacements-off");
+        return *hash.finalize().as_bytes();
+    }
+    match folder() {
+        Ok(dir) => {
+            hash.update(dir.to_string_lossy().as_bytes());
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Some(name) = path.file_name() {
+                    hash.update(name.as_encoded_bytes());
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        hash.update(&(bytes.len() as u64).to_le_bytes());
+                        hash.update(&bytes);
+                    }
+                    Err(error) => {
+                        hash.update(b"unreadable");
+                        hash.update(error.to_string().as_bytes());
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            hash.update(b"replacement-folder-unavailable");
+            hash.update(error.as_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// Search the executable's folder first, then the ordinary Cargo target folder
 /// (plain cargo build), then the target folder for an explicit --target build.
 fn candidates(at: &Path) -> Vec<PathBuf> {
