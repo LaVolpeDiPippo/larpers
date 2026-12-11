@@ -1,0 +1,328 @@
+//! Build- and adapter-scoped warm manifest for recorded title pipelines.
+//!
+//! Maps the title's stable pipeline key to the driver's blob name. On a
+//! matching build, an existing blob lets the warm-up worker release the
+//! unasked graphics pipeline without reconstructing its host description.
+//! A mismatch, missing blob or changed shader/replacement identity falls back
+//! to the normal path. The file is atomically replaced and torn records are
+//! ignored.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const FILE: &str = "warm-manifest-v1.bin";
+const MAGIC: &[u8; 8] = b"LARPWARM";
+const IDENTITY: usize = 32;
+const HEADER: usize = MAGIC.len() + IDENTITY;
+const RECORD: usize = 32;
+
+const RUNTIME_ONLY: [&str; 24] = [
+    "LARP_PRELOAD",
+    "LARP_KEEP_GRAPHICS_PIPELINES",
+    "LARP_KEEP_DRAWN_PIPELINES",
+    "LARP_KEEP_WORLD_LOAD",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_QUAD_PREWARM",
+    "LARP_QUAD_VARIANT_WAIT",
+    "LARP_PIPELINE_WAIT_MS",
+    "LARP_PIPELINE_HOLD_PRIORITY",
+    "LARP_PIPELINE_BLOBS_MEMORY_MB",
+    "LARP_WORKER_STACK_MB",
+    "LARP_LOG",
+    "LARP_CARD_TIMES",
+    "LARP_TRACY_FINE",
+    "LARP_TRACY_WAIT",
+    "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_GAME_LANGUAGE",
+    "LARP_VSYNC",
+    "LARP_TEARING",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Off,
+    On,
+    Verify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Warm {
+    Normal,
+    Skip,
+    Verify,
+}
+
+struct Loaded {
+    mode: Mode,
+    path: PathBuf,
+    identity: [u8; IDENTITY],
+    entries: Mutex<HashMap<[u8; 16], [u8; 16]>>,
+    dirty: Mutex<bool>,
+}
+
+static MANIFEST: OnceLock<Loaded> = OnceLock::new();
+static FLUSHING: Mutex<()> = Mutex::new(());
+pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_mode(value: Option<&OsStr>) -> Mode {
+    match value.and_then(OsStr::to_str).map(str::trim).unwrap_or("") {
+        "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO" => Mode::Off,
+        "verify" | "VERIFY" | "Verify" => Mode::Verify,
+        _ => Mode::On,
+    }
+}
+
+pub(crate) fn mode() -> Mode {
+    parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref())
+}
+
+pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bool) -> Warm {
+    if !warming || !listed || !on_disk {
+        return Warm::Normal;
+    }
+    match mode {
+        Mode::Off => Warm::Normal,
+        Mode::On => Warm::Skip,
+        Mode::Verify => Warm::Verify,
+    }
+}
+
+/// Read the manifest only after the native device identity and cache scope
+/// are known. With no persistent driver cache, the ordinary path is used.
+pub(crate) fn load() {
+    let mode = mode();
+    if mode == Mode::Off || MANIFEST.get().is_some() {
+        return;
+    }
+    let Some(dir) = super::blobs::scoped_dir() else {
+        tracing::info!("pipeline warm manifest: off, no persistent adapter-scoped blob cache");
+        return;
+    };
+    let Some(identity) = identity(&dir) else {
+        tracing::warn!("pipeline warm manifest: off, build identity could not be established");
+        return;
+    };
+    let path = dir.join(FILE);
+    let bytes = std::fs::read(&path).unwrap_or_default();
+    let entries = decode(&bytes, &identity).unwrap_or_default();
+    let count = entries.len();
+    let loaded = Loaded {
+        mode,
+        path,
+        identity,
+        entries: Mutex::new(entries),
+        dirty: Mutex::new(false),
+    };
+    if MANIFEST.set(loaded).is_ok() {
+        tracing::info!(entries = count, mode = ?mode, "pipeline warm manifest: loaded for this build and adapter");
+    }
+}
+
+/// Include every input which can change the DXIL or its replacement, plus
+/// the executable and the driver-scoped cache location. False mismatches
+/// merely do extra warm-up; stale identities are never used to skip work.
+fn identity(dir: &Path) -> Option<[u8; IDENTITY]> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_bytes = std::fs::read(&exe).ok()?;
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(b"larpers-warm-manifest-v1");
+    part(dir.to_string_lossy().as_bytes());
+    part(&exe_bytes);
+    part(&crate::shader_cache::identity());
+    part(&crate::shader_replace::identity());
+
+    let mut vars: Vec<_> = std::env::vars_os()
+        .filter(|(key, _)| {
+            let Some(key) = key.to_str() else { return false };
+            (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
+                && !RUNTIME_ONLY.contains(&key)
+                && !key.starts_with("LARP_LOG_")
+                && !key.starts_with("LARP_PRELOAD_")
+        })
+        .collect();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    for (key, value) in vars {
+        part(key.as_os_str().as_encoded_bytes());
+        part(value.as_os_str().as_encoded_bytes());
+    }
+    Some(*hash.finalize().as_bytes())
+}
+
+pub(crate) fn expected(key: &str) -> Option<String> {
+    let loaded = MANIFEST.get()?;
+    let key = hex16(key)?;
+    let name = *loaded.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
+    Some(to_hex(&name))
+}
+
+/// Record the blob name actually produced for this title pipeline.
+pub(crate) fn note(key: &str, name: Option<String>) {
+    let (Some(loaded), Some(key), Some(name)) = (MANIFEST.get(), hex16(key), name.and_then(|n| hex16(&n))) else {
+        return;
+    };
+    let mut entries = loaded.entries.lock().unwrap_or_else(|e| e.into_inner());
+    if entries.insert(key, name) != Some(name) {
+        *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
+pub(crate) fn forget(key: &str) {
+    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+    if loaded.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some() {
+        *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
+pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
+    if actual == Some(expected) {
+        return true;
+    }
+    let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
+    if n < 16 {
+        tracing::warn!(
+            pipeline = key,
+            expected,
+            actual = actual.unwrap_or("none"),
+            "pipeline warm manifest: blob identity differs; entry will be refreshed"
+        );
+    }
+    false
+}
+
+/// Flush after the blob writer has persisted the corresponding entries.
+pub(crate) fn flush() -> Option<io::Result<usize>> {
+    let loaded = MANIFEST.get()?;
+    let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
+    let entries: Vec<([u8; 16], [u8; 16])> = {
+        let mut dirty = loaded.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if !*dirty {
+            return None;
+        }
+        *dirty = false;
+        loaded.entries.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().map(|(key, name)| (*key, *name)).collect()
+    };
+    let count = entries.len();
+    let bytes = encode(&loaded.identity, entries);
+    match write_whole(&loaded.path, &bytes) {
+        Ok(()) => {
+            tracing::debug!(entries = count, skipped = SKIPPED.load(Ordering::Relaxed),
+                mismatched = MISMATCHED.load(Ordering::Relaxed), "pipeline warm manifest: saved");
+            Some(Ok(count))
+        }
+        Err(error) => {
+            *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            Some(Err(error))
+        }
+    }
+}
+
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<HashMap<[u8; 16], [u8; 16]>> {
+    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+        return None;
+    }
+    let mut entries = HashMap::new();
+    for record in bytes[HEADER..].chunks_exact(RECORD) {
+        let (key, name) = record.split_at(16);
+        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
+            entries.insert(key, name);
+        }
+    }
+    Some(entries)
+}
+
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+    entries.sort_unstable();
+    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(identity);
+    for (key, name) in entries {
+        bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&name);
+    }
+    bytes
+}
+
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let result = File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn hex16(text: &str) -> Option<[u8; 16]> {
+    let digits = text.as_bytes();
+    if digits.len() != 32 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; 16];
+    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
+        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+fn to_hex(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(32), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_round_trip_and_torn_tail() {
+        let identity = [7u8; IDENTITY];
+        let key = [1u8; 16];
+        let name = [2u8; 16];
+        let mut bytes = encode(&identity, vec![(key, name)]);
+        bytes.extend_from_slice(&[0xAA, 0xBB]);
+        let decoded = decode(&bytes, &identity).unwrap();
+        assert_eq!(decoded.get(&key), Some(&name));
+        assert!(decode(&bytes, &[8u8; IDENTITY]).is_none());
+    }
+
+    #[test]
+    fn warm_decision_requires_matching_entry_and_blob() {
+        assert_eq!(warm_decision(Mode::On, true, true, true), Warm::Skip);
+        assert_eq!(warm_decision(Mode::Verify, true, true, true), Warm::Verify);
+        assert_eq!(warm_decision(Mode::On, true, false, true), Warm::Normal);
+        assert_eq!(warm_decision(Mode::On, true, true, false), Warm::Normal);
+        assert_eq!(warm_decision(Mode::On, false, true, true), Warm::Normal);
+        assert_eq!(warm_decision(Mode::Off, true, true, true), Warm::Normal);
+    }
+}
