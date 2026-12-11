@@ -184,7 +184,51 @@ impl Pending {
             } else {
                 !drawn
             };
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+
+        // A matching manifest entry and a present driver blob let us finish
+        // this warm-up item without rebuilding its HostPipeline description.
+        // If a draw races this decision, leave it queued for the normal path.
+        if decision == super::manifest::Warm::Skip {
+            let released = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                if !asked {
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                !asked
+            };
+            if released {
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
+        }
+
+        // Capture the blob name even when unless_on_disk deliberately passes
+        // over creation. It is the value the next run will validate.
+        let describe = || {
+            super::blobs::forget_last_name();
+            let made = host();
+            let name = super::blobs::take_last_name();
+            if let (super::manifest::Warm::Verify, Some(expected)) = (decision, expected.as_deref()) {
+                super::manifest::verified(&self.key, expected, name.as_deref());
+            }
+            if name.is_some() {
+                super::manifest::note(&self.key, name);
+            }
+            made
+        };
+        let (mut made, passed) = super::blobs::unless_on_disk(warming, describe);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -201,7 +245,7 @@ impl Pending {
                 done.notify_all();
                 return;
             }
-            made = host();
+            made = describe();
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
