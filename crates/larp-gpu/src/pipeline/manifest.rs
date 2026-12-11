@@ -66,8 +66,12 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    entries: Mutex<HashMap<[u8; 16], [u8; 16]>>,
-    dirty: Mutex<bool>,
+    state: Mutex<State>,
+}
+
+struct State {
+    entries: HashMap<[u8; 16], [u8; 16]>,
+    dirty: bool,
 }
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
@@ -76,9 +80,9 @@ pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    match value.and_then(OsStr::to_str).map(str::trim).unwrap_or("") {
-        "0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO" => Mode::Off,
-        "verify" | "VERIFY" | "Verify" => Mode::Verify,
+    match value.and_then(OsStr::to_str).unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Mode::Off,
+        "verify" => Mode::Verify,
         _ => Mode::On,
     }
 }
@@ -121,8 +125,7 @@ pub(crate) fn load() {
         mode,
         path,
         identity,
-        entries: Mutex::new(entries),
-        dirty: Mutex::new(false),
+        state: Mutex::new(State { entries, dirty: false }),
     };
     if MANIFEST.set(loaded).is_ok() {
         tracing::info!(entries = count, mode = ?mode, "pipeline warm manifest: loaded for this build and adapter");
@@ -166,7 +169,8 @@ fn identity(dir: &Path) -> Option<[u8; IDENTITY]> {
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *loaded.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&key)?;
+    let state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
+    let name = *state.entries.get(&key)?;
     Some(to_hex(&name))
 }
 
@@ -175,16 +179,17 @@ pub(crate) fn note(key: &str, name: Option<String>) {
     let (Some(loaded), Some(key), Some(name)) = (MANIFEST.get(), hex16(key), name.and_then(|n| hex16(&n))) else {
         return;
     };
-    let mut entries = loaded.entries.lock().unwrap_or_else(|e| e.into_inner());
-    if entries.insert(key, name) != Some(name) {
-        *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let mut state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.entries.insert(key, name) != Some(name) {
+        state.dirty = true;
     }
 }
 
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
-    if loaded.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some() {
-        *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let mut state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.entries.remove(&key).is_some() {
+        state.dirty = true;
     }
 }
 
@@ -209,13 +214,12 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let entries: Vec<([u8; 16], [u8; 16])> = {
-        let mut dirty = loaded.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        if !*dirty {
+        let mut state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.dirty {
             return None;
         }
-        *dirty = false;
-        loaded.entries.lock().unwrap_or_else(|e| e.into_inner())
-            .iter().map(|(key, name)| (*key, *name)).collect()
+        state.dirty = false;
+        state.entries.iter().map(|(key, name)| (*key, *name)).collect()
     };
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
@@ -226,7 +230,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(error) => {
-            *loaded.dirty.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            loaded.state.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
             Some(Err(error))
         }
     }
