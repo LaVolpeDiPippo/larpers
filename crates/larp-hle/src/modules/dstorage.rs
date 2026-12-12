@@ -1460,6 +1460,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
@@ -1540,6 +1541,7 @@ mod queue_tests {
         let bytes: Vec<u8> = (0..64u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let state = File {
+            generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
