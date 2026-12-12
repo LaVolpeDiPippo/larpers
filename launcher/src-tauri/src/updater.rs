@@ -16,7 +16,7 @@ use zip::ZipArchive;
 
 use crate::{config::Config, process};
 
-pub const REPO: &str = "skuza-oss/vodka";
+pub const REPO: &str = "LaVolpeDiPippo/larpers";
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
@@ -24,29 +24,19 @@ pub const REPO: &str = "skuza-oss/vodka";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
-    Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
+        "GitHub"
     }
 
     fn latest_api(self) -> String {
-        match self {
-            Source::GitHub => format!("https://api.github.com/repos/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases/latest".to_owned(),
-        }
+        format!("https://api.github.com/repos/{REPO}/releases/latest")
     }
 
     fn latest_page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases/latest"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases/latest".to_owned(),
-        }
+        format!("https://github.com/{REPO}/releases/latest")
     }
 }
 pub const ASSET_NAME: &str = "vodka-win64.zip";
@@ -243,7 +233,6 @@ fn allowed_update_url(url: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
-            | "git.gtahub.st"
     )
 }
 
@@ -251,7 +240,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("LARPERS-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
@@ -279,12 +268,9 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// The latest release, from GitHub or, when GitHub fails, from the mirror.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
-    }
+    // This fork must never fall back to skuza's NVIDIA-only release mirror:
+    // that could overwrite this AMD-enabled build with an upstream binary.
+    check_source(Source::GitHub)
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
@@ -299,7 +285,7 @@ fn check_source(source: Source) -> Result<UpdateInfo> {
     let name = source.name();
     let response = request
         .send()
-        .with_context(|| format!("Checking {name} for VODKA updates"))?;
+        .with_context(|| format!("Checking {name} for LARP/VODKA updates"))?;
     ensure!(
         response.status().is_success(),
         "{name} returned HTTP {}",
@@ -406,7 +392,7 @@ fn download_verified_zip(
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading LARP/VODKA v{}…", info.latest_version),
         0,
         info.asset_size,
     );

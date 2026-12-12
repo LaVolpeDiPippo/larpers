@@ -22,6 +22,7 @@ use crate::{
 pub enum Kind {
     Play,
     Shaders,
+    Preload,
     Profile,
 }
 
@@ -30,6 +31,7 @@ impl Kind {
         match self {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
+            Self::Preload => "Offline Pipeline Preload",
             Self::Profile => "NVIDIA Shader Profile",
         }
     }
@@ -236,7 +238,16 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
+    "LARP_PIPELINE_CACHE_DIR",
     "LARP_SHADER_REPLACE",
+    "LARP_FSR_FG_PROXY",
+    "LARP_FSR_FG_VERSION",
+    "LARP_D3D12_DRED",
+    "LARP_ANTILAG2",
+    "LARP_PIPELINE_HOLD",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_PRELOAD_THREADS",
+    "LARP_PRELOAD_PROGRESS_FILE",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
@@ -281,11 +292,32 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
+fn read_option_ini(root: &Path, key: &str) -> Option<String> {
+    let mut candidates = vec![root.join("options.ini")];
+    if let Some(parent) = root.parent() {
+        candidates.push(parent.join("options.ini"));
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../options.ini"));
+    for path in candidates {
+        let Ok(contents) = fs::read_to_string(path) else { continue };
+        for line in contents.lines() {
+            let line = line.trim();
+            if line.starts_with(';') || line.starts_with('#') || line.starts_with('[') { continue; }
+            let Some((name, value)) = line.split_once('=') else { continue };
+            if name.trim().eq_ignore_ascii_case(key) {
+                let value = value.split(|c| c == ';' || c == '#').next()?.trim();
+                if !value.is_empty() { return Some(value.to_owned()); }
+            }
+        }
+    }
+    None
+}
+
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
-        "VODKA Executable is set to vodka-launcher.exe (the launcher itself). Select vodka.exe in Settings -> Game & Paths."
+        "Core executable is set to the launcher itself. Select larp.exe or vodka.exe in Settings -> Game & Paths."
     );
     let mut child = command(&paths.larp_exe);
     child.current_dir(root);
@@ -307,19 +339,39 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         return Ok(child);
     }
 
-    config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
+    config::validate_path("pipelineCacheDir", &paths.pipeline_cache_dir)?;
     config::validate_path("shaderReplace", &paths.shader_replace)?;
-
     fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
+    fs::create_dir_all(&paths.pipeline_cache_dir).context("Creating the pipeline cache directory")?;
     child
-        .env("LARP_GAME_DIR", &paths.game_dir)
-        .env("LARP_CACHE_DIR", &paths.cache_dir);
+        .env("LARP_CACHE_DIR", &paths.cache_dir)
+        .env("LARP_PIPELINE_CACHE_DIR", &paths.pipeline_cache_dir)
+        .env("LARP_D3D12_DRED", "1");
+
+    // Offline preload is deliberately independent of the game path: it creates
+    // the D3D12 device and warms recorded pipelines without opening game_scarlett_master.exe.
+    if kind == Kind::Preload {
+        if !paths.shader_replace.as_os_str().is_empty() {
+            child.env("LARP_SHADER_REPLACE", &paths.shader_replace);
+        }
+        if config.launch.preload_threads != "automatic" {
+            child.env("LARP_PRELOAD_THREADS", &config.launch.preload_threads);
+        }
+        child.env(
+            "LARP_PRELOAD_PROGRESS_FILE",
+            paths.pipeline_cache_dir.join("preload-progress.txt"),
+        );
+        return Ok(child);
+    }
+
+    config::validate_path("gameDir", &paths.game_dir)?;
+    child.env("LARP_GAME_DIR", &paths.game_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
             anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full vodka-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
+                "The configured shader-replace folder does not exist: {}. Check Shader Replacements in Settings -> Advanced.",
                 paths.shader_replace.display()
             );
         }
@@ -331,7 +383,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     let Some(dir) = shader_replace else {
         anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka.exe ({}). Extract the full vodka-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+            "Missing shader-replace folder next to the core executable ({}). Extract the complete package, including shader-replace.",
             root.join("shader-replace").display()
         );
     };
@@ -472,6 +524,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
     }
+    if launch.amd_fsr_fg_proxy {
+        child.env("LARP_FSR_FG_PROXY", "1");
+    }
+    if launch.pipeline_hold_drawn {
+        child.env("LARP_PIPELINE_HOLD", "drawn");
+    }
+    if launch.anti_lag2 {
+        child.env("LARP_ANTILAG2", "1");
+    }
+    if launch.descriptor_stripes > 0 {
+        child.env("LARP_DESCRIPTOR_STRIPES", launch.descriptor_stripes.to_string());
+    }
+    if let Some(version) = read_option_ini(root, "fsr_fg_version") {
+        child.env("LARP_FSR_FG_VERSION", version);
+    }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
     }
@@ -529,6 +596,43 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+fn read_preload_progress(path: &Path) -> Option<(Option<u64>, Option<u64>, String)> {
+    let contents = fs::read_to_string(path).ok()?;
+    let mut values = std::collections::HashMap::new();
+    for line in contents.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim(), value.trim());
+        }
+    }
+    let number = |key: &str| values.get(key).and_then(|value| value.parse::<u64>().ok());
+    let phase = values.get("phase").copied().unwrap_or("preparing");
+    let processed = number("processed").unwrap_or(0);
+    let total = number("total").unwrap_or(0);
+    let done = (total > 0).then_some(processed.min(total));
+    let total_value = (total > 0).then_some(total);
+    let label = match phase {
+        "preparing" => "Reading the pipeline catalog and preparing shaders",
+        "compiling" => "Compiling and loading cached pipelines",
+        "saving" => "Saving the graphics-driver pipeline cache",
+        "completed" => "Offline pipeline preload completed",
+        "failed" => "Offline pipeline preload failed",
+        _ => "Offline pipeline preload",
+    };
+    let message = if total > 0 {
+        let rate = values.get("rate_pps").copied().unwrap_or("0");
+        let eta = values.get("eta_s").copied().unwrap_or("?");
+        let created = number("created").unwrap_or(0);
+        let loaded = number("loaded").unwrap_or(0);
+        let cached = number("cached").unwrap_or(0);
+        let failed = number("failed").unwrap_or(0);
+        let percent = processed.min(total) as f64 * 100.0 / total as f64;
+        format!("{label}: {processed}/{total} ({percent:.1}%) · {rate}/s · ETA {eta}s · new {created}, reused {}, failed {failed}", loaded + cached)
+    } else {
+        label.to_owned()
+    };
+    Some((done, total_value, message))
 }
 
 fn progress(text: &str) -> Option<(u64, u64)> {
@@ -591,6 +695,7 @@ struct Output {
     app: AppHandle,
     log: File,
     status: Status,
+    progress_file: Option<PathBuf>,
 }
 
 impl Output {
@@ -665,6 +770,8 @@ impl Runner {
                 total: None,
                 failed: false,
             },
+            progress_file: (kind == Kind::Preload)
+                .then(|| config.paths.pipeline_cache_dir.join("preload-progress.txt")),
         };
         *active = Active {
             kind: Some(kind),
@@ -752,6 +859,10 @@ impl Runner {
                     .arg(&config.paths.game_dir)
                     .arg("--pipelines");
             }
+            Kind::Preload => {
+                warn_foreign_shaders(config, root, output);
+                first.arg("preload");
+            }
             Kind::Profile => {
                 first.arg("nvprofile");
             }
@@ -812,6 +923,8 @@ impl Runner {
             }
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
+        } else if output.status.kind == Kind::Preload {
+            output.message("Warming shader and pipeline caches offline");
         } else if !output.status.message.starts_with("Translating") {
             output.message("Preparing shaders");
         }
@@ -864,7 +977,7 @@ impl Runner {
                         || lower.contains("unknown command")
                         || lower.contains("unexpected argument")
                         || lower.contains("unknown subcommand"));
-                if output.status.kind == Kind::Shaders {
+                if matches!(output.status.kind, Kind::Shaders | Kind::Preload) {
                     if let Some((done, total)) = progress(&line.text) {
                         output.status.done = Some(done);
                         output.status.total = Some(total);
@@ -876,6 +989,17 @@ impl Runner {
             }
             if !lines.is_empty() {
                 output.lines(&lines);
+            }
+            if output.status.kind == Kind::Preload {
+                if let Some(path) = output.progress_file.as_deref() {
+                    if let Some((done, total, message)) = read_preload_progress(path) {
+                        output.status.done = done;
+                        output.status.total = total;
+                        if output.status.message != message {
+                            output.message(message);
+                        }
+                    }
+                }
             }
             if let Some(message) = update {
                 output.message(message);

@@ -992,10 +992,12 @@ function updateHeroLiveReadout(): void {
 function updateShaderDrawer(): void {
   const drawer = el('shader-drawer')
   if (!drawer) return
-  const show = !!process?.active && process.kind === 'shaders'
+  const show = !!process?.active && (process.kind === 'shaders' || process.kind === 'preload')
   drawer.hidden = !show
   if (!show || !process) return
 
+  const titleEl = el('shader-title')
+  if (titleEl) titleEl.textContent = process.kind === 'preload' ? t('Offline Pipeline Preload') : t('Preparing Shaders')
   const msgEl = el('shader-msg')
   const pctEl = el('shader-pct')
   const track = el('shader-track')
@@ -1013,7 +1015,11 @@ function updateShaderDrawer(): void {
 
   if (msgEl) {
     if (hasDeterminate) {
-      msgEl.textContent = t('Translating shaders · {0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+      msgEl.textContent = process.kind === 'preload'
+        ? t('Warming pipelines · {0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+        : t('Translating shaders · {0} / {1}', done.toLocaleString(getLanguage()), total.toLocaleString(getLanguage()))
+    } else if (process.kind === 'preload') {
+      msgEl.textContent = process.message ? backendText(process.message) : t('Warming previously recorded pipelines offline…')
     } else if (!process.message || /^preparing shaders$/i.test(process.message.trim()) || /^starting/i.test(process.message.trim())) {
       msgEl.textContent = t('Scanning game shader archives (~1–2 min on first pass)…')
     } else {
@@ -1295,11 +1301,11 @@ function renderPlay(): string {
           <span class="live-stat-val" id="telemetry-elapsed">00:00</span>
         </div>
       </section>
-        <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader preparation')}" hidden>
+        <div class="shader-drawer" id="shader-drawer" aria-label="${tx('Shader and pipeline preparation')}" hidden>
           <div class="shader-drawer-top">
             <div class="shader-drawer-title">
               <span class="dot live"></span>
-              <span>${tx('Preparing Shaders')}</span>
+              <span id="shader-title">${tx('Preparing Shaders')}</span>
               <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
             </div>
             <div class="shader-drawer-right">
@@ -2891,8 +2897,8 @@ function wireConsoleScroll(): void {
  * ============================================================================ */
 
 async function refreshReady(): Promise<void> {
-  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings', 'shaderReplace']
-  const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
+  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'bindings', 'shaderReplace']
+  const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir']
   const snapshot = allKeys.map(k => config.paths[k])
 
   const results = await Promise.allSettled(
@@ -4415,6 +4421,9 @@ function mountShell(): void {
         <button type="button" class="btn text" data-process="shaders" title="${tx('Translate and cache the game\'s shaders ahead of play')}">
           ${icons.shaders}<span>${tx('Prepare Shaders')}</span>
         </button>
+        <button type="button" class="btn text" data-process="preload" title="${tx('Warm recorded pipelines offline without starting the game')}">
+          ${icons.shaders}<span>${tx('Preload Pipelines')}</span>
+        </button>
         <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch">
           ${icons.play}<span>${tx('Play')}</span>
         </button>
@@ -4486,6 +4495,7 @@ async function main(): Promise<void> {
         ingestLogMetrics(line)
         const looksShader =
           currentKind === 'shaders' ||
+          currentKind === 'preload' ||
           /^(?:PROGRESS |programs\s+\d+|containers\s+\d+|DXIL\s+|replaced\s+\d+)/i.test(line.text.trim())
         return {
           ...line,

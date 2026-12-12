@@ -19,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'VODKA Core (vodka.exe)',
-    shortLabel: 'vodka.exe',
+    label: 'LARP / VODKA Core Executable',
+    shortLabel: 'Core',
     ext: 'exe',
-    help: 'Path to vodka.exe',
+    help: 'Path to larp.exe or vodka.exe',
   },
   {
     key: 'dataDir',
@@ -34,7 +34,14 @@ export const pathFields: PathFieldMeta[] = [
     key: 'cacheDir',
     label: 'Shader Cache Directory',
     shortLabel: 'Cache',
-    help: 'Compiled shaders and pipeline cache',
+    help: 'Translated shader cache',
+  },
+  {
+    key: 'pipelineCacheDir',
+    label: 'Pipeline Cache Directory',
+    shortLabel: 'Pipelines',
+    advanced: true,
+    help: 'Driver PSO cache and offline warm-up data',
   },
   {
     key: 'bindings',
@@ -86,6 +93,38 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Frame generation unlocker',
     description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
     control: 'toggle',
+  },
+  {
+    key: 'amdFsrFgProxy',
+    label: 'AMD Proprietary FSR Swap Chain (Experimental)',
+    description: 'Lets AMD FidelityFX own the presentation swap chain for FSR Frame Generation 4.x. Requires a supported AMD GPU, Windows 11 and the Agility SDK.',
+    control: 'toggle',
+  },
+  {
+    key: 'pipelineHoldDrawn',
+    label: 'Faster Startup: Wait Only for Previously Drawn Pipelines',
+    description: 'Prioritizes pipelines known to be used on screen and defers the rest.',
+    control: 'toggle',
+  },
+  {
+    key: 'antiLag2',
+    label: 'AMD Radeon Anti-Lag 2',
+    description: 'Enables the AMD Anti-Lag 2 integration when its runtime is available.',
+    control: 'toggle',
+  },
+  {
+    key: 'descriptorStripes',
+    label: 'Descriptor Lock Striping',
+    description: 'Trades a small amount of memory per heap for reduced lock contention.',
+    control: 'select',
+    choices: [['0', 'Default · 64 locks / 4 KiB'], ['1', '1,024 locks / 64 KiB'], ['2', '16,384 locks / 1 MiB']],
+  },
+  {
+    key: 'preloadThreads',
+    label: 'Offline Preload Concurrency',
+    description: 'Lower concurrency reduces temporary RAM use while warming pipeline caches.',
+    control: 'select',
+    choices: [['automatic', 'Automatic'], ['low', 'Low'], ['medium', 'Medium']],
   },
   {
     key: 'perfOverlay',
@@ -450,13 +489,15 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'amdFsrFgProxy',
+  'antiLag2',
   'useMfgUnlocker',
   'reflex',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
@@ -471,6 +512,9 @@ export const advancedEngineFields: string[] = [
   'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
+  'pipelineHoldDrawn',
+  'descriptorStripes',
+  'preloadThreads',
   'scaling_mode',
   'taa',
   'motion_blur_limit',

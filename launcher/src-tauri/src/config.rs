@@ -33,6 +33,7 @@ pub struct Paths {
     pub larp_exe: PathBuf,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    pub pipeline_cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
 }
@@ -70,6 +71,11 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub amd_fsr_fg_proxy: bool,
+    pub pipeline_hold_drawn: bool,
+    pub anti_lag2: bool,
+    pub descriptor_stripes: u8,
+    pub preload_threads: String,
 }
 
 impl Default for LaunchOptions {
@@ -103,8 +109,13 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
-            use_mfg_unlocker: true,
+            use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
+            amd_fsr_fg_proxy: false,
+            pipeline_hold_drawn: false,
+            anti_lag2: false,
+            descriptor_stripes: 0,
+            preload_threads: "automatic".into(),
         }
     }
 }
@@ -223,13 +234,17 @@ impl Config {
                 base.join("data")
             }
         });
+        let cache_dir = from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache"));
+        let pipeline_cache_dir = from_env("LARP_PIPELINE_CACHE_DIR")
+            .unwrap_or_else(|| cache_dir.join("pipelines"));
         Self {
             paths: Paths {
                 game_dir,
                 larp_exe,
                 data_dir,
                 bindings,
-                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
+                cache_dir,
+                pipeline_cache_dir,
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -246,6 +261,14 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if config.paths.pipeline_cache_dir.as_os_str().is_empty() {
+                    config.paths.pipeline_cache_dir = if config.paths.cache_dir.as_os_str().is_empty() {
+                        base.join("cache").join("pipelines")
+                    } else {
+                        config.paths.cache_dir.join("pipelines")
+                    };
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -337,6 +360,8 @@ impl Config {
             (5..=8).contains(&options.subrender_workers),
             "Subrender workers must be between 5 and 8"
         );
+        ensure!(options.descriptor_stripes <= 2, "Choose descriptor stripe mode 0, 1 or 2");
+        ensure!(matches!(options.preload_threads.as_str(), "automatic" | "low" | "medium"), "Choose automatic, low or medium preload threads");
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
@@ -434,7 +459,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the VODKA executable (vodka.exe)"
+                "Select the LARP/VODKA core executable (larp.exe or vodka.exe)"
             );
             ensure!(
                 !is_launcher_exe(path),
@@ -445,6 +470,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
             data_dir(path)?;
         }
         "cacheDir" => {
+            writable_dir(path)?;
+        }
+        "pipelineCacheDir" => {
             writable_dir(path)?;
         }
         "shaderReplace" => {

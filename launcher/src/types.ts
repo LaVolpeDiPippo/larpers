@@ -15,7 +15,7 @@ export type Language =
   | 'tr'
   | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders' | 'preload' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
@@ -29,6 +29,7 @@ export interface Paths {
   larpExe: string
   dataDir: string
   cacheDir: string
+  pipelineCacheDir: string
   bindings: string
   shaderReplace: string
 }
@@ -64,6 +65,11 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  amdFsrFgProxy: boolean
+  pipelineHoldDrawn: boolean
+  antiLag2: boolean
+  descriptorStripes: number
+  preloadThreads: string
 }
 
 export interface Theme {
