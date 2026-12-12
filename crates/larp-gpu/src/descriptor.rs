@@ -1935,7 +1935,7 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, normalize_placed_desc, ended_from, log_ended, shape_of};
+    use super::{normalize_placed_desc, shape_of};
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
