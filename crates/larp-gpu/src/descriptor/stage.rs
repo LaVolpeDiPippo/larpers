@@ -793,6 +793,19 @@ pub(crate) struct Kept {
     used: AtomicU64,
 }
 
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(resource) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            // Staged::drop publishes the slot to other threads and retires the resource.
+            // Replace the descriptor while we still own both, before the slot is reused.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+        }
+    }
+}
+
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
