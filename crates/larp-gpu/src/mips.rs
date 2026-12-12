@@ -441,28 +441,107 @@ struct Memory {
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
+const MEMORY_ALIGN: usize = 64;
+const POOL_MIN_SHIFT: u32 = 12;
+const POOL_CLASSES: usize = 20;
+const POOL_BYTES: usize = 128 << 20;
+
+fn class_of(len: usize) -> Option<(usize, usize)> {
+    let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
+    let class = (cap.trailing_zeros() - POOL_MIN_SHIFT) as usize;
+    (class < POOL_CLASSES).then_some((class, cap))
+}
+
+struct Pool {
+    free: [Vec<usize>; POOL_CLASSES],
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Pool {
+        Self { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
+    }
+
+    fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
+        let at = self.free.get_mut(class)?.pop()?;
+        self.bytes -= cap;
+        Some(at)
+    }
+
+    fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
+        if self.bytes + cap > POOL_BYTES {
+            return false;
+        }
+        let Some(free) = self.free.get_mut(class) else { return false };
+        free.push(at);
+        self.bytes += cap;
+        true
+    }
+}
+
+static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+
+fn read_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
 impl Memory {
-    /// `len` zeroed bytes.
+    fn for_read(len: usize) -> Arc<Memory> {
+        if read_pool()
+            && let Some((class, cap)) = class_of(len)
+        {
+            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let at = match reused {
+                Some(at) => at as *mut u8,
+                None => {
+                    let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class layout");
+                    // SAFETY: a non-zero valid layout.
+                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    if at.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    at
+                }
+            };
+            return Arc::new(Memory { at, len, cap, pooled: true });
+        }
+        Self::zeroed(len)
+    }
+
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let cap = len.max(1);
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a buffer layout");
+        // SAFETY: a non-zero valid layout.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Arc::new(Memory { at, len, cap, pooled: false })
     }
 
     /// The bytes, to read.
     ///
     /// # Safety
     /// Every byte has landed: no request writes them but one that brings
-    /// bytes already landed again (said, [`OUTSIDE`]).
+    /// bytes already landed again.
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: the allocation lives as long as self; caller guarantees completion.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        if self.pooled
+            && let Some((class, cap)) = class_of(self.len)
+            && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
+        {
+            return;
+        }
+        let layout = std::alloc::Layout::from_size_align(self.cap, MEMORY_ALIGN).expect("a buffer layout");
+        // SAFETY: this block was allocated with this exact layout.
+        unsafe { std::alloc::dealloc(self.at, layout) };
     }
 }
 
@@ -816,6 +895,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate before taking the handles lock: allocator work must not
+    // extend the critical section shared with streaming.
+    let memory = Memory::for_read(len as usize);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -867,7 +949,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -2906,5 +2987,52 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+
+#[cfg(test)]
+mod read_pool_tests {
+    use super::{POOL_BYTES, POOL_CLASSES, Pool, class_of};
+
+    #[test]
+    fn size_classes_cover_small_and_large_mip_reads() {
+        assert_eq!(class_of(1), Some((0, 4096)));
+        assert_eq!(class_of(4096), Some((0, 4096)));
+        assert_eq!(class_of(4097), Some((1, 8192)));
+        assert_eq!(class_of(3 << 20), Some((10, 4 << 20)));
+        assert_eq!(class_of(1 << (12 + POOL_CLASSES - 1)), Some((POOL_CLASSES - 1, 1 << (12 + POOL_CLASSES - 1))));
+        assert_eq!(class_of((1 << (12 + POOL_CLASSES - 1)) + 1), None);
+    }
+
+    #[test]
+    fn pool_reuses_by_class_and_obeys_its_global_budget() {
+        let mut pool = Pool::new();
+        assert_eq!(pool.take(3, 32 << 10), None);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(3, 32 << 10, 0x2000));
+        assert_eq!(pool.bytes, 64 << 10);
+        assert_eq!(pool.take(4, 64 << 10), None);
+        assert_eq!(pool.take(3, 32 << 10), Some(0x2000));
+        assert_eq!(pool.take(3, 32 << 10), Some(0x1000));
+        assert_eq!(pool.bytes, 0);
+        let big = POOL_BYTES / 2;
+        assert!(pool.give(15, big, 0x100000));
+        assert!(pool.give(15, big, 0x200000));
+        assert!(!pool.give(0, 4096, 0x3000));
+        assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn pooled_memory_is_released_only_after_its_last_reference() {
+        let memory = super::Memory::for_read(10_000);
+        assert_eq!(memory.len, 10_000);
+        let held = memory.clone();
+        drop(memory);
+        unsafe { std::ptr::write_bytes(held.at, 0x5A, held.len); }
+        drop(held);
+        let next = super::Memory::for_read(9_000);
+        unsafe { std::ptr::write_bytes(next.at, 0, next.len); }
+        assert!(next.cap >= next.len);
     }
 }

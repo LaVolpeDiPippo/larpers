@@ -1354,11 +1354,15 @@ fn into_destination(
     match into {
         Some(Destination::Title) => {}
         Some(Destination::Buffer(_)) => {
-            // SAFETY: the buffer holds the request's `destination_size`
-            // bytes, at least `len`, and the request's hold keeps them until
-            // it has run.
-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-            return fill(out).map(drop);
+            // The held mip-read buffer is at least destination_size bytes.
+            // A pooled block may contain bytes from an earlier read, so zero
+            // the tail that this request did not decode before detiling sees it.
+            let whole = request.destination_size as usize;
+            // SAFETY: the request's hold keeps the full destination alive until it runs.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
+            let written = fill(&mut out[..len])?;
+            zero_rest(out, written);
+            return Ok(());
         }
         // (None: a page destination, which `execute` fails before.)
         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
@@ -1377,6 +1381,14 @@ fn into_destination(
     // nothing to tell it again. (After a failure too: part may be written.)
     larp_gpu::kernel_wrote(request.destination as usize, len);
     done.map(drop)
+}
+
+/// Fill any undecoded tail with zeros. The read buffer pool relies on
+/// every byte being initialized before the mip detiler consumes the block.
+fn zero_rest(out: &mut [u8], written: usize) {
+    if let Some(rest) = out.get_mut(written..) {
+        rest.fill(0);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at
@@ -1618,6 +1630,29 @@ mod streaming_worker_tests {
         assert_eq!(streaming_workers(1, 1), 1);
         assert_eq!(streaming_workers(2, 2), 2);
         assert_eq!(streaming_workers(12, 16), 12);
+    }
+}
+
+
+#[cfg(test)]
+mod zero_rest_tests {
+    use super::zero_rest;
+
+    #[test]
+    fn zeroes_unwritten_destination_tail() {
+        let mut bytes = [0xA5u8; 16];
+        zero_rest(&mut bytes, 10);
+        assert_eq!(&bytes[..10], &[0xA5; 10]);
+        assert_eq!(&bytes[10..], &[0; 6]);
+    }
+
+    #[test]
+    fn full_and_out_of_range_writes_do_not_modify_the_destination() {
+        let mut bytes = [0xA5u8; 4];
+        zero_rest(&mut bytes, 4);
+        assert_eq!(bytes, [0xA5; 4]);
+        zero_rest(&mut bytes, 9);
+        assert_eq!(bytes, [0xA5; 4]);
     }
 }
 
