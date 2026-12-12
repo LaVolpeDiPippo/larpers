@@ -1206,15 +1206,20 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// 4,096 cache-line-separated counters reduce unrelated descriptor writes
+// colliding on one reader sequence. The extra 512 KiB is bounded and shared.
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
-/// A stripe's word: the writes under way below this, the writes done in
-/// units of it.
-const STRIPE_DONE: u64 = 1 << 16;
+// Low 16 bits count active writers. Bit 16 marks a parked reader. Higher
+// bits count completed writes, so a reader can detect ABA-free changes.
+const STRIPE_PARKED: u64 = 1 << 16;
+const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
+const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: mix adjacent pages as well as slots.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1222,8 +1227,19 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
         // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        let old = self.0.fetch_add(STRIPE_DONE - 1, Ordering::Release);
+        if old & (STRIPE_PARKED | STRIPE_WRITERS) == (STRIPE_PARKED | 1) {
+            self.0.fetch_and(!STRIPE_PARKED, Ordering::Release);
+            // SAFETY: the aligned atomic lives for the process lifetime.
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressAll(
+                    self.0.as_ptr().cast(),
+                );
+            }
+        }
     }
 }
 
@@ -1240,28 +1256,53 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// A short spin budget before a 1 ms sleep in `read_record`. Thirty-two
-/// iterations made command-list threads sleep while unrelated descriptor
-/// writes in the same stripe completed in a few microseconds, creating
-/// periodic frame-time spikes in busy scenes.
-const READ_SPINS: u32 = 2048;
+/// Give short descriptor writes a few dozen cycles before parking.
+/// A preempted low-priority writer must be allowed to run; sleeping readers
+/// no longer wake on a periodic 1 ms timer.
+const READ_SPINS: u32 = 32;
+
+#[cold]
+fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
+    use std::sync::atomic::Ordering;
+    let expected = observed | STRIPE_PARKED;
+    if stripe
+        .compare_exchange(observed, expected, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // SAFETY: both pointers are aligned live u64 values for the duration
+    // of WaitOnAddress. A concurrent writer clears the parked bit and wakes
+    // every reader when the final writer leaves.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::WaitOnAddress(
+            stripe.as_ptr().cast(),
+            std::ptr::from_ref(&expected).cast(),
+            std::mem::size_of::<u64>(),
+            1,
+        );
+    }
+    #[cfg(not(windows))]
+    std::thread::sleep(std::time::Duration::from_millis(1));
+}
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, spin_loop};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::hint::spin_loop;
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = READ_SPINS;
+    let mut spins = 0;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        if before.is_multiple_of(STRIPE_DONE) {
+        if before & STRIPE_WRITERS == 0 {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
@@ -1272,19 +1313,21 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            again = true;
-        }
-        // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
-        if spins_left > 0 {
-            spins_left -= 1;
-            spin_loop();
+        } else if spins >= READ_SPINS {
+            #[cfg(feature = "diagnostics")]
+            {
+                again = true;
+            }
+            wait_for_writer(stripe, before);
+            spins = 0;
         } else {
-            sleep(std::time::Duration::from_millis(1));
+            #[cfg(feature = "diagnostics")]
+            {
+                again = true;
+            }
+            spin_loop();
         }
+        spins += 1;
     }
 }
 
@@ -1354,7 +1397,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 18;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1939,3 +1982,34 @@ mod tests {
         assert_eq!(&norm_uav[12..], &[0; 4]);
     }
 }
+
+#[cfg(test)]
+mod stripe_wait_tests {
+    use super::*;
+
+    #[test]
+    fn striping_spreads_regular_descriptor_slot_addresses() {
+        let distinct = (0..4096u64)
+            .map(|slot| {
+                let handle = slot * 64;
+                let address = stripe(handle) as *const _ as usize;
+                address
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert!(distinct.len() > 3500);
+    }
+
+    #[test]
+    fn writer_epoch_and_waiter_bits_are_disjoint() {
+        assert_eq!(STRIPE_PARKED & STRIPE_WRITERS, 0);
+        assert_eq!(STRIPE_DONE & (STRIPE_PARKED | STRIPE_WRITERS), 0);
+        assert_eq!(STRIPE_DONE, 1 << 17);
+    }
+
+    #[test]
+    fn release_history_retains_a_full_streaming_burst() {
+        assert!(ENDED_LOG >= 48_000);
+        assert_eq!(ENDED_LOG, 1 << 18);
+    }
+}
+
