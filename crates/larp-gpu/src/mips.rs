@@ -516,6 +516,94 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
 /// is title memory, with no look at the map ([`destination`]).
 static BUFFERS: AtomicU64 = AtomicU64::new(0);
 
+/// Resolve large texture-event bursts in parallel before the drain records
+/// GPU copies. The drain still owns operation order and every resource barrier.
+pub(crate) fn prepare_burst(ops: &[Op]) {
+    const MIN_BATCH: usize = 64;
+    if ops.len() < MIN_BATCH {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    let mut note = |hosted: &Arc<Hosted>| {
+        if hosted.made().is_none()
+            && !hosted.unmade()
+            && seen.insert(Arc::as_ptr(hosted) as usize)
+        {
+            pending.push(hosted.clone());
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Copy { from, into, .. } => {
+                note(into);
+                note(from);
+            }
+            Op::Upload { into, .. } => note(into),
+            Op::Shows { hosted, .. } => note(hosted),
+        }
+    }
+    if pending.len() < MIN_BATCH {
+        return;
+    }
+
+    static HELPERS: std::sync::OnceLock<Vec<std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>>> =
+        std::sync::OnceLock::new();
+    let helpers = HELPERS.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (0..burst_workers(cpus))
+            .filter_map(|index| {
+                let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Arc<Hosted>>>(1);
+                let name = format!("larp-mips-burst-{index}");
+                match std::thread::Builder::new().name(name.clone()).spawn(move || {
+                    larp_tracy::thread_name(&name);
+                    while let Ok(batch) = receive.recv() {
+                        for hosted in batch {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = hosted.texture(crate::texevents::Maker::Drain);
+                            }));
+                        }
+                    }
+                }) {
+                    Ok(_) => Some(send),
+                    Err(error) => {
+                        tracing::warn!(%error, "mips: could not start a texture-burst helper");
+                        None
+                    }
+                }
+            })
+            .collect()
+    });
+    if helpers.is_empty() {
+        return;
+    }
+    // Keep a share for the drain itself. Full/stopped helper queues are
+    // harmless: the regular ordered drain will make those textures inline.
+    let share = pending.len().div_ceil(helpers.len() + 1);
+    for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
+        let _ = helper.try_send(chunk.to_vec());
+    }
+}
+
+fn burst_workers(cpus: usize) -> usize {
+    (cpus / 2).saturating_sub(1).min(3)
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    #[test]
+    fn texture_burst_helpers_leave_capacity_for_submit() {
+        assert_eq!(burst_workers(1), 0);
+        assert_eq!(burst_workers(2), 0);
+        assert_eq!(burst_workers(4), 1);
+        assert_eq!(burst_workers(6), 2);
+        assert_eq!(burst_workers(12), 3);
+        assert_eq!(burst_workers(64), 3);
+    }
+}
+
 /// What a drain puts on the queue for the handles (`Host::texture_send`),
 /// in the order queued.
 pub(crate) enum Op {
