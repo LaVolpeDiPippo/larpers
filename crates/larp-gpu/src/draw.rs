@@ -7509,3 +7509,44 @@ mod heap_pick_lifetime_tests {
         assert!(picks.contains_key(&kept));
     }
 }
+
+
+/// Regression tests for spare draw-state reuse: a clean state must skip
+/// exactly the duplicate reset clear, while any touched state must clear.
+#[cfg(test)]
+mod recycled_clean_tests {
+    use super::State;
+
+    #[test]
+    fn recycled_clean_skips_only_the_redundant_clear() {
+        let mut state = Box::<State>::default();
+        state.upload_block(0x1000, 64);
+        state.clear_for_recycle();
+        assert!(state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // Simulate an untouched spare being handed to reset: the probe survives,
+        // proving reset did not run a second clear.
+        state.upload_block(0x2000, 128);
+        state.reset(0x5678 as crate::object::This);
+        assert!(!state.recycled_clean);
+        assert_eq!(state.pipeline, 0x5678);
+        assert_eq!(state.upload_blocks.len(), 1);
+
+        // A state marked as used must take the full clear path.
+        state.clear_for_recycle();
+        state.upload_block(0x3000, 64);
+        state.mark_used();
+        state.reset(std::ptr::null());
+        assert!(!state.recycled_clean);
+        assert!(state.upload_blocks.is_empty());
+
+        // Submission completion is another public mutation path.
+        state.clear_for_recycle();
+        state.tables_done();
+        assert!(!state.recycled_clean);
+        assert!(state.tables_gone);
+        state.reset(std::ptr::null());
+        assert!(!state.tables_gone);
+    }
+}
