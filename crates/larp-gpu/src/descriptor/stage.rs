@@ -452,9 +452,15 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            for f in &framed {
+                // Per-frame views describe the placed allocation inline;
+                // unlike kept views, they do not need the title resource.
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
+            // Publish slots only after their old descriptors no longer name
+            // the allocation. A concurrent taker can now safely reuse them.
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
         drop(framed);
