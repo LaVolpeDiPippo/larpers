@@ -177,7 +177,7 @@ impl Pending {
         // Pipelines used by draws in an earlier run must be made even
         // when their blob is present, and kept resident for the session.
         // Other unasked graphics pipelines remain warm-only and are released.
-        let drawn = !self.computes() && keep_drawn() && drawn_before(&self.key);
+        let drawn = !self.computes() && (self.shaders.iter().any(|shader| shader.cull) || (keep_drawn() && drawn_before(&self.key)));
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && if self.computes() {
                 *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
@@ -293,7 +293,9 @@ impl Pending {
     /// Whether a previous run actually used this pipeline before the title
     /// starts taking input: draws for graphics, dispatches for compute.
     fn first_lane(&self) -> bool {
-        if self.computes() {
+        if self.shaders.iter().any(|shader| shader.cull) {
+            true
+        } else if self.computes() {
             let dispatched = dispatched_list();
             dispatched.is_empty() || dispatched.contains(&self.key)
         } else {
@@ -308,7 +310,7 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
         self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || self.shaders.iter().any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -2131,7 +2133,7 @@ fn say_left_out() {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     say_left_out();
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !shaders.iter().any(|s| s.cull) && !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
     if let Some(shader) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
