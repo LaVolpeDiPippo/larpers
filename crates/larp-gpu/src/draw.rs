@@ -7631,8 +7631,9 @@ mod picks_tests {
         picks.update(1, Some(Picked { copy: Some((a.clone(), 50, 600)), watch: (50, 600), entry: Some(11) }));
         let third = picks.published_spans();
         assert!(!Arc::ptr_eq(&second, &third));
-        let a_span = third.iter().find(|(shadow, _, _)| **shadow == 1).unwrap();
-        assert_eq!((a_span.1, a_span.2), (50, 600));
+        assert!(third.iter().any(|span| {
+            span.0.as_ref() == &1u32 && span.1 == 50 && span.2 == 600
+        }));
     }
 
     #[test]
@@ -7654,7 +7655,7 @@ mod picks_tests {
         let gate = AtomicU64::new(0);
         let frames = [0u64, 0, 11, 10, 11, 12];
         let admitted: Vec<bool> = frames.iter().map(|&frame| admit_heap_pass_frame(&gate, frame)).collect();
-        assert_eq!(admitted, [true, false, true, false, false, true]);
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
         assert_eq!(gate.load(Ordering::Relaxed), 13);
 
         let gate = AtomicU64::new(0);
