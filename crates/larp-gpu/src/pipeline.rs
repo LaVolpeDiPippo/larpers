@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -1002,10 +1003,39 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+// Set only after the title's render-phase wait hook is installed. On
+// unsupported builds, keep the original menu-input hold during compilation.
+static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// A verified render-phase barrier means the world cannot start before the
+/// queued pipelines are made, so the first menu can accept input meanwhile.
+pub fn render_phase_wait_installed() {
+    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// Whether keyboard, mouse and controller input must remain held during
+/// startup pipeline creation. Only a verified render-phase barrier releases it.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
+}
+
+/// Whether initial pipeline compilation is still active, regardless of
+/// whether the verified render-phase barrier has already released menu input.
+pub(crate) fn startup_active() -> bool {
+    make::startup_active()
+}
+
+#[test]
+fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+    assert!(gate_menu_input(true, false));
+    assert!(!gate_menu_input(true, true));
+    for installed in [false, true] {
+        assert!(!gate_menu_input(false, installed));
+    }
 }
 
 /// Holds the calling title thread until every queued pipeline is made
