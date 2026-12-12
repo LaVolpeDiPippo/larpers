@@ -74,6 +74,14 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")
 }
 
+/// Allow FSR interpolation to overlap the next title frame on async compute.
+/// Enabled by default on the verified RDNA4 AMD swap-chain path; set
+/// LARP_FSR_FG_ASYNC=0 to force the lower-memory synchronous path.
+pub(crate) fn fsr_fg_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_FSR_FG_ASYNC", "FSR frame-generation async compute")
+}
+
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(
