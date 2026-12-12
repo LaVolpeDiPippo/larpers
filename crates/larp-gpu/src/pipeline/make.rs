@@ -722,7 +722,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         false
     };
     let waited = started.elapsed();
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited, startup_active()) {
         // First 16 events, then powers of two: report only actionable
         // in-game waits, not the expected menu-time compilation hold.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1148,16 +1148,11 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+/// Initial pipeline compilation remains active until the queue has
+/// drained for [`HOLD_EMPTY`] with the listed pipelines queued. This state
+/// controls the startup worker pool even when a verified render-phase hook
+/// lets the first menu accept input before compilation finishes.
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
@@ -1876,14 +1871,14 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         let mut raised: Option<bool> = None;
         loop {
             if let Some((index, steady)) = hold_role
-                && leaves(index, steady, holding_input())
+                && leaves(index, steady, startup_active())
             {
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let asked = Instant::now();
             let pending = next();
-            let raise = raised_now(holding_input(), raise_in_hold());
+            let raise = raised_now(startup_active(), raise_in_hold());
             if raised != Some(raise) {
                 raised = Some(raise);
                 // SAFETY: a plain call on this worker thread.
