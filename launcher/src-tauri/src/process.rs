@@ -349,24 +349,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_PIPELINE_CACHE_DIR", &paths.pipeline_cache_dir)
         .env("LARP_D3D12_DRED", "1");
 
-    // Offline preload is deliberately independent of the game path: it creates
-    // the D3D12 device and warms recorded pipelines without opening game_scarlett_master.exe.
-    if kind == Kind::Preload {
-        if !paths.shader_replace.as_os_str().is_empty() {
-            child.env("LARP_SHADER_REPLACE", &paths.shader_replace);
-        }
-        if config.launch.preload_threads != "automatic" {
-            child.env("LARP_PRELOAD_THREADS", &config.launch.preload_threads);
-        }
-        child.env(
-            "LARP_PRELOAD_PROGRESS_FILE",
-            paths.pipeline_cache_dir.join("preload-progress.txt"),
-        );
-        return Ok(child);
-    }
-
-    config::validate_path("gameDir", &paths.game_dir)?;
-    child.env("LARP_GAME_DIR", &paths.game_dir);
+    // Resolve the shader replacements for both offline preparation and normal play.
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
         if !paths.shader_replace.is_dir() {
@@ -381,13 +364,28 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             .into_iter()
             .find(|path| path.is_dir())
     };
-    let Some(dir) = shader_replace else {
+    let Some(shader_dir) = shader_replace else {
         anyhow::bail!(
             "Missing shader-replace folder next to the core executable ({}). Extract the complete package, including shader-replace.",
             root.join("shader-replace").display()
         );
     };
-    child.env("LARP_SHADER_REPLACE", dir);
+    child.env("LARP_SHADER_REPLACE", shader_dir);
+
+    // Offline preload does not validate or open the game folder/executable.
+    if kind == Kind::Preload {
+        if config.launch.preload_threads != "automatic" {
+            child.env("LARP_PRELOAD_THREADS", &config.launch.preload_threads);
+        }
+        child.env(
+            "LARP_PRELOAD_PROGRESS_FILE",
+            paths.pipeline_cache_dir.join("preload-progress.txt"),
+        );
+        return Ok(child);
+    }
+
+    config::validate_path("gameDir", &paths.game_dir)?;
+    child.env("LARP_GAME_DIR", &paths.game_dir);
     if kind == Kind::Shaders {
         return Ok(child);
     }
@@ -407,13 +405,18 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_DATA_DIR", data);
     let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
         .unwrap_or_else(|| root.join("dlss"));
-    let fsr_dir = resolve_runtime_dir(
-        root,
-        &paths.game_dir,
-        "fsr",
-        "amd_fidelityfx_loader_dx12.dll",
-    )
-    .unwrap_or_else(|| root.join("fsr"));
+    let fsr_dir = if !paths.fsr_dir.as_os_str().is_empty() {
+        config::validate_path("fsrDir", &paths.fsr_dir)?;
+        paths.fsr_dir.clone()
+    } else {
+        resolve_runtime_dir(
+            root,
+            &paths.game_dir,
+            "fsr",
+            "amd_fidelityfx_loader_dx12.dll",
+        )
+        .unwrap_or_else(|| root.join("fsr"))
+    };
     let xess_dir = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess.dll")
         .or_else(|| resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll"))
         .unwrap_or_else(|| root.join("xess"));
@@ -731,7 +734,7 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                child.kill().context("Stopping vodka.exe")?;
+                child.kill().context("Stopping LARP core")?;
             }
         }
         Ok(())
@@ -1069,7 +1072,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     diagnose_run(kind, report.exit.code(), report.panic.as_deref(), &tail)
 }
 
-/// VODKA stopped on an internal error of its own (a Rust panic). Those also
+/// The LARP core stopped on an internal error of its own (a Rust panic). Those also
 /// end with 0xC0000409 (a panic on a thread that cannot unwind) or exit code
 /// 101, which must not be reported as a VRAM, pagefile or GPU problem.
 fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
@@ -1079,7 +1082,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal LARP error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Console → Open Logs Folder).",
         kind.label()
     )
 }

@@ -44,6 +44,14 @@ export const pathFields: PathFieldMeta[] = [
     help: 'Driver PSO cache and offline warm-up data',
   },
   {
+    key: 'fsrDir',
+    label: 'AMD FidelityFX Runtime Directory',
+    shortLabel: 'AMD FSR SDK',
+    optional: true,
+    advanced: true,
+    help: 'Optional folder containing the signed AMD FidelityFX loader, upscaler and frame-generation DLLs',
+  },
+  {
     key: 'bindings',
     label: 'Mouse & Keyboard Bindings',
     shortLabel: 'Bindings',
@@ -497,7 +505,7 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [

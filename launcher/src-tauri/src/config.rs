@@ -34,6 +34,7 @@ pub struct Paths {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub pipeline_cache_dir: PathBuf,
+    pub fsr_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
 }
@@ -245,6 +246,7 @@ impl Config {
                 bindings,
                 cache_dir,
                 pipeline_cache_dir,
+                fsr_dir: from_env("LARP_FSR_PATH").unwrap_or_default(),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -474,6 +476,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         }
         "pipelineCacheDir" => {
             writable_dir(path)?;
+        }
+        "fsrDir" => {
+            ensure!(path.as_os_str().is_empty() || absolute(path)?.is_dir(), "Select an existing AMD FidelityFX runtime folder");
         }
         "shaderReplace" => {
             ensure!(

@@ -30,6 +30,7 @@ export interface Paths {
   dataDir: string
   cacheDir: string
   pipelineCacheDir: string
+  fsrDir: string
   bindings: string
   shaderReplace: string
 }
