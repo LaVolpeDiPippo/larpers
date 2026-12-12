@@ -481,6 +481,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// True only just after clearing for the spare-state pool; an untouched
+    /// reset can then avoid repeating the same work.
+    recycled_clean: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -808,6 +811,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2106,8 +2110,23 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
+    }
+
+    /// Marks this state dirty so a later reset performs a complete clear.
+    #[inline]
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    /// Clears the state before putting it in the spare pool and records that
+    /// a reset can safely skip the duplicate clear if nothing touches it.
+    pub(crate) fn clear_for_recycle(&mut self) {
+        self.clear();
+        self.recycled_clean = true;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -2174,6 +2193,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2243,6 +2263,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *recycled_clean = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2656,6 +2677,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
