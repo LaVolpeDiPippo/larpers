@@ -257,21 +257,67 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 impl Disk {
     fn read(dir: &Path) -> io::Result<Self> {
-        let bytes = match std::fs::read(dir.join(FILE)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        let (records, whole) = parse(&bytes);
+        // Index one pipeline record at a time. The old path read the entire
+        // catalogue and retained every Listed record while building the key set.
+        let (keys, whole) = index_created_file(&dir.join(FILE))?;
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
-            keys: records.iter().map(Listed::key).collect(),
+            keys,
             whole,
             shaders,
             shaders_whole,
             quads: read_quads(dir),
         })
     }
+}
+
+fn index_created_file(path: &Path) -> io::Result<(HashSet<String>, u64)> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((HashSet::new(), 0));
+        }
+        Err(error) => return Err(error),
+    };
+    index_created_records(BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file))
+}
+
+/// Follow the catalogue reader's stopping rules with a single reusable
+/// record buffer. A torn or invalid final record is never indexed and the
+/// next save truncates back to the last complete-record boundary.
+fn index_created_records(mut input: impl Read) -> io::Result<(HashSet<String>, u64)> {
+    let mut keys = HashSet::new();
+    let mut tag = [0u8; 8];
+    match input.read_exact(&mut tag) {
+        Ok(()) if &tag == TAG => {}
+        Ok(()) => return Ok((keys, 0)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            return Ok((keys, 0));
+        }
+        Err(error) => return Err(error),
+    }
+    let mut whole = TAG.len() as u64;
+    let mut body = Vec::new();
+    loop {
+        let mut len = [0u8; 4];
+        match input.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
+        }
+        let len = u64::from(u32::from_le_bytes(len));
+        body.clear();
+        let read = input.by_ref().take(len).read_to_end(&mut body)? as u64;
+        if read != len {
+            break;
+        }
+        let Some(record) = listed(&body) else {
+            break;
+        };
+        keys.insert(record.key());
+        whole += 4 + len;
+    }
+    Ok((keys, whole))
 }
 
 fn open_at(path: &Path, whole: u64) -> io::Result<File> {
@@ -1059,3 +1105,37 @@ mod drawn_recovery_tests {
         assert_eq!(text.lines().count(), 5);
     }
 }
+
+#[cfg(test)]
+mod streaming_index_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn streams_complete_pipeline_records_and_ignores_a_torn_tail() {
+        let body = [0u8, 0u8]; // no shaders, no graphics state
+        let mut bytes = TAG.to_vec();
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        let complete = bytes.len() as u64;
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.push(0); // truncated body
+
+        let (keys, whole) = index_created_records(Cursor::new(bytes)).unwrap();
+        assert_eq!(whole, complete);
+        assert_eq!(keys.len(), 1);
+    }
+
+    #[test]
+    fn rejects_wrong_or_short_catalogue_headers_without_indexing() {
+        assert_eq!(
+            index_created_records(Cursor::new(b"wrongtag")).unwrap(),
+            (HashSet::new(), 0)
+        );
+        assert_eq!(
+            index_created_records(Cursor::new(b"short")).unwrap(),
+            (HashSet::new(), 0)
+        );
+    }
+}
+
