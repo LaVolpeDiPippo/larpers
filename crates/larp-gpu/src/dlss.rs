@@ -319,16 +319,26 @@ pub fn answers() -> bool {
     upscaler_of(taken()) != OWN
 }
 
-/// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
-pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+/// A DLSS or FSR render size for `width` x `height`. Scaled targets
+/// occupy whole 16-pixel tiles; native DLAA is the sole exception and keeps
+/// the exact output rectangle, including modes whose height is not a tile multiple.
+fn render_size_for(width: i32, height: i32, scale: f64, upscaler: u32) -> (i32, i32) {
+    // VODKA 0.6.3: native DLAA must not lose partial edge tiles. All scaled
+    // DLSS/FSR/Ditto targets remain aligned to the title's 16-pixel grid.
+    let unit = if upscaler == DLSS && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+        let lines = (f64::from(output) * scale / f64::from(unit) + 0.5).floor() as i32;
+        lines.min(output / unit).max(1) * unit
     };
     (side(width), side(height))
+}
+
+/// The render size on the path DLSS or FSR answers for an output of `width` x
+/// `height`, using the upscaler and scale taken at the title's frame reset.
+pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+    let selection = taken();
+    let scale = f64::from(f32::from_bits(selection as u32));
+    render_size_for(width, height, scale, upscaler_of(selection))
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1751,4 +1761,38 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+
+#[cfg(test)]
+mod render_size_tests {
+    use super::{DITTO, DLSS, FSR, render_size_for};
+
+    #[test]
+    fn dlss_balanced_reflection_targets_use_full_sixteen_pixel_tiles() {
+        let balanced = f64::from(0.58f32);
+        assert_eq!(render_size_for(3440, 1440, balanced, DLSS), (2000, 832));
+        assert_eq!(render_size_for(2560, 1440, balanced, DLSS), (1488, 832));
+        assert_eq!(render_size_for(3440, 1440, f64::from(0.6003f32), DLSS), (2064, 864));
+    }
+
+    #[test]
+    fn native_dlaa_preserves_the_exact_output_rectangle() {
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            assert_eq!(render_size_for(width, height, 1.0, DLSS), (width, height));
+        }
+    }
+
+    #[test]
+    fn all_scaled_upscalers_stay_on_full_tiles_and_inside_the_output() {
+        for upscaler in [DLSS, FSR, DITTO] {
+            for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+                for scale in [0.77f32, 0.6667, 0.58, 0.5, 1.0 / 3.0] {
+                    let (w, h) = render_size_for(width, height, f64::from(scale), upscaler);
+                    assert_eq!((w % 16, h % 16), (0, 0), "{upscaler} {width}x{height} at {scale}");
+                    assert!(w <= width && h <= height);
+                }
+            }
+        }
+    }
 }
