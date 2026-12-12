@@ -1761,6 +1761,7 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -5084,7 +5085,7 @@ mod whole_due_tests {
         let stamp = AtomicU64::new(0);
         let frames = [0u64, 0, 11, 10, 11, 12];
         let admitted: Vec<bool> = frames.iter().map(|&frame| advance_whole_stamp(&stamp, frame)).collect();
-        assert_eq!(admitted, [true, false, true, false, false, true]);
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
         assert_eq!(stamp.load(Ordering::Relaxed), 13);
     }
 
