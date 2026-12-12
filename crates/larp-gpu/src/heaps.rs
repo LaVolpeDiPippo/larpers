@@ -140,7 +140,7 @@ impl Growth {
     }
 
     fn failed(self, error: Option<HRESULT>, now: u64) -> Self {
-        if self != Self::Unsupported && error == Some(windows_result::hresult::HRESULT(crate::object::E_OUTOFMEMORY)) {
+        if self != Self::Unsupported && error.is_some_and(|code| code.0 == crate::object::E_OUTOFMEMORY) {
             Self::RetryAfter(now.saturating_add(1_000))
         } else {
             Self::Unsupported
