@@ -145,7 +145,12 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// A full streaming frame can report tens of thousands of changes, so keep
+/// enough history that the heap pass does not fall back to scanning every slot.
+const LOG: usize = 1 << 18;
+/// `met_since` is checked while recording views. Bound its history scan;
+/// older stamps conservatively report a change, as they did after log expiry.
+const MET_LOOK: u64 = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -598,10 +603,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_change(&mut log, (seq, start, end));
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -711,11 +713,34 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    changes_from(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// Adds `change` (count, start, end) to `log`, which keeps the last `LOG`.
+fn log_change(log: &mut VecDeque<(u64, u64, u64)>, change: (u64, u64, u64)) {
+    if log.len() == LOG {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+/// `changes_in` of `log`. Sequence counts are contiguous from `log.front()`,
+/// so the requested `(after, upto]` window is indexed directly rather than
+/// scanning newer entries that landed after `upto`.
+fn changes_from(log: &VecDeque<(u64, u64, u64)>, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+    if upto <= after {
+        return Some(Vec::new());
+    }
+    let first = log.front()?.0;
+    if first > after + 1 {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    let start = usize::try_from(after + 1 - first).unwrap_or(log.len()).min(log.len());
+    let end = usize::try_from(upto.saturating_sub(first).saturating_add(1))
+        .unwrap_or(log.len())
+        .min(log.len());
+    debug_assert!(start == end || (log[start].0 == after + 1 && log[end - 1].0 <= upto));
+    Some(log.range(start..end).rev().map(|c| (c.1, c.2)).collect())
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -730,9 +755,15 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    met_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), stamp, range)
+}
+
+/// `met_since` of `log`.
+fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2569,4 +2600,46 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod burst_log_tests {
+    use super::{CHANGES, LOG, MET_LOOK, changes_from, log_change, met_in};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn change_log_keeps_a_burst_and_bounds_met_since() {
+        let mut log = VecDeque::new();
+        let burst = 4 * 4096u64;
+        for seq in 1..=burst {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        let all = changes_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!(all[0], (burst << 8, (burst << 8) + 16));
+        assert_eq!(changes_from(&log, 7, 8), Some(vec![(8 << 8, (8 << 8) + 16)]));
+        let recent = burst - 100;
+        assert!(met_in(&log, recent, ((burst - 50) << 8, ((burst - 50) << 8) + 1)));
+        assert!(!met_in(&log, recent, (recent << 8, (recent << 8) + 16)));
+        let stale = burst - MET_LOOK - 1;
+        assert!(met_in(&log, stale, (1, 2)));
+        assert!(!met_in(&log, burst - MET_LOOK, (1, 2)));
+        let full = LOG as u64 + 10;
+        for seq in burst + 1..=full {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        assert_eq!(log.len(), LOG);
+        assert_eq!(changes_from(&log, 9, full), None);
+        assert_eq!(changes_from(&log, 10, full).map(|v| v.len()), Some(LOG));
+        assert_eq!(changes_from(&log, 10, 11), Some(vec![(11 << 8, (11 << 8) + 16)]));
+        assert_eq!(changes_from(&log, 12, 14), Some(vec![(14 << 8, (14 << 8) + 16), (13 << 8, (13 << 8) + 16)]));
+        let wrap = LOG as u64;
+        assert_eq!(changes_from(&log, wrap - 1, wrap + 1), Some(vec![((wrap + 1) << 8, ((wrap + 1) << 8) + 16), (wrap << 8, (wrap << 8) + 16)]));
+        assert_eq!(changes_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(changes_from(&log, 14, 12), Some(Vec::new()));
+        assert_eq!(changes_from(&VecDeque::new(), 0, 1), None);
+
+        // The global log is not touched by the test.
+        let _ = (&CHANGES, &MET_LOOK);
+    }
 }
