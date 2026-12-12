@@ -433,6 +433,10 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// Allocation size used for deallocation; pooled allocations may exceed len.
+    cap: usize,
+    /// Whether this block may return to the bounded pool on final drop.
+    pooled: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
