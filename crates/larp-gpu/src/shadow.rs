@@ -134,8 +134,10 @@ pub(crate) struct Shadow {
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
-    /// (`crate::finals`).
+    (`crate::finals`).
     held: crate::finals::Held,
+    /// Its accounting reservation in a shared 16 MiB buffer heap.
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -1923,6 +1925,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -1961,16 +1964,38 @@ impl Shadow {
     /// console, and it is not zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+        let alias = if window {
+            None
+        } else {
+            crate::poolheap::buffer(start as usize, size)
+        }
+        .and_then(|(heap, offset)| {
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
             buffer
         });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+
+        // A small fallback copy gets a fresh 64 KiB-aligned range in a shared
+        // buffer heap. It is never reused, so it remains zero-initialized like
+        // a committed resource. Larger copies continue to use their own heap.
+        let (buffer, slab) = match alias {
+            Some(buffer) => (buffer, None),
+            None => {
+                let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                    host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+                        .map(|buffer| (buffer, placed))
+                });
+                match placed {
+                    Some((buffer, placed)) => (buffer, Some(placed)),
+                    None => (host()?.owned_title_buffer(size, None)?, None),
+                }
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -1979,6 +2004,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -1998,7 +2024,6 @@ impl Shadow {
         );
         Some(shadow)
     }
-
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
     /// copy is the only holder of its bytes, in the card's memory. Not a
     /// buffer object's copy ([`Shadow::uploaded_copy`]) nor the fed heap
@@ -2139,7 +2164,16 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+            host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+                .map(|buffer| (buffer, placed))
+        });
+        let (buffer, slab) = match placed {
+            Some((buffer, placed)) => (buffer, Some(placed)),
+            None => (host()?.owned_title_buffer(size, None)?, None),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2147,11 +2181,11 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
     }
-
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
     fn inside(&self, address: usize, len: usize) -> (usize, usize) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
