@@ -78,16 +78,34 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let mut rest = Vec::new();
     loop {
         match std::fs::canonicalize(existing) {
-            Ok(canon) => {
-                let mut out = canon;
-                for component in rest.iter().rev() {
-                    out.push(component);
+            Ok(mut out) => {
+                // A parent step can bring us back to an existing directory.
+                // Follow links there before checking the resulting ancestors.
+                let mut recheck = false;
+                for component in rest.into_iter().rev() {
+                    if component == Component::ParentDir {
+                        out.pop();
+                        recheck = true;
+                    } else {
+                        out.push(component);
+                        if recheck {
+                            match out.canonicalize() {
+                                Ok(canon) => out = canon,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    recheck = false
+                                }
+                                Err(source) => return Err(PolicyError::Io { path: out, source }),
+                            }
+                        }
+                    }
                 }
-                return Ok(normalize(&out));
+                return Ok(out);
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
+            // The last component may be `..` (after a directory that does
+            // not exist), which `file_name` does not return.
+            Err(source) => match (existing.parent(), existing.components().next_back()) {
+                (Some(parent), Some(last)) => {
+                    rest.push(last);
                     existing = parent;
                 }
                 _ => {
@@ -99,19 +117,4 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
             },
         }
     }
-}
-
-/// Removes `.` and resolves `..` lexically (only used on the non-existing tail).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
