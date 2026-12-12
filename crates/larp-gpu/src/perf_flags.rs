@@ -59,6 +59,11 @@ pub(crate) fn upload_arena_ahead() -> bool {
 }
 
 #[inline]
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")
+}
+
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(

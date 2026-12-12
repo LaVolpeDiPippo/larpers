@@ -22,6 +22,8 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod detile_gpu;
+mod residency;
 mod barriers;
 mod byteviews;
 mod pix;
