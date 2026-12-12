@@ -764,9 +764,8 @@ impl Context {
         };
         let pinned = pinned_version(library);
         let mut async_enabled = async_requested;
-        let mut result;
-        let mut handle;
-        (result, handle) = create(pinned.as_ref().map(|(id, _)| *id), async_enabled)?;
+        let (mut result, mut handle) =
+            create(pinned.as_ref().map(|(id, _)| *id), async_enabled)?;
         if (result != OK || handle.is_null()) && async_enabled {
             tracing::warn!(
                 result,
