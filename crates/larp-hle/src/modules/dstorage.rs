@@ -1683,7 +1683,7 @@ mod decoded_cache_fallback_tests {
     #[test]
     fn failed_cache_attempt_is_a_miss_not_a_request_failure() {
         assert_eq!(cached_inflate(Some(Ok(42u32))), Some(42));
-        assert_eq!(cached_inflate(Some(Err(INVALID_DATA))), None);
+        assert_eq!(cached_inflate::<u32>(Some(Err(INVALID_DATA))), None);
         assert_eq!(cached_inflate::<u32>(None), None);
     }
 }
