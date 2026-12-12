@@ -56,6 +56,10 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
 
+/// `FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT`: create a context
+/// whose interpolation workloads may run on AMD's asynchronous compute queue.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
+
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
 const HEADERS_VERSION: u32 = (4 << 22) | 2;
@@ -462,18 +466,34 @@ fn callback_views(host: &crate::host::Host) -> Option<&'static CallbackViews> {
 }
 
 fn count_proxy_picture() {
-    static SINCE: std::sync::Mutex<Option<(std::time::Instant, u32)>> = std::sync::Mutex::new(None);
-    let now = std::time::Instant::now();
-    let mut held = SINCE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, count) = held.get_or_insert((now, 0));
-    *count += 1;
-    let seconds = now.duration_since(*start).as_secs_f64();
-    if seconds >= 5.0 {
-        tracing::info!(
-            "FSR frame generation: AMD swap chain presented {:.1} real/generated pictures per second",
-            f64::from(*count) / seconds
-        );
-        *held = Some((now, 0));
+    // This is on AMD's output callback, once for every real and interpolated
+    // back buffer. Keep the hot path atomic: a mutex here can serialize the
+    // runtime's presentation thread with the title's rendering thread.
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static REPORTED_WINDOW: AtomicU64 = AtomicU64::new(0);
+    static REPORTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    let start = START.get_or_init(std::time::Instant::now);
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    let window = start.elapsed().as_secs() / 5;
+    if window == 0 {
+        return;
+    }
+    let mut previous = REPORTED_WINDOW.load(Relaxed);
+    while window > previous {
+        match REPORTED_WINDOW.compare_exchange_weak(previous, window, Relaxed, Relaxed) {
+            Ok(_) => {
+                let before = REPORTED_TOTAL.swap(total, Relaxed);
+                let seconds = (window - previous) as f64 * 5.0;
+                tracing::info!(
+                    "FSR frame generation: AMD swap chain finalized {:.1} real/generated pictures per second",
+                    total.saturating_sub(before) as f64 / seconds
+                );
+                return;
+            }
+            Err(actual) => previous = actual,
+        }
     }
 }
 
@@ -587,6 +607,9 @@ pub(crate) struct Context {
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
     next: AtomicU64,
+    /// Whether this context was created with async-compute support. This
+    /// matches the flag passed to the runtime at context creation.
+    async_workloads: bool,
     /// The version the runtime runs for it, as it names it.
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
@@ -702,9 +725,17 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        // AMD documents async compute as an opt-in pair: the context must
+        // advertise support and each frame's Configure must allow it. Keep
+        // it to the verified RDNA4 proxy path; other cards and the direct
+        // path retain the lower-memory synchronous mode.
+        let async_requested = library == ffx::Library::Amd
+            && proxy()
+            && crate::perf_flags::is_rdna4()
+            && crate::perf_flags::fsr_fg_async();
         // Make a fresh ABI chain for each attempt. The API header stays on
         // FFX 4.0.2; the override selects the implementation provider version.
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        let create = |pin: Option<u64>, allow_async: bool| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion {
                 header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
@@ -721,7 +752,7 @@ impl Context {
             };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-                flags,
+                flags: flags | if allow_async { ASYNC_WORKLOAD_SUPPORT } else { 0 },
                 display: size,
                 max_render: render,
                 format: ffx::surface_format(format),
@@ -732,17 +763,33 @@ impl Context {
             Ok((result, handle))
         };
         let pinned = pinned_version(library);
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        let mut async_enabled = async_requested;
+        let mut result;
+        let mut handle;
+        (result, handle) = create(pinned.as_ref().map(|(id, _)| *id), async_enabled)?;
+        if (result != OK || handle.is_null()) && async_enabled {
+            tracing::warn!(
+                result,
+                "FSR frame generation: async compute context was refused; retrying synchronously"
+            );
+            (result, handle) = create(pinned.as_ref().map(|(id, _)| *id), false)?;
+            async_enabled = false;
+        }
         if pinned.is_some() && (result != OK || handle.is_null()) {
             tracing::warn!(
                 result,
                 "FSR frame generation: pinned provider was refused; retrying with the runtime default"
             );
-            (result, handle) = create(None)?;
+            (result, handle) = create(None, false)?;
+            async_enabled = false;
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
+        tracing::info!(
+            async_compute = async_enabled,
+            "FSR frame generation: context workload mode"
+        );
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -752,7 +799,15 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory })
+        Ok(Context {
+            library,
+            handle,
+            configured_onto: AtomicUsize::new(0),
+            next: AtomicU64::new(0),
+            async_workloads: async_enabled,
+            provider,
+            memory,
+        })
     }
 
     /// Copies the UI planes into resources owned by this frame before
@@ -812,7 +867,7 @@ impl Context {
             generation_callback: if onto { generation_callback as *const c_void } else { std::ptr::null() },
             generation_callback_context: if onto { self.handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: self.async_workloads && onto,
             hudless: f.hudless.map_or(Resource::NONE, |t| ffx::resource(t, ffx::STATE_COMPUTE_READ)),
             flags: own_flags,
             only_generated: false,
