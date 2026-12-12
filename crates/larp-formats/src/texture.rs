@@ -710,33 +710,124 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
-        for z in 0..depth {
-            let (s, inner) = self.split(first + z);
-            let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+        let row_count = depth as usize * m.height as usize;
+        let total = row_count * bytes;
+        let wanted = if DETILE && !linear && row_count >= 8 && total >= PARALLEL_DETILE_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(row_count)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+
+        // A row is independent of every other row. Split the destination by
+        // row bands so helpers write disjoint slices while sharing tiled data.
+        let copy_row = |out: &mut [u8], band_start: usize, row: usize| {
+            let z = (row / m.height as usize) as u32;
+            let y = (row % m.height as usize) as u32;
+            let linear_row = z as usize * depth_pitch + y as usize * row_pitch - band_start;
+            let (slice, inner) = self.split(first + z);
+            let base = u64::from(slice) * self.slice_size + m.offset;
+            if linear {
+                let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                copy_run::<DETILE>(src, out, tiled_row as usize, linear_row, bytes);
+            } else {
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
+                match chunk_size {
+                    Some(8) if tiled_row.is_multiple_of(8) => {
+                        copy_runs::<8, DETILE>(src, out, body, tiled_row, linear_row)
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    Some(16) if tiled_row.is_multiple_of(16) => {
+                        copy_runs::<16, DETILE>(src, out, body, tiled_row, linear_row)
+                    }
+                    Some(32) if tiled_row.is_multiple_of(32) => {
+                        copy_runs::<32, DETILE>(src, out, body, tiled_row, linear_row)
+                    }
+                    _ => copy_runs::<0, DETILE>(src, out, body, tiled_row, linear_row),
                 }
+                copy_runs::<0, DETILE>(src, out, last, tiled_row, linear_row);
+            }
+        };
+
+        if workers <= 1 {
+            for row in 0..row_count {
+                copy_row(dst, 0, row);
+            }
+        } else {
+            let height = m.height as usize;
+            let row_at = |row: usize| (row / height) * depth_pitch + (row % height) * row_pitch;
+            let per_band = row_count.div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut rest = &mut dst[..need];
+                let mut at = 0usize;
+                let mut row0 = 0usize;
+                while row0 < row_count {
+                    let row1 = (row0 + per_band).min(row_count);
+                    let band_end = if row1 < row_count { row_at(row1) } else { need };
+                    let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                    rest = tail;
+                    let band_start = at;
+                    at = band_end;
+                    let run = move || {
+                        for row in row0..row1 {
+                            copy_row(band, band_start, row);
+                        }
+                    };
+                    if row1 < row_count {
+                        scope.spawn(run);
+                    } else {
+                        run();
+                    }
+                    row0 = row1;
+                }
+            });
+        }
+        drop(helpers);
+        Ok(())
+    }
+}
+
+/// Parallelize large texture detiles without letting simultaneous texture
+/// streams oversubscribe the CPU. The calling thread is always one worker.
+const PARALLEL_DETILE_MIN_BYTES: usize = 16 << 20;
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Helpers<'a>(usize, &'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a std::sync::atomic::AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(
+                now,
+                now + n,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
             }
         }
-        Ok(())
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -905,5 +996,38 @@ impl Texture {
             size,
             alignment,
         })
+    }
+}
+
+#[cfg(test)]
+mod parallel_detile_tests {
+    use super::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    fn large_texture_parallel_detile_matches_serial_tile() {
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 2048,
+            height: 2048,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        let layout = Layout::new(&desc).unwrap();
+        let row_pitch = desc.width as usize * desc.element_bytes as usize;
+        let depth_pitch = row_pitch * desc.height as usize;
+        let mut source = vec![0u8; depth_pitch];
+        for (i, byte) in source.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(37).wrapping_add((i >> 11) as u8);
+        }
+        let mut tiled = vec![0u8; layout.size as usize];
+        layout.tile(&mut tiled, 0, 0, &source, row_pitch, depth_pitch).unwrap();
+
+        let mut decoded = vec![0u8; source.len()];
+        layout.detile(&tiled, 0, 0, &mut decoded, row_pitch, depth_pitch).unwrap();
+        assert_eq!(decoded, source);
     }
 }
