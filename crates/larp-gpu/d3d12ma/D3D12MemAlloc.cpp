@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include <atomic>
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4842,6 +4843,11 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// LARP's TLSF pool search: if enabled, only inspect free lists whose
+// size classes could fit the allocation. The fixed-size pools still use
+// regular heap growth when none of the existing blocks can hold it.
+std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4984,8 +4990,19 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
         }
     }
 
-    // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // In a fragmented pool a texture may otherwise walk many free blocks
+    // in lists that cannot hold it. These lists are ordered by block size.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
