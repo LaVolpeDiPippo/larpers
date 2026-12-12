@@ -59,6 +59,16 @@ pub(crate) fn upload_arena_ahead() -> bool {
 }
 
 #[inline]
+pub(crate) fn heap_grow_one() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_GROW_ONE", "serialize heap growth and prepare upload heaps ahead")
+}
+
+pub(crate) fn upload_heap_retain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "retain a bounded upload heap reserve under RAM pressure")
+}
+
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")
