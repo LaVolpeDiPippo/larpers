@@ -772,7 +772,7 @@ impl Layout {
                     rest = tail;
                     let band_start = at;
                     at = band_end;
-                    let run = move || {
+                    let mut run = move || {
                         for row in row0..row1 {
                             copy_row(band, band_start, row);
                         }
