@@ -28,13 +28,14 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod inflate_cache;
 mod stats;
 mod store;
 
@@ -283,7 +284,12 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static NEXT_FILE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 struct File {
+    /// A unique generation per open handle, so closing/reopening a path never
+    /// reuses decoded bytes from an earlier file object.
+    generation: u64,
     file: std::fs::File,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
@@ -302,7 +308,7 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File { generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed), file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -1037,6 +1043,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    // Reuse ordinary zlib output for recently requested camera/texture blocks.
+    // The cache only serves pure zlib requests and is capped by detected RAM.
+    if let Some(result) = inflate_cache::serve(request) {
+        let data = result?;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            })
+        })?;
+        return Ok(Served::Decoded);
+    }
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
