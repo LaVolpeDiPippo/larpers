@@ -160,6 +160,32 @@ fn gate(queue: &ID3D12CommandQueue) {
     }
 }
 
+
+/// Before a descriptor is rewritten where a submitted list may already read
+/// it: wait for this texture's pending residency transition. Queue-side waits
+/// in `gate` protect newly submitted lists; this closes the in-place descriptor
+/// update case where an older list already captured the descriptor slot.
+pub(crate) fn settle(resource: &ID3D12Resource) {
+    if PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut retired = Vec::new();
+    let key = resource.as_raw() as usize;
+    let wait = {
+        let mut p = paging();
+        prune(&mut p, &mut retired);
+        p.pending
+            .iter()
+            .find(|entry| entry.resource.as_raw() as usize == key)
+            .map(|entry| (entry.fence.clone(), entry.value))
+    };
+    if let Some((fence, value)) = wait {
+        ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        let _zone = larp_tracy::zone!("residency: descriptor waits for texture");
+        wait_for(&fence, value);
+    }
+}
+
 fn wait_for(fence: &ID3D12Fence, value: u64) {
     // SAFETY: null event waits synchronously. If SetEventOnCompletion fails,
     // poll until completion or device removal.
