@@ -1058,6 +1058,23 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+/// A decoded working-set entry is only an optimization. If its read or
+/// inflate fails, let the ordinary path retry the request before reporting
+/// an error; the title destination has not been touched yet.
+fn cached_inflate<T>(cached: Option<Result<T, HRESULT>>) -> Option<T> {
+    match cached {
+        Some(Ok(data)) => Some(data),
+        Some(Err(hr)) => {
+            tracing::debug!(
+                hr = format_args!("{hr:#010x}"),
+                "dstorage: decoded working-set attempt failed; retrying the ordinary read/decode path"
+            );
+            None
+        }
+        None => None,
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -1087,8 +1104,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let size = request.destination_size as usize;
     // Reuse ordinary zlib output for recently requested camera/texture blocks.
     // The cache only serves pure zlib requests and is capped by detected RAM.
-    if let Some(result) = inflate_cache::serve(request) {
-        let data = result?;
+    if let Some(data) = cached_inflate(inflate_cache::serve(request)) {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 out[..data.len()].copy_from_slice(&data);
@@ -1658,3 +1674,16 @@ mod zero_rest_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod decoded_cache_fallback_tests {
+    use super::{INVALID_DATA, cached_inflate};
+
+    #[test]
+    fn failed_cache_attempt_is_a_miss_not_a_request_failure() {
+        assert_eq!(cached_inflate(Some(Ok(42u32))), Some(42));
+        assert_eq!(cached_inflate(Some(Err(INVALID_DATA))), None);
+        assert_eq!(cached_inflate::<u32>(None), None);
+    }
+}
