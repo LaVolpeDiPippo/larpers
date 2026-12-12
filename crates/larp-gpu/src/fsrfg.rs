@@ -15,14 +15,15 @@
 //! where it has no replacement swap chain (`fsrapirendermodule.cpp`).
 //!
 //! A frame of the title's is given to it by three calls, in the order FSR 4
-//! requires (`frame-interpolation-ml.md`, "Call order"), all recorded at the
-//! title's present on [`crate::dlssfg`]'s list, on the graphics queue
-//! (no asynchronous work): the configuration; the preparation, with the
-//! frame's depth, motion vectors, jitter and camera, as the title gives
-//! them to its own FidelityFX upscaler; and the generation, with the
-//! title's picture in and the frame before it out. The three name one
-//! frame number, one more than the last frame's: any other step, or a
-//! reset, starts the generation anew.
+//! requires (`frame-interpolation-ml.md`, "Call order"): the configuration;
+//! the preparation, with the frame's depth, motion vectors, jitter and camera,
+//! as the title gives them to its own FidelityFX upscaler; and the generation,
+//! with the title's picture in and the frame before it out. In the direct path
+//! these are recorded on the graphics queue. With AMD's proxy, the runtime can
+//! instead run optical flow and interpolation on async compute when the
+//! RDNA4-gated context and per-frame configuration both allow it. The three
+//! calls name one frame number, one more than the last frame's: any other step,
+//! or a reset, starts the generation anew.
 //!
 //! The context is not thread-safe (`frame-interpolation-api.md`, "Thread
 //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
