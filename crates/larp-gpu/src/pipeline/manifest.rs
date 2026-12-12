@@ -21,7 +21,7 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-const RUNTIME_ONLY: [&str; 24] = [
+const RUNTIME_ONLY: [&str; 25] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -46,6 +46,7 @@ const RUNTIME_ONLY: [&str; 24] = [
     "LARP_GAME_LANGUAGE",
     "LARP_VSYNC",
     "LARP_TEARING",
+    "LARP_FSR_FG_ASYNC",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
