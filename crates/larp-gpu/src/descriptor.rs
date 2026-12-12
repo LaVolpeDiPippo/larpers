@@ -2033,3 +2033,34 @@ mod stripe_wait_tests {
     }
 }
 
+#[cfg(test)]
+mod ended_burst_tests {
+    use super::{ENDED_LOG, ended_from, log_ended};
+
+    #[test]
+    fn ended_log_keeps_a_burst_and_says_when_it_lost_some() {
+        let mut log = std::collections::VecDeque::new();
+        let burst = 3 * (1u64 << 14);
+        for count in 1..=burst {
+            log_ended(&mut log, (count, count as u32));
+        }
+        let all = ended_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!((all[0], all[all.len() - 1]), (burst as u32, 1));
+        assert_eq!(ended_from(&log, burst - 2, burst - 1), Some(vec![(burst - 1) as u32]));
+        let full = ENDED_LOG as u64 + 10;
+        for count in burst + 1..=full {
+            log_ended(&mut log, (count, count as u32));
+        }
+        assert_eq!(log.len(), ENDED_LOG);
+        assert_eq!(ended_from(&log, 9, full), None);
+        assert_eq!(ended_from(&log, 10, full).map(|v| v.len()), Some(ENDED_LOG));
+        assert_eq!(ended_from(&log, 10, 11), Some(vec![11]));
+        assert_eq!(ended_from(&log, 12, 15), Some(vec![15, 14, 13]));
+        let wrap = ENDED_LOG as u64;
+        assert_eq!(ended_from(&log, wrap - 2, wrap + 2), Some(vec![(wrap + 2) as u32, (wrap + 1) as u32, wrap as u32, (wrap - 1) as u32]));
+        assert_eq!(ended_from(&log, full, full + 5), Some(Vec::new()));
+        assert_eq!(ended_from(&log, 15, 12), Some(Vec::new()));
+        assert_eq!(ended_from(&std::collections::VecDeque::new(), 0, 1), None);
+    }
+}
