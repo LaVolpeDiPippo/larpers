@@ -528,6 +528,46 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Keep the default streaming pool within the RAM shared with pipeline
+/// compilation, staging and decode buffers. Explicit overrides still win.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// On CPUs up to 12 logical processors, cap background texture-streaming
+/// work at two workers by default. This leaves room for title recording,
+/// render-list translation and the main thread during camera/asset bursts.
+fn streaming_workers(base: usize, parallelism: usize) -> usize {
+    if parallelism <= 12 { base.min(2) } else { base }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -554,13 +594,15 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .unwrap_or_else(|| {
+                streaming_workers(dstorage_workers_for(total_ram_gib(), parallelism), parallelism)
+            });
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1554,3 +1596,28 @@ mod queue_tests {
         release(b);
     }
 }
+
+#[cfg(test)]
+mod streaming_worker_tests {
+    use super::*;
+
+    #[test]
+    fn memory_bounds_streaming_worker_defaults() {
+        assert_eq!(dstorage_workers_for(Some(15), 32), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 32), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 32), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 32), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 32), 12);
+        assert_eq!(dstorage_workers_for(None, 32), 8);
+    }
+
+    #[test]
+    fn small_cpu_streaming_yields_to_render_threads() {
+        assert_eq!(streaming_workers(12, 12), 2);
+        assert_eq!(streaming_workers(4, 8), 2);
+        assert_eq!(streaming_workers(1, 1), 1);
+        assert_eq!(streaming_workers(2, 2), 2);
+        assert_eq!(streaming_workers(12, 16), 12);
+    }
+}
+
