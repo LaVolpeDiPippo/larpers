@@ -3930,6 +3930,21 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     crate::shows::wrote(at, None, "null");
 }
 
+
+/// A staged slot may outlive the title object that originally described its
+/// resource. Use the host resource still held by the slot to determine its
+/// dimension, so the descriptor can be safely nulled before the slot is reused.
+pub(super) fn null_for_retired(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    resource: &ID3D12Resource,
+) {
+    write_null(view, at, |_| {
+        // SAFETY: the staged slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
 /// How a shader takes the channels of a view's format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channels {
