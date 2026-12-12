@@ -137,7 +137,7 @@ pub(crate) struct Shadow {
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
-    (`crate::finals`).
+    /// (`crate::finals`).
     held: crate::finals::Held,
     /// Its accounting reservation in a shared 16 MiB buffer heap.
     slab: Option<crate::ownedslab::Placed>,
