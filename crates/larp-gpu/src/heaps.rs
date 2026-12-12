@@ -461,7 +461,8 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
 /// Return a cold, empty card heap to VRAM when the allocator reports a
 /// tight local budget. A racing take clears the idle marker under this lock.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    let Some(figures) = crate::cardmem::figures() else { return };
+    if figures.used < figures.target() {
         return;
     }
     let now = crate::host::now_ms();
