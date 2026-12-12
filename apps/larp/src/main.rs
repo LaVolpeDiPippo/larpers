@@ -29,6 +29,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Separate Rust worker allocations from the Windows process heap.
+/// The title's CRT allocator, VirtualAlloc and the D3D12 driver are unchanged.
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "larp",
