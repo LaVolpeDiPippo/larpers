@@ -199,6 +199,53 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 }
 
 /// The usable file for program `hash` of `stage`.
+/// Legacy precompiled lighting replacements known to hang or mis-synchronize
+/// D3D12 work on recent Radeon drivers. Prefer the current translator on RDNA4;
+/// `LARP_AMD_KEEP_LEGACY_REPLACEMENTS=1` restores the supplied files for A/B tests.
+const AMD_RDNA4_LEGACY_REPLACEMENTS: [&str; 7] = [
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
+fn parse_keep_amd_legacy_replacements(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+fn use_translation_for_amd_legacy(hash: &str, rdna4: bool, keep: bool) -> bool {
+    rdna4 && !keep && AMD_RDNA4_LEGACY_REPLACEMENTS.contains(&hash)
+}
+
+fn keep_amd_legacy_replacements() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        parse_keep_amd_legacy_replacements(
+            std::env::var("LARP_AMD_KEEP_LEGACY_REPLACEMENTS").ok().as_deref(),
+        )
+    })
+}
+
+/// Whether this title shader should use the current translator rather than
+/// a precompiled legacy file. Called during translation, after the D3D12
+/// adapter has been identified and the RDNA4 allowlist is known.
+fn skip_amd_legacy_replacement(hash: &str) -> bool {
+    use_translation_for_amd_legacy(
+        hash,
+        crate::perf_flags::is_rdna4(),
+        keep_amd_legacy_replacements(),
+    )
+}
+
+/// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
@@ -863,6 +910,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if skip_nvidia_shadow_oom(hash, stage) {
         return None;
     }
+    if skip_amd_legacy_replacement(hash) {
+        tracing::info!(
+            hash,
+            stage,
+            "AMD RDNA4: ignoring legacy shader replacement; the current translator output is used (LARP_AMD_KEEP_LEGACY_REPLACEMENTS=1 keeps the replacement)"
+        );
+        return None;
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -1092,4 +1147,31 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+
+#[cfg(test)]
+mod amd_legacy_replacement_tests {
+    use super::{parse_keep_amd_legacy_replacements, use_translation_for_amd_legacy};
+
+    #[test]
+    fn only_known_legacy_hashes_are_retranslated_on_rdna4_by_default() {
+        assert!(use_translation_for_amd_legacy("3592426e3e9142d8", true, false));
+        assert!(use_translation_for_amd_legacy("b58eb3ca6ee46427", true, false));
+        assert!(!use_translation_for_amd_legacy("3592426e3e9142d8", false, false));
+        assert!(!use_translation_for_amd_legacy("deadbeefdeadbeef", true, false));
+        assert!(!use_translation_for_amd_legacy("3592426e3e9142d8", true, true));
+    }
+
+    #[test]
+    fn explicit_keep_override_accepts_common_boolean_values() {
+        assert!(!parse_keep_amd_legacy_replacements(None));
+        assert!(parse_keep_amd_legacy_replacements(Some("1")));
+        assert!(parse_keep_amd_legacy_replacements(Some(" ON ")));
+        assert!(parse_keep_amd_legacy_replacements(Some("True")));
+        assert!(parse_keep_amd_legacy_replacements(Some("yes")));
+        assert!(!parse_keep_amd_legacy_replacements(Some("0")));
+        assert!(!parse_keep_amd_legacy_replacements(Some("off")));
+        assert!(!parse_keep_amd_legacy_replacements(Some("false")));
+    }
 }
