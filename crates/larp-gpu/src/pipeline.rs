@@ -951,6 +951,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+mod compiler_guard;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 mod manifest;
