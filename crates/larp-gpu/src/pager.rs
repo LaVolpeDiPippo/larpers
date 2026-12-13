@@ -1058,22 +1058,28 @@ const STARVED_REFUSALS: u64 = 10_000;
 
 /// Only warn when a budget was explicitly supplied at launch. The title's
 /// automatic/default budget must not produce an actionable "raise it" warning.
-fn starved_by_asked_budget(refused: Refused, asked: u64) -> bool {
-    asked != 0 && refused.budget >= STARVED_REFUSALS
+fn starved_by_native_budget(refused: Refused) -> bool {
+    refused.budget >= STARVED_REFUSALS
 }
 
-fn starved_line(refused: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+fn starved_line(
+    refused: Refused,
+    since: Option<std::time::Duration>,
+    used: u64,
+    budget: u64,
+) -> String {
+    let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
     let elapsed = since.map_or_else(
         || "since the start".to_owned(),
         |duration| format!("in the last {} s", duration.as_secs()),
     );
     format!(
-        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \\
-         refused for it {elapsed}; the title asks for them again, so streamed models and textures stay \\
-         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \\
-         in the settings menu, or --stream-budget) or leave it at default",
-        budget >> 20,
+        "streamed memory: sustained pressure on the native total pool: {} loads were refused {elapsed} \\
+         (in use {:.1} MB of {:.1} MB). stream_budget only scales texture and geometry categories; it \\
+         does not cap this total pool. Check system commit headroom and competing memory use",
         refused.budget,
+        mb(used),
+        mb(budget),
     )
 }
 
@@ -1139,9 +1145,8 @@ pub(crate) fn line(frames: f64) {
     if let Some((refused, since)) = said {
         let (used, budget) = title_use();
         tracing::info!("{}", refusal_line(refused, since, used, budget));
-        let asked = ASKED.load(Relaxed);
-        if starved_by_asked_budget(refused, asked) && !STARVED_SAID.swap(true, Relaxed) {
-            tracing::warn!("{}", starved_line(refused, since, asked));
+        if starved_by_native_budget(refused) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(refused, since, used, budget));
         }
     }
     // The registry walk and allocator lock below are only for the debug
@@ -1205,7 +1210,7 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod refusal_log_tests {
     use super::{
-        must_note, refusal_line, starved_by_asked_budget, starved_line, Refused, Refusals,
+        must_note, refusal_line, starved_by_native_budget, starved_line, Refused, Refusals,
         REFUSALS_EVERY,
     };
     use std::time::{Duration, Instant};
@@ -1236,28 +1241,28 @@ mod refusal_log_tests {
     }
 
     #[test]
-    fn only_a_user_asked_budget_with_thousands_of_refusals_warns() {
+    fn sustained_native_pool_pressure_warns_without_mislabeling_stream_budget() {
         let storm = Refused {
             budget: 28_034_417,
             budget_bytes: 4_842_576_000_000,
             room: 0,
             room_bytes: 0,
         };
-        assert!(starved_by_asked_budget(storm, 2600 << 20));
-        assert!(!starved_by_asked_budget(storm, 0));
+        assert!(starved_by_native_budget(storm));
         for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
             let refused = Refused { budget: n, ..Refused::default() };
-            assert_eq!(starved_by_asked_budget(refused, 2600 << 20), warns);
+            assert_eq!(starved_by_native_budget(refused), warns);
         }
         let room_only = Refused { room: 1_000_000, ..Refused::default() };
-        assert!(!starved_by_asked_budget(room_only, 2600 << 20));
+        assert!(!starved_by_native_budget(room_only));
 
-        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
-        assert!(line.contains("2600 MB"));
-        assert!(line.contains("28034417 streamed loads"));
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 3977 << 20, 3977 << 20);
+        assert!(line.contains("native total pool"));
+        assert!(line.contains("28034417 loads were refused"));
+        assert!(line.contains("in use 3977.0 MB of 3977.0 MB"));
         assert!(line.contains("in the last 60 s"));
-        assert!(line.contains("stream_budget"));
-        assert!(line.contains("--stream-budget"));
+        assert!(line.contains("stream_budget only scales texture and geometry categories"));
+        assert!(!line.contains("--stream-budget"));
     }
 
     #[test]
