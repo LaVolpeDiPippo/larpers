@@ -1658,6 +1658,7 @@ mod pager_budget_regression_tests {
 
     fn assert_overflowing_map_refused_before_allocation(sizes: &[u64]) {
         with_map_pool(u64::MAX, 4, |t, st| {
+            let breaches_before = BREACHES.load(Relaxed);
             let mut map = resource_map(1, sizes);
             let before = map.clone();
             // SAFETY: a live map and isolated pool; rejected sizes must not
@@ -1666,8 +1667,9 @@ mod pager_budget_regression_tests {
             assert_eq!(t.used(), 0);
             assert!(st.blocks.is_empty());
             assert!(st.small.is_empty());
-            // SAFETY: the fixture's live pressure byte.
-            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 1);
+            // Malformed metadata is an invariant violation, not budget starvation.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
+            assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
             assert_eq!(map, before);
         });
     }
@@ -1702,34 +1704,6 @@ mod pager_budget_regression_tests {
         });
     }
 
-    #[test]
-    fn malformed_chunk_sizes_are_rejected_before_budget_or_arena_mutation() {
-        with_map_pool(u64::MAX, 4, |t, st| {
-            let breaches_before = BREACHES.load(Relaxed);
-            let mut overflowing_round = resource_map(1, &[u64::MAX]);
-            let before = overflowing_round.clone();
-            // SAFETY: live map header/chunk memory; the chunk's 64 KiB rounding overflows.
-            assert!(!unsafe { alloc_map_locked(t, st, overflowing_round.as_mut_ptr().cast()) });
-            assert_eq!(t.used(), 0);
-            assert!(st.blocks.is_empty());
-            assert!(st.small.is_empty());
-            // Invalid metadata is not reported as physical memory starvation.
-            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
-            assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
-            assert_eq!(overflowing_round, before);
-
-            let mut overflowing_sum = resource_map(1, &[1 << 63, 1 << 63]);
-            let before = overflowing_sum.clone();
-            // SAFETY: the sum of individually roundable chunks overflows u64.
-            assert!(!unsafe { alloc_map_locked(t, st, overflowing_sum.as_mut_ptr().cast()) });
-            assert_eq!(t.used(), 0);
-            assert!(st.blocks.is_empty());
-            assert!(st.small.is_empty());
-            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
-            assert_eq!(BREACHES.load(Relaxed), breaches_before + 2);
-            assert_eq!(overflowing_sum, before);
-        });
-    }
 
 }
 
