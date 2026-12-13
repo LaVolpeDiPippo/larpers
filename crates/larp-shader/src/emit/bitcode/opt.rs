@@ -242,6 +242,10 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    // AMD's compiler can miscompile branches on a folded boolean
+                    // negation in the Radeon shadow classifier. Use the equivalent
+                    // plain condition with the branch targets exchanged (VODKA #1158).
+                    changed |= self.branch_on_plain_conditions();
                 }
                 if !changed {
                     break;
@@ -1073,6 +1077,49 @@ impl Module {
         true
     }
 
+    /// A branch on a boolean negation goes on the original condition with
+    /// its two destinations exchanged: `br (xor c, true), a, b` becomes
+    /// `br c, b, a`. This form is equivalent for all inputs and avoids an
+    /// AMD shader-compiler miscompile of negated branch conditions.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for block in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut condition, mut then_block, mut else_block)) =
+                self.blocks[block].term
+            else {
+                continue;
+            };
+            if then_block == else_block {
+                continue;
+            }
+            loop {
+                let V::Inst(inst) = condition else { break };
+                let Op::Bin(Bin::Xor, left, right) = self.insts[inst as usize].op else {
+                    break;
+                };
+                // Boolean NOT is XOR with the single-bit value one, and only
+                // for i1 values. Other integer XORs must remain untouched.
+                let ty = self.insts[inst as usize].ty;
+                if self.int_bits(ty) != Some(1) {
+                    break;
+                }
+                if self.int_k(left) == Some((1, 1)) {
+                    condition = right;
+                } else if self.int_k(right) == Some((1, 1)) {
+                    condition = left;
+                } else {
+                    break;
+                }
+                std::mem::swap(&mut then_block, &mut else_block);
+                changed = true;
+            }
+            if changed {
+                self.blocks[block].term = Some(Term::CondBr(condition, then_block, else_block));
+            }
+        }
+        changed
+    }
+
     /// Whether instruction `i` must stay whatever reads it.
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
@@ -1344,5 +1391,87 @@ mod amd_heap_index_tests {
         let [a, b, c] = three_handle_indices([true, true, true]);
         assert_eq!(a, b);
         assert_eq!(b, c);
+    }
+}
+
+
+#[cfg(test)]
+mod plain_branch_condition_tests {
+    use super::*;
+
+    fn negated_branch() -> (Module, usize, V, usize, usize) {
+        let mut m = Module::default();
+        let bool_ty = m.int(1);
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let condition_ty = m.func_ty(bool_ty, vec![]);
+        m.ptr(condition_ty);
+        let condition_fn = m.function(
+            "test.condition",
+            condition_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let (entry, then_block, else_block) = (m.new_block(), m.new_block(), m.new_block());
+        let condition = m.call(entry, condition_fn, vec![]);
+        let one = m.bool(true);
+        let negated = m.bin(entry, Bin::Xor, condition, one);
+        m.terminate(entry, Term::CondBr(negated, then_block, else_block));
+        m.terminate(then_block, Term::Ret);
+        m.terminate(else_block, Term::Ret);
+        (m, entry, condition, then_block, else_block)
+    }
+
+    #[test]
+    fn negated_boolean_branch_swaps_targets() {
+        let (mut m, entry, condition, then_block, else_block) = negated_branch();
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(c, t, f))
+                if c == condition && t == else_block && f == then_block
+        ));
+        assert!(!m.branch_on_plain_conditions());
+    }
+
+    #[test]
+    fn double_negation_restores_original_targets() {
+        let (mut m, entry, condition, then_block, else_block) = negated_branch();
+        let one = m.bool(true);
+        let negated = m.bin(entry, Bin::Xor, condition, one);
+        let double_negated = m.bin(entry, Bin::Xor, negated, one);
+        m.blocks[entry].term = Some(Term::CondBr(double_negated, then_block, else_block));
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(c, t, f))
+                if c == condition && t == then_block && f == else_block
+        ));
+    }
+
+    #[test]
+    fn optimizer_emits_plain_branch_after_fold_and_dead_passes() {
+        let (mut m, entry, condition, then_block, else_block) = negated_branch();
+        m.optimise(FOLD | DEAD);
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(c, t, f))
+                if c == condition && t == else_block && f == then_block
+        ));
+    }
+
+    #[test]
+    fn identical_branch_targets_are_not_rewritten() {
+        let (mut m, entry, condition, then_block, _) = negated_branch();
+        let one = m.bool(true);
+        let negated = m.bin(entry, Bin::Xor, condition, one);
+        m.blocks[entry].term = Some(Term::CondBr(negated, then_block, then_block));
+        assert!(!m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(c, t, f)) if c == negated && t == then_block && f == then_block
+        ));
     }
 }
