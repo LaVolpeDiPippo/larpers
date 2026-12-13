@@ -1668,8 +1668,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             feed.staging.taken(q.arena, number);
         }
         let Some(heap) = &feed.heap else {
-            // Keep the queued work in the feed if there is no destination heap.
-            std::mem::swap(&mut queued, &mut feed.queued);
+            // Match the existing no-heap path: the taken batch is abandoned.
+            // Retain only its vector allocation for the next send.
+            queued.clear();
             SPARE.set(queued);
             return;
         };
