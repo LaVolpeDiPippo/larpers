@@ -74,13 +74,10 @@ mod native {
     }
 
     pub(super) fn enabled() -> bool {
-        let amd = crate::host::host().is_some_and(|host| host.is_amd());
-        let wine = crate::host::on_wine();
-        if !amd || wine {
-            return false;
-        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
+            let amd = crate::host::host().is_some_and(|host| host.is_amd());
+            let wine = crate::host::on_wine();
             let value = std::env::var("LARP_COMPILER_GUARD").ok();
             policy(amd, wine, value.as_deref())
         })
