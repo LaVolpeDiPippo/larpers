@@ -192,6 +192,28 @@ fn reserve_within_budget(used: u64, charge: u64, budget: u64) -> Option<u64> {
     (next <= budget).then_some(next)
 }
 
+/// Scales all ten category targets in the title's init window.
+/// The native total pool is intentionally not changed.
+unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIES]> {
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if asked == 0 || own == 0 || asked >= own {
+        return None;
+    }
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+        // image; init is paused and no hand-out can race these writes.
+        unsafe {
+            c[0] = at.read_volatile();
+            c[1] = scale_category_budget(c[0], asked, own);
+            at.write_volatile(c[1]);
+        }
+    }
+    Some(categories)
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
@@ -208,18 +230,8 @@ fn lower_budget() {
         );
         return;
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
-        // image; init is paused and no hand-out can race these writes.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = scale_category_budget(c[0], asked, own);
-            at.write_volatile(c[1]);
-        }
-    }
-    // Deliberately do not overwrite t.budget: keep the native total pool.
+    // SAFETY: called during pager init, before the first hand-out.
+    let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: native total pool remains {} MB; category target {} MB (--stream-budget), category budgets from {} MB to {} MB",
@@ -263,10 +275,10 @@ fn title() -> &'static Title {
 }
 
 /// The title's lock, held while this lives.
-struct Locked(&'static Title);
+struct Locked<'a>(&'a Title);
 
-impl Locked {
-    fn take() -> Locked {
+impl Locked<'static> {
+    fn take() -> Self {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
@@ -275,7 +287,7 @@ impl Locked {
     }
 }
 
-impl Drop for Locked {
+impl Drop for Locked<'_> {
     fn drop(&mut self) {
         // SAFETY: as above.
         let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
@@ -283,7 +295,7 @@ impl Drop for Locked {
     }
 }
 
-impl Locked {
+impl Locked<'_> {
     fn used(&self) -> u64 {
         // SAFETY: the title's counter, eight bytes in its image; written
         // under the lock this holds.
@@ -632,7 +644,7 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    fn slots(&mut self, t: &Locked<'_>, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -671,7 +683,7 @@ impl State {
     /// `xmem_pager_free_small`): a page handed out as a one-page block
     /// becomes a small page first, all of its slots handed out; a small page
     /// emptied goes back, and takes 64 KiB from the title's count.
-    fn unslot(&mut self, t: &Locked, address: usize, n: u32, what: &str) {
+    fn unslot(&mut self, t: &Locked<'_>, address: usize, n: u32, what: &str) {
         let Some(page) = self.page_of(address) else {
             breach(format_args!("{what}: {address:#x} is outside the arena; nothing is given back"));
             return;
@@ -751,6 +763,20 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let t = Locked::take();
+    let mut g = state();
+    let Some(st) = g.as_mut() else {
+        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
+        return false;
+    };
+    // SAFETY: the caller's live resource map, with the title lock and allocator state held.
+    unsafe { alloc_map_locked(&t, st, map) }
+}
+
+/// Allocates one resource map with the title lock and allocator state already held.
+///
+/// # Safety
+/// `map` is the title's live resource-map object and remains valid for this call.
+unsafe fn alloc_map_locked(t: &Locked<'_>, st: &mut State, map: *mut u8) -> bool {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -786,12 +812,6 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // only the genuinely new pages they need.
     t.set_used(reserved);
 
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
-        t.set_used(t.used().saturating_sub(blocks));
-        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
-    };
     let mut done = 0;
     for (i, &bytes) in sizes.iter().enumerate() {
         let gpu = i >= virtuals;
@@ -903,7 +923,7 @@ pub unsafe fn free_map(map: *mut u8) {
 /// (the title's release of a map with a page count): the 64 KiB pages past
 /// the kept slots' go back (and leave the title's count), and the kept
 /// slots' last page becomes a small page whose slots past them go back.
-fn trim(st: &mut State, t: &Locked, at: usize, size: u64, kept: u16) {
+fn trim(st: &mut State, t: &Locked<'_>, at: usize, size: u64, kept: u16) {
     add(TRIMS, 1);
     let keep = (u64::from(kept) << 12).wrapping_add(0xFFFF) & 0x1FFF_0000;
     let gone = (size.wrapping_add(4095) & !0xFFFF).wrapping_sub(keep);
@@ -1313,5 +1333,265 @@ mod budget_policy_tests {
         assert_eq!(reserve_within_budget(u64::MAX - 4, 8, u64::MAX), None);
         assert_eq!(reserve_within_budget(150, 0, 150), Some(150));
         assert_eq!(reserve_within_budget(151, 0, 150), None);
+    }
+}
+
+
+#[cfg(test)]
+mod pager_budget_regression_tests {
+    use super::*;
+
+    fn with_map_pool(
+        budget: u64,
+        pages: u32,
+        test: impl FnOnce(&Locked<'_>, &mut State),
+    ) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        struct Arena(*mut std::ffi::c_void);
+        impl Drop for Arena {
+            fn drop(&mut self) {
+                // SAFETY: the reservation made below, no longer in use.
+                assert_ne!(unsafe { VirtualFree(self.0, 0, MEM_RELEASE) }, 0);
+            }
+        }
+        // SAFETY: reserves a private arena; State commits only its pages.
+        let arena = Arena(unsafe {
+            VirtualAlloc(std::ptr::null(), pages as usize * PAGE, MEM_RESERVE, PAGE_READWRITE)
+        });
+        assert!(!arena.0.is_null());
+        let (mut used, mut peak, mut starved) = (0u64, 0u64, 0u8);
+        extern "system" fn unlock(_: usize) {}
+        let title = Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: unlock as *const () as usize,
+            used: (&raw mut used) as usize,
+            budget: (&raw const budget) as usize,
+            starved: (&raw mut starved) as usize,
+            peak: (&raw mut peak) as usize,
+            categories: 0,
+        };
+        // This isolated pool has no concurrent users and needs no title lock.
+        let t = Locked(&title);
+        let mut st = State::new(arena.0 as usize, pages);
+        test(&t, &mut st);
+        assert!(t.used() <= t.budget());
+        assert_eq!(t.used(), st.counted);
+    }
+
+    fn resource_map(virtuals: u8, sizes: &[u64]) -> Vec<u64> {
+        let mut map = vec![0; 2 + 3 * sizes.len()];
+        map[0] = u64::from(virtuals) | ((sizes.len() as u64 - u64::from(virtuals)) << 8);
+        for (i, &size) in sizes.iter().enumerate() {
+            map[4 + 3 * i] = size;
+        }
+        map
+    }
+
+    #[test]
+    fn category_scaling_preserves_the_native_pool_for_required_loads() {
+        const MIB: u64 = 1 << 20;
+        with_map_pool(3977 * MIB, 2, |t, _| {
+            let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+            // SAFETY: isolated live counters and category array, no workers.
+            let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
+            assert_eq!(categories, [
+                678_232_064, 63_242_240, 65_863_680, 52_690_944, 65_863_680,
+                10_485_760, 5_242_880, 10_485_760, 655_360, 0,
+            ]);
+            assert_eq!(changed[0], [1029 * MIB, categories[0]]);
+            assert_eq!(t.budget(), 3977 * MIB);
+            assert_eq!(reserve_within_budget(0, 3799 * MIB, t.budget()), Some(3799 * MIB));
+        });
+    }
+
+    #[test]
+    fn category_scaling_leaves_default_and_nonreducing_targets_alone() {
+        const MIB: u64 = 1 << 20;
+        for (native, target) in [
+            (3977 * MIB, 0),
+            (3977 * MIB, 3977 * MIB),
+            (3977 * MIB, 6000 * MIB),
+            (0, 2500 * MIB),
+        ] {
+            with_map_pool(native, 1, |t, _| {
+                let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+                let mut categories = original;
+                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+                // SAFETY: isolated live counters and category array.
+                assert_eq!(unsafe { scale_categories(&title, target) }, None);
+                assert_eq!(categories, original);
+                assert_eq!(t.budget(), native);
+            });
+        }
+    }
+
+    #[test]
+    fn map_reuses_both_small_page_classes_at_the_budget() {
+        with_map_pool(2 * PAGE as u64, 4, |t, st| {
+            let cpu = st.slots(t, 1, false).unwrap();
+            let gpu = st.slots(t, 1, true).unwrap();
+            assert_eq!(t.used(), t.budget());
+            let mut map = resource_map(1, &[SLOT as u64, SLOT as u64]);
+            // SAFETY: a live map with two chunks and an isolated pool.
+            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(map[3] as usize, cpu + SLOT);
+            assert_eq!(map[6] as usize, gpu + SLOT);
+            assert_eq!(t.used(), 2 * PAGE as u64);
+        });
+    }
+
+    #[test]
+    fn map_uses_snapshotted_sizes_after_reserving_blocks() {
+        with_map_pool(2 * PAGE as u64, 4, |t, st| {
+            let mut map = resource_map(1, &[0, PAGE as u64]);
+            let title = Title { used: (&raw mut map[4]) as usize, ..*t.0 };
+            let aliased = Locked(&title);
+            // SAFETY: a live map and counters in this isolated fixture.
+            assert!(unsafe { alloc_map_locked(&aliased, st, map.as_mut_ptr().cast()) });
+            assert_eq!(map[4], 2 * PAGE as u64);
+            assert_eq!(aliased.used(), st.counted);
+            assert_eq!(st.small.len(), 1);
+            assert_eq!(st.small.values().next().unwrap().used, 1);
+            assert!(!st.small.values().next().unwrap().gpu);
+            assert_eq!(st.blocks.len(), 1);
+            assert_eq!(st.blocks.values().next().unwrap().kind, Kind::Gpu);
+            t.set_used(aliased.used());
+        });
+    }
+
+    #[test]
+    fn map_rollback_uses_snapshotted_sizes_after_charging_a_page() {
+        with_map_pool(PAGE as u64, 2, |t, st| {
+            let mut map = resource_map(1, &[0, SLOT as u64]);
+            let title = Title { used: (&raw mut map[4]) as usize, ..*t.0 };
+            let aliased = Locked(&title);
+            // SAFETY: a live map and counters in this isolated fixture.
+            assert!(!unsafe { alloc_map_locked(&aliased, st, map.as_mut_ptr().cast()) });
+            assert_eq!(aliased.used(), 0);
+            assert_eq!(st.counted, 0);
+            assert!(st.small.is_empty());
+            // SAFETY: the fixture's live pressure byte.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 1);
+        });
+    }
+
+    #[test]
+    fn map_reserves_blocks_before_charging_small_pages() {
+        with_map_pool(2 * PAGE as u64, 4, |t, st| {
+            let mut map = resource_map(2, &[PAGE as u64, SLOT as u64, SLOT as u64]);
+            // SAFETY: a live map with three chunks and an isolated pool.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+            assert!(st.small.is_empty());
+        });
+        with_map_pool(3 * PAGE as u64, 4, |t, st| {
+            let mut map = resource_map(2, &[PAGE as u64, SLOT as u64, SLOT as u64]);
+            // SAFETY: the same map fits when all three pages can be charged.
+            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 3 * PAGE as u64);
+            assert_eq!(st.blocks.len(), 1);
+            assert_eq!(st.small.len(), 2);
+        });
+    }
+
+    #[test]
+    fn map_signals_pressure_when_separate_small_pages_exhaust_the_budget() {
+        with_map_pool(PAGE as u64, 4, |t, st| {
+            let mut map = resource_map(1, &[SLOT as u64, SLOT as u64]);
+            // SAFETY: a live map with two chunks and an isolated pool.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.small.is_empty());
+            // SAFETY: the fixture's live pressure byte.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 1);
+        });
+    }
+
+    #[test]
+    fn map_does_not_treat_fragmented_slots_as_a_free_page() {
+        with_map_pool(PAGE as u64, 4, |t, st| {
+            let live = st.slots(t, 15, false).unwrap();
+            let mut map = resource_map(1, &[2 * SLOT as u64]);
+            // SAFETY: a live map with one chunk and an isolated pool.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), PAGE as u64);
+            assert_eq!(st.small[&st.page_of(live).unwrap()].used, 0x7fff);
+        });
+    }
+
+    #[test]
+    fn map_rollback_preserves_slots_owned_by_an_earlier_map() {
+        with_map_pool(PAGE as u64, 4, |t, st| {
+            let live = st.slots(t, 1, false).unwrap();
+            let mut map = resource_map(1, &[SLOT as u64, SLOT as u64]);
+            // SAFETY: CPU slots fit, but the GPU chunk needs another page.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), PAGE as u64);
+            assert_eq!(st.small.len(), 1);
+            assert_eq!(st.small[&st.page_of(live).unwrap()].used, 1);
+        });
+    }
+
+    #[test]
+    fn map_returns_reserved_block_budget_after_arena_exhaustion() {
+        with_map_pool(4 * PAGE as u64, 2, |t, st| {
+            let mut map = resource_map(1, &[PAGE as u64; 3]);
+            // SAFETY: a live map with three chunks and an isolated pool.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+        });
+    }
+
+    fn assert_overflowing_map_refused_before_allocation(sizes: &[u64]) {
+        with_map_pool(u64::MAX, 4, |t, st| {
+            let mut map = resource_map(1, sizes);
+            let before = map.clone();
+            // SAFETY: a live map and isolated pool; rejected sizes must not
+            // reach the arena allocator, even with an unrestricted budget.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+            assert!(st.small.is_empty());
+            // SAFETY: the fixture's live pressure byte.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 1);
+            assert_eq!(map, before);
+        });
+    }
+
+    #[test]
+    fn map_refuses_chunk_rounding_overflow_before_allocating() {
+        for size in [u64::MAX, u64::MAX - 4095, u64::MAX - 0xFFFE] {
+            assert_overflowing_map_refused_before_allocation(&[PAGE as u64, size]);
+        }
+    }
+
+    #[test]
+    fn map_refuses_block_reservation_sum_overflow_before_allocating() {
+        assert_overflowing_map_refused_before_allocation(&[1 << 63, 1 << 63]);
+        assert_overflowing_map_refused_before_allocation(&[PAGE as u64, u64::MAX - 0xFFFF]);
+    }
+
+    #[test]
+    fn map_accepts_largest_roundable_size_before_checking_arena_capacity() {
+        with_map_pool(u64::MAX, 2, |t, st| {
+            let mut map = resource_map(1, &[u64::MAX - 0xFFFF]);
+            let before = map.clone();
+            // SAFETY: the size can be rounded and reserved without overflow;
+            // the isolated two-page arena must refuse it for lack of room.
+            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+            // SAFETY: the fixture's live pressure byte. This is a room
+            // refusal, not an invalid budget estimate.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
+            assert_eq!(map, before);
+        });
     }
 }
