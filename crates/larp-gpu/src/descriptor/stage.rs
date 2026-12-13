@@ -588,12 +588,60 @@ impl Drop for Live {
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// Mip handles are separate from buffer addresses. Keep their changes out of
+/// SEQ/CHANGES so an ADS mip update does not invalidate unrelated buffer views.
+static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
+
+#[inline]
+fn mip_version(handle: u64) -> &'static AtomicU64 {
+    &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
+}
+
+
+
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
 /// answer no more and are made again at their next use, and the answers
 /// the draw states keep (`crate::draw`'s `Memo`) are dropped. Called with
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
+/// The entries and kept views of the exact mip handles that changed.
+/// Unlike buffer changes, this must not advance SEQ or invalidate draw's
+/// normal buffer memo; it only clears descriptor views that name these handles.
+pub(crate) fn mips_changed(handles: &[u64]) {
+    if handles.is_empty() { return; }
+    for &handle in handles {
+        debug_assert!(crate::mips::is_handle(handle));
+        mip_version(handle).fetch_add(1, SeqCst);
+    }
+    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ranged.meeting_mips(handles, |i, &generation| clear_answer(entry_made(i), generation));
+    }
+    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ranged.meeting_mips(handles, |i, &generation| clear_answer(PLACED_TABLE.made(i), generation));
+    }
+    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ranged.meeting_mips(handles, |_, kept| mark_met(kept));
+    }
+}
+
+fn clear_answer(entry: Option<&Entry>, generation: u32) {
+    if let Some(entry) = entry {
+        let key = entry.key.load(Acquire);
+        if answers(key, generation) && entry.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+            moved_now();
+            count(N::Cleared);
+        }
+    }
+}
+
+fn mark_met(kept: &Kept) {
+    if !kept.met.swap(true, AcqRel) {
+        moved_now();
+        count(N::MetPlaced);
+    }
+}
+
 pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
@@ -973,6 +1021,28 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             }
         }
         Some(with)
+    }
+
+    /// A mip view's range is exactly `[handle, handle + 1)` (class 1).
+    /// Use the near filter and exact start key instead of scanning all ranges
+    /// for each mip-handle exchange.
+    fn meeting_mips(&self, handles: &[u64], mut f: impl FnMut(K, &T)) -> (u64, u64) {
+        let Some(starts) = self.by_start.get(1).filter(|starts| !starts.is_empty()) else {
+            return (0, 0);
+        };
+        let (mut looked, mut searched) = (0, 0);
+        for &handle in handles {
+            if !self.near.contains_key(&(1, handle >> 1)) {
+                continue;
+            }
+            searched += 1;
+            for &(start, id) in starts.range((handle, K::default())..) {
+                if start != handle { break; }
+                looked += 1;
+                if let Some((with, _, _)) = self.by_id.get(&id) { f(id, with); }
+            }
+        }
+        (looked, searched)
     }
 
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
@@ -1540,7 +1610,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
     if is_other(&view) {
         return Got::Other(view);
     }
-    let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
+    let (kept, mip_stamp) = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
@@ -1557,7 +1627,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1620,7 +1690,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         count(N::Gone);
         return Got::Gone;
     };
-    let kept = match make_kept(view, words) {
+    let (kept, mip_stamp) = match make_kept(view, words) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
@@ -1637,7 +1707,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, range)) {
+        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -1736,7 +1806,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         return Got::Gone;
     };
     match make_kept(view, key) {
-        Ok(kept) => {
+        Ok((kept, mip_stamp)) => {
             if let Some((start, end)) = kept.range {
                 let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
                 // A change told while it was made (after the stamp) that
@@ -1744,7 +1814,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 // ends now, counted as moved ([`MOVED`]: the list that takes
                 // its word is taken again at its next bind). (A change told
                 // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+                if met_while_made((start, end), kept.stamp, mip_stamp) {
                     moved_now();
                     count(N::MetWhileMade);
                     retire(Ended::Kept(kept.clone()));
@@ -1771,7 +1841,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
-fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
+fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     let Some(heap) = heap() else {
         count(N::Direct);
         return Err(Got::Direct(view));
@@ -1784,6 +1854,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
+    let range = range(&view);
+    let mip_stamp = match range {
+        Some((handle, _)) if crate::mips::is_handle(handle) => mip_version(handle).load(SeqCst),
+        _ => 0,
+    };
     #[cfg(feature = "diagnostics")]
     {
         crate::nullviews::clear();
@@ -1813,7 +1888,6 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             return Err(Got::Refused(view));
         }
     };
-    let range = range(&view);
     let placed = matches!(view, View::Placed(..));
     let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     if null {
@@ -1865,7 +1939,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
-    Ok(Arc::new(Kept {
+    Ok((Arc::new(Kept {
         staged,
         view,
         key,
@@ -1875,7 +1949,14 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         resolved,
         texture,
         used: AtomicU64::new(0),
-    }))
+    }), mip_stamp))
+}
+
+/// Checked under the relevant range index lock before publishing a view:
+/// keep the normal memory-change check, and check its mip handle independently.
+fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
+    (crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp)
+        || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
 }
 
 /// At the title's making of `view`, a placed view whose record words are
