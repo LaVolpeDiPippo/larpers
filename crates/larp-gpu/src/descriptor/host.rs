@@ -1021,6 +1021,23 @@ pub(crate) mod drawstat {
     }
 }
 
+/// First free run of `n` slots in the half-open interval [from, to).
+/// The caller controls the interval so the search cursor can wrap without
+/// ever allowing a descriptor allocation to cross the physical heap end.
+fn find_run_in(taken: &[bool], from: usize, to: usize, n: usize) -> Option<usize> {
+    if n == 0 || from >= to || from >= taken.len() {
+        return None;
+    }
+    let mut run = 0;
+    for at in from..to.min(taken.len()) {
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1038,23 +1055,17 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // Search forward first, then include enough of the prefix to
+        // detect a free run that straddles the search cursor. Descriptor
+        // slots themselves never wrap across the physical heap end.
+        let found = enough
+            .then(|| {
+                find_run_in(taken, *next as usize, self.dynamic as usize, n).or_else(|| {
+                    let end = (*next as usize).saturating_add(n.saturating_sub(1)).min(self.dynamic as usize);
+                    find_run_in(taken, 0, end, n)
+                })
+            })
+            .flatten();
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -4429,5 +4440,34 @@ mod give_back_race_tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("no slot to give back"));
         assert!(old.is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod dynamic_run_tests {
+    use super::find_run_in;
+
+    #[test]
+    fn finds_a_free_run_that_crosses_the_search_cursor() {
+        let mut taken = vec![true; 10];
+        taken[3..7].fill(false);
+        assert_eq!(find_run_in(&taken, 5, 10, 4), None);
+        assert_eq!(find_run_in(&taken, 0, 8, 4), Some(3));
+    }
+
+    #[test]
+    fn prefers_a_run_after_the_cursor_and_never_wraps_the_heap_end() {
+        let mut taken = vec![true; 10];
+        taken[1..4].fill(false);
+        taken[6..9].fill(false);
+        assert_eq!(find_run_in(&taken, 5, 10, 3), Some(6));
+        assert_eq!(find_run_in(&taken, 0, 7, 3), Some(1));
+
+        taken.fill(true);
+        taken[0..2].fill(false);
+        taken[8..10].fill(false);
+        assert_eq!(find_run_in(&taken, 8, 10, 3), None);
+        assert_eq!(find_run_in(&taken, 0, 10, 3), None);
     }
 }
