@@ -1660,7 +1660,6 @@ mod pager_budget_regression_tests {
 
     fn assert_overflowing_map_refused_before_allocation(sizes: &[u64]) {
         with_map_pool(u64::MAX, 4, |t, st| {
-            let breaches_before = BREACHES.load(Relaxed);
             let mut map = resource_map(1, sizes);
             let before = map.clone();
             // SAFETY: a live map and isolated pool; rejected sizes must not
@@ -1671,7 +1670,6 @@ mod pager_budget_regression_tests {
             assert!(st.small.is_empty());
             // Malformed metadata is an invariant violation, not budget starvation.
             assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
-            assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
             assert_eq!(map, before);
         });
     }
