@@ -106,6 +106,66 @@ impl Live {
     }
 }
 
+const SHARDS: usize = 64;
+const TRACK_CACHE_LEN: usize = 256;
+const VIEW_CACHE_LEN: usize = 64;
+
+#[derive(Default)]
+struct RecordHasher(u64);
+
+impl Hasher for RecordHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(byte as usize);
+        }
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.0 = (self.0.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type RecordMap<K, V> = HashMap<K, V, BuildHasherDefault<RecordHasher>>;
+
+#[repr(align(64))]
+struct Shard<K, V>(RwLock<Option<RecordMap<K, V>>>);
+
+impl<K: Copy + Eq + Hash, V: Copy> Shard<K, V> {
+    const EMPTY: Self = Self(RwLock::new(None));
+
+    fn get(&self, key: K) -> Option<V> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
+    }
+
+    #[cold]
+    fn get_or_make(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some(value) = self.get(key) {
+            return value;
+        }
+        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(make)
+    }
+}
+
+fn cache_slot(hash: u64, len: usize) -> usize {
+    // Take high bits so regularly spaced records don't all hit one slot.
+    (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
+}
+
+type TrackCells = [AtomicU64; 6];
+type ViewKey = (usize, usize, usize);
+
+thread_local! {
+    static TRACK_CACHE: [Cell<(usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
+        const { [const { Cell::new((0, None)) }; TRACK_CACHE_LEN] };
+    static VIEW_CACHE: [Cell<(ViewKey, usize)>; VIEW_CACHE_LEN] =
+        const { [const { Cell::new(((0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
