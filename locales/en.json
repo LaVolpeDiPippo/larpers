@@ -98,7 +98,7 @@
     "look.start.prompts.label": "Button icons",
     "look.start.sensitivity.about": "How far the camera turns for the mouse’s movement (1 is the layer’s default).",
     "look.start.sensitivity.label": "Mouse sensitivity",
-    "look.start.stream_budget.about": "Memory the game streams textures and geometry into, in place of the console’s: lower it for a card with less memory.",
+    "look.start.stream_budget.about": "Target for texture and geometry category budgets. Lower it for a card with less memory; the total pool stays available for required loads such as the map and phone.",
     "look.start.stream_budget.label": "Streaming budget",
     "look.start.stretch.about": "Fills the whole window with the picture instead of keeping its shape with bars.",
     "look.start.stretch.label": "Stretch to the window",
