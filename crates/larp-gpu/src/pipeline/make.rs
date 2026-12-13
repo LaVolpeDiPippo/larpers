@@ -1764,6 +1764,60 @@ fn available_physical_ram() -> Option<u64> {
     (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullAvailPhys)
 }
 
+/// Windows' remaining system commit, including the page file. Pipeline compiler
+/// workers can each commit several hundred MiB; checking this before taking a
+/// queued job avoids holding a job while waiting for commit headroom.
+fn left_to_commit() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: GlobalMemoryStatusEx fills the correctly sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullAvailPageFile)
+}
+
+/// Keep two workers moving; once the low watermark is crossed, use hysteresis
+/// and wait for more commit headroom before allowing the remaining workers back.
+const COMMIT_LOW: u64 = 4 << 30;
+const COMMIT_ENOUGH: u64 = 6 << 30;
+const COMMIT_EVERY: u64 = 16;
+
+fn waits_for_commit(waiting: bool, left: u64) -> bool {
+    left < if waiting { COMMIT_ENOUGH } else { COMMIT_LOW }
+}
+
+fn wait_for_commit(worker: usize) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if worker < 2 || !HOLD.load(Ordering::Relaxed) {
+        return;
+    }
+    let waiting = WAITING.load(Ordering::Relaxed);
+    if !waiting && !ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(COMMIT_EVERY) {
+        return;
+    }
+    let Some(mut left) = left_to_commit() else { return };
+    if !waits_for_commit(waiting, left) {
+        return;
+    }
+    WAITING.store(true, Ordering::Relaxed);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            left_mb = left >> 20,
+            "host pipeline workers: low commit headroom; workers after the first two wait until {} MiB are available again",
+            COMMIT_ENOUGH >> 20
+        );
+    }
+    while waits_for_commit(true, left) && HOLD.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        match left_to_commit() {
+            Some(now) => left = now,
+            None => break,
+        }
+    }
+    WAITING.store(false, Ordering::Relaxed);
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -1922,6 +1976,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         WORKER_SLOT.set(slot);
         let mut raised: Option<bool> = None;
         loop {
+            // Wait before taking a queue item: a low-commit worker must not
+            // hold a pipeline that keeps the startup hold from draining.
+            if let Some((index, _)) = hold_role {
+                wait_for_commit(index);
+            }
             let asked = Instant::now();
             let Some(pending) = next(hold_role) else {
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -2948,3 +3007,24 @@ mod worker_hold_role_tests {
         assert!(!leaves(7, 2, true));
     }
 }
+
+
+#[cfg(test)]
+mod commit_headroom_tests {
+    use super::{COMMIT_ENOUGH, COMMIT_LOW, waits_for_commit};
+
+    #[test]
+    fn extra_workers_wait_below_low_commit_mark() {
+        assert!(waits_for_commit(false, COMMIT_LOW - 1));
+        assert!(!waits_for_commit(false, COMMIT_LOW));
+        assert!(!waits_for_commit(false, COMMIT_ENOUGH));
+    }
+
+    #[test]
+    fn waiting_workers_resume_only_after_hysteresis_headroom_returns() {
+        assert!(waits_for_commit(true, COMMIT_LOW));
+        assert!(waits_for_commit(true, COMMIT_ENOUGH - 1));
+        assert!(!waits_for_commit(true, COMMIT_ENOUGH));
+    }
+}
+
