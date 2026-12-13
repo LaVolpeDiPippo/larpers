@@ -362,10 +362,28 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and two raster classifiers read packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides):
+        // some NVIDIA drivers miscompile the typed view, while AMD needs it for
+        // shaded areas and tile classification (VODKA #1159).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
+}
+
+
+/// Whether classifiers' packed tile flags use typed R32_UINT views.
+/// An explicit override wins; otherwise the host vendor is checked on every
+/// call because the device may not have been created when this module loads.
+fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_CLASSIFIER_UINT")
+            .ok()
+            .map(|value| !matches!(value.trim(), "0" | "off"))
+    });
+    asked.unwrap_or_else(super::host_is_amd_now)
 }
 
 thread_local! {
