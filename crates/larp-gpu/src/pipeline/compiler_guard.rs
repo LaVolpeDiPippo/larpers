@@ -15,12 +15,12 @@ pub(crate) unsafe fn compute(
     device: &ID3D12Device,
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     name: &str,
-    mode: &str,
+    _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-        return unsafe { native::compute(device, desc, name, mode) };
+        return unsafe { native::compute(device, desc, name, _mode) };
     }
     // SAFETY: the caller keeps the descriptor and its shader bytes alive.
     unsafe { device.CreateComputePipelineState(desc) }
@@ -29,13 +29,13 @@ pub(crate) unsafe fn compute(
 pub(crate) unsafe fn graphics(
     device: &ID3D12Device,
     desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    name: &str,
-    mode: &str,
+    _name: &str,
+    _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-        return unsafe { native::graphics(device, desc, name, mode) };
+        return unsafe { native::graphics(device, desc, _name, _mode) };
     }
     // SAFETY: the caller keeps the descriptor and its shader bytes alive.
     unsafe { device.CreateGraphicsPipelineState(desc) }
@@ -44,13 +44,13 @@ pub(crate) unsafe fn graphics(
 pub(crate) unsafe fn stream(
     device: &ID3D12Device2,
     desc: &D3D12_PIPELINE_STATE_STREAM_DESC,
-    name: &str,
-    mode: &str,
+    _name: &str,
+    _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its subobjects alive.
-        return unsafe { native::stream(device, desc, name, mode) };
+        return unsafe { native::stream(device, desc, _name, _mode) };
     }
     // SAFETY: the caller keeps the descriptor and its subobjects alive.
     unsafe { device.CreatePipelineState(desc) }
@@ -125,7 +125,7 @@ mod native {
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| {
+            invoke(|iid, out, fault| unsafe {
                 larp_guard_compute(device.as_raw(), desc, iid, out, fault)
             })
         };
@@ -140,7 +140,7 @@ mod native {
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| {
+            invoke(|iid, out, fault| unsafe {
                 larp_guard_graphics(device.as_raw(), desc, iid, out, fault)
             })
         };
@@ -155,7 +155,7 @@ mod native {
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| {
+            invoke(|iid, out, fault| unsafe {
                 larp_guard_stream(device.as_raw(), desc, iid, out, fault)
             })
         };
@@ -163,7 +163,7 @@ mod native {
         unsafe { finish(hr, out) }
     }
 
-    unsafe fn invoke(
+    fn invoke(
         call: impl FnOnce(*const GUID, *mut *mut c_void, *mut Fault) -> HRESULT,
     ) -> (HRESULT, *mut c_void, Fault) {
         let mut fault = Fault::default();
@@ -192,7 +192,7 @@ mod native {
 
     #[cfg(test)]
     mod tests {
-        use super::policy;
+        use super::{finish, policy};
 
         #[test]
         fn compiler_guard_is_native_amd_only_and_can_be_disabled() {
@@ -203,6 +203,16 @@ mod native {
             }
             for value in ["0", " Off ", "FALSE"] {
                 assert!(!policy(true, false, Some(value)));
+            }
+        }
+
+        #[test]
+        fn compiler_guard_preserves_failed_hresult_without_a_pipeline() {
+            use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+            for hr in [E_FAIL, E_INVALIDARG, E_OUTOFMEMORY] {
+                // SAFETY: no output interface is required for a failure.
+                let result = unsafe { finish(hr, std::ptr::null_mut()) };
+                assert_eq!(result.unwrap_err().code(), hr);
             }
         }
     }
