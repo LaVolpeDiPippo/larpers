@@ -14,13 +14,13 @@ use windows::core::Result;
 pub(crate) unsafe fn compute(
     device: &ID3D12Device,
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    name: &str,
+    _name: &str,
     _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-        return unsafe { native::compute(device, desc, name, _mode) };
+        return unsafe { native::compute(device, desc, _name, _mode) };
     }
     // SAFETY: the caller keeps the descriptor and its shader bytes alive.
     unsafe { device.CreateComputePipelineState(desc) }
@@ -121,11 +121,9 @@ mod native {
         name: &str,
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
-        let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| unsafe {
-                larp_guard_compute(device.as_raw(), desc, iid, out, fault)
-            })
-        };
+        let (hr, out, fault) = invoke(|iid, out, fault| unsafe {
+            larp_guard_compute(device.as_raw(), desc, iid, out, fault)
+        });
         report(name, mode, &fault);
         unsafe { finish(hr, out) }
     }
@@ -136,11 +134,9 @@ mod native {
         name: &str,
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
-        let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| unsafe {
-                larp_guard_graphics(device.as_raw(), desc, iid, out, fault)
-            })
-        };
+        let (hr, out, fault) = invoke(|iid, out, fault| unsafe {
+            larp_guard_graphics(device.as_raw(), desc, iid, out, fault)
+        });
         report(name, mode, &fault);
         unsafe { finish(hr, out) }
     }
@@ -151,11 +147,9 @@ mod native {
         name: &str,
         mode: &str,
     ) -> windows::core::Result<ID3D12PipelineState> {
-        let (hr, out, fault) = unsafe {
-            invoke(|iid, out, fault| unsafe {
-                larp_guard_stream(device.as_raw(), desc, iid, out, fault)
-            })
-        };
+        let (hr, out, fault) = invoke(|iid, out, fault| unsafe {
+            larp_guard_stream(device.as_raw(), desc, iid, out, fault)
+        });
         report(name, mode, &fault);
         unsafe { finish(hr, out) }
     }
