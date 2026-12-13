@@ -1590,6 +1590,7 @@ mod queue_tests {
         let state = File {
             generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
             file: std::fs::File::open(&path).unwrap(),
+            mapping: prefetch::Mapping::default(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
@@ -1671,6 +1672,7 @@ mod queue_tests {
         let state = File {
             generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
+            mapping: prefetch::Mapping::default(),
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
