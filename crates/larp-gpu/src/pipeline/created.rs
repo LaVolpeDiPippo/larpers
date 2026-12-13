@@ -538,18 +538,6 @@ pub(crate) enum StoredShader {
 pub(crate) struct ListedShaders(HashMap<String, StoredShader>);
 
 impl ListedShaders {
-    /// Test/helper constructor for an in-memory catalog.
-    pub(crate) fn new(bytes: &[u8]) -> Self {
-        let mut entries = HashMap::new();
-        visit_shaders(bytes, |full, container| {
-            entries.insert(
-                full.to_hex()[..16].to_owned(),
-                StoredShader::Bytes(full, container.to_vec()),
-            );
-        });
-        Self(entries)
-    }
-
     /// Read shader records one at a time instead of retaining the entire
     /// catalog Vec while the global shader table makes its own containers.
     /// A torn final length or body is ignored, matching `visit_shaders`.
