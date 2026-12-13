@@ -968,10 +968,6 @@ pub unsafe fn free_map(map: *mut u8) {
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
-    let Some(count) = virtuals.checked_add(physicals) else {
-        breach(format_args!("a resource map release has an overflowing chunk count; nothing is given back"));
-        return;
-    };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
     let mut g = state();
@@ -995,6 +991,12 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
+    // Count after the optional trim: that final virtual chunk is already
+    // partially released and must not be handed back a second time.
+    let Some(count) = virtuals.checked_add(physicals) else {
+        breach(format_args!("a resource map release has an overflowing chunk count; nothing is given back"));
+        return;
+    };
     for i in 0..count {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
