@@ -232,4 +232,11 @@
     // console's wave-wide execution masks on 32-lane hosts to avoid 4x4 blocks.
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (8 x 8 threads, one console wave):
+    // classify constant-cost RT local shadows at one thread per 2 x 2 tiles.
+    // 32-lane hosts must retain the console's wave-wide reduction.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads): its VCC
+    // reduction selects the whole tile's ray path, not four rows per half-wave.
+    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
 ]
