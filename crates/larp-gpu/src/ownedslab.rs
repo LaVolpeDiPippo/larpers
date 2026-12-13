@@ -75,10 +75,19 @@ struct Slabs<H> {
     counts: &'static Counts,
     now: Option<Now<H>>,
 }
+
+/// A new placement and any replaced heap. The latter is dropped by the caller
+/// after releasing the allocator mutex, because a COM heap release can stall.
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
@@ -87,22 +96,30 @@ impl<H: Clone> Slabs<H> {
         {
             now.next = end;
             counts.live.fetch_add(bytes, Relaxed);
-            return Some((now.heap.clone(), at, Placed { book: now.book.clone(), bytes }));
+            out.placed = Some((now.heap.clone(), at, Placed { book: now.book.clone(), bytes }));
+            return out;
         }
-        // Previous ranges keep their heap through the resource's private
-        // data; the active cursor moves to a fresh heap.
-        self.now = None;
+
+        // Previous ranges keep their heap through resource private data. Move
+        // the cursor's last COM reference out so it can be released unlocked.
+        out.gone = self.now.take().map(|now| now.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
+            return out;
         }
-        let heap = make()?;
+        let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some(heap) = make() else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed { book: book.clone(), bytes };
         self.now = Some(Now { heap: heap.clone(), next: end, book });
-        Some((heap, at, placed))
+        out.placed = Some((heap, at, placed));
+        out
+    }
+
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with_gone(size, make).placed
     }
 }
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
@@ -120,7 +137,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, make)
+    let placing = SLABS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_with_gone(size, make);
+    // Release a replaced ID3D12Heap after unlocking SLABS.
+    drop(placing.gone);
+    placing.placed
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -195,6 +218,21 @@ mod tests {
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn replaced_heap_is_returned_for_release_after_unlock() {
+        let c = counts();
+        let old_book = Arc::new(Book { counts: c });
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: Some(Now { heap: 7, next: HEAP, book: old_book }),
+        };
+        let placing = slabs.place_with_gone(ALIGN, || Some(9));
+        assert_eq!(placing.gone, Some(7));
+        let (heap, offset, _placed) = placing.placed.expect("fresh heap placement");
+        assert_eq!((heap, offset), (9, 0));
+        assert_eq!(slabs.now.as_ref().map(|now| now.heap), Some(9));
     }
 
     #[test]
