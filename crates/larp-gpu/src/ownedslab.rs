@@ -229,6 +229,9 @@ mod tests {
             kept: AtomicU64::new(0),
         };
         let c = &TEST_COUNTS;
+        // The pre-existing heap is already included in retained-byte
+        // accounting; dropping its Book must subtract this reservation.
+        c.kept.store(HEAP, Relaxed);
         let old_book = Arc::new(Book { counts: c });
         let mut slabs = Slabs::<u32> {
             counts: c,
