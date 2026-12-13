@@ -1247,7 +1247,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     LISTED_QUEUED.store(true, Ordering::Relaxed);
 
     if resolved == 0 {
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
         write_offline_progress("failed", 0, began);
         return Err(
             "The pipeline catalog was read, but none of its records had all required shader containers. Rebuild the catalog with a normal game run.".to_owned(),
@@ -1277,7 +1277,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    HOLD.store(false, Ordering::Relaxed);
+    end_hold();
     write_offline_progress("saving", total, compile_started);
     tracing::info!(
         queued_at_start = total,
@@ -1441,7 +1441,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
+                    end_hold();
                     if drawn {
                         tracing::info!(
                             made,
@@ -1484,7 +1484,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
     }
 }
 
@@ -1697,14 +1697,26 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
     false
 }
 
-fn next() -> Arc<Pending> {
+/// A worker checks its hold role while holding the queue lock. The hold
+/// transition takes the same lock before waking sleepers, so an extra worker
+/// cannot miss the transition and claim one more in-game pipeline.
+fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if hold_role.is_some_and(|(index, steady)| leaves(index, steady, startup_active())) {
+            return None;
+        }
         if let Some(p) = queue.pop() {
-            return p;
+            return Some(p);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+fn end_hold() {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLD.store(false, Ordering::Relaxed);
+    AVAILABLE.notify_all();
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1912,14 +1924,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         WORKER_SLOT.set(slot);
         let mut raised: Option<bool> = None;
         loop {
-            if let Some((index, steady)) = hold_role
-                && leaves(index, steady, startup_active())
-            {
+            let asked = Instant::now();
+            let Some(pending) = next(hold_role) else {
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
-            }
-            let asked = Instant::now();
-            let pending = next();
+            };
             let raise = raised_now(startup_active(), raise_in_hold());
             if raised != Some(raise) {
                 raised = Some(raise);
@@ -2924,5 +2933,20 @@ mod available_ram_worker_tests {
             assert!(fitted.0 <= 4);
             assert!(fitted.1 <= 8);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod worker_hold_role_tests {
+    use super::leaves;
+
+    #[test]
+    fn only_workers_past_the_steady_count_leave_after_the_hold() {
+        assert!(!leaves(0, 2, false));
+        assert!(!leaves(1, 2, false));
+        assert!(leaves(2, 2, false));
+        assert!(leaves(7, 2, false));
+        assert!(!leaves(7, 2, true));
     }
 }
