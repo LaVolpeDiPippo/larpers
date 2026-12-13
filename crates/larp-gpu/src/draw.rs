@@ -9,6 +9,7 @@
 //! title sets it.
 
 use std::sync::Mutex;
+use std::collections::hash_map::Entry as HashEntry;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -1676,6 +1677,108 @@ impl<T> Picked<T> {
     }
 }
 
+/// Compact ordered slots for a watched memory range. Most ranges are
+/// watched by only a handful of descriptor slots, so keep up to seven IDs
+/// inline; use a vector for moderate sharing and a tree only for large sets.
+enum WatchSlots {
+    Inline { slots: [u32; 7], len: u8 },
+    Shared(Vec<u32>),
+    Tree(std::collections::BTreeSet<u32>),
+}
+
+impl WatchSlots {
+    fn new(slot: u32) -> Self {
+        Self::Inline { slots: [slot; 7], len: 1 }
+    }
+
+    fn insert(&mut self, slot: u32) {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                let i = if n != 0 && slot > slots[n - 1] {
+                    n
+                } else {
+                    let Err(i) = slots[..n].binary_search(&slot) else { return };
+                    i
+                };
+                if n < slots.len() {
+                    slots.copy_within(i..n, i + 1);
+                    slots[i] = slot;
+                    *len += 1;
+                } else {
+                    let mut shared = Vec::with_capacity(8);
+                    shared.extend_from_slice(slots);
+                    shared.insert(i, slot);
+                    *self = Self::Shared(shared);
+                }
+            }
+            Self::Shared(slots) => {
+                if slots.len() < 64 && slot > *slots.last().unwrap() {
+                    slots.push(slot);
+                    return;
+                }
+                let Err(i) = slots.binary_search(&slot) else { return };
+                if slots.len() < 64 {
+                    slots.insert(i, slot);
+                } else {
+                    let mut tree: std::collections::BTreeSet<_> =
+                        std::mem::take(slots).into_iter().collect();
+                    tree.insert(slot);
+                    *self = Self::Tree(tree);
+                }
+            }
+            Self::Tree(tree) => {
+                tree.insert(slot);
+            }
+        }
+    }
+
+    /// Returns true when the watch has lost its last slot.
+    fn remove(&mut self, slot: u32) -> bool {
+        match self {
+            Self::Inline { slots, len } => {
+                let n = usize::from(*len);
+                if let Ok(i) = slots[..n].binary_search(&slot) {
+                    slots.copy_within(i + 1..n, i);
+                    *len -= 1;
+                }
+                *len == 0
+            }
+            Self::Shared(slots) => {
+                if slots.first() == Some(&slot) {
+                    slots.remove(0);
+                } else if let Ok(i) = slots.binary_search(&slot) {
+                    slots.remove(i);
+                }
+                if slots.len() == 1 {
+                    *self = Self::new(slots[0]);
+                }
+                slots.is_empty()
+            }
+            Self::Tree(tree) => {
+                tree.remove(&slot);
+                if tree.len() == 1 {
+                    *self = Self::new(*tree.first().unwrap());
+                    return false;
+                }
+                tree.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    fn append_to(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Inline { slots, len } => out.extend_from_slice(&slots[..usize::from(*len)]),
+            Self::Shared(slots) => out.extend_from_slice(slots),
+            Self::Tree(tree) => {
+                out.reserve(tree.len());
+                tree.iter().for_each(|&slot| out.push(slot));
+            }
+        }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1687,7 +1790,7 @@ struct Picks<T = crate::shadow::Shadow> {
     cursor: u32,
     slots: crate::host::FastMap<u32, Picked<T>>,
     by_entry: std::collections::BTreeSet<(u32, u32)>,
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), WatchSlots>,
     spans: crate::host::FastMap<usize, Span<T>>,
     views: u32,
     /// Cached immutable spans; invalidated immediately when their membership
@@ -1785,11 +1888,10 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-            }
+        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
+            && watch.get_mut().remove(slot)
+        {
+            watch.remove();
         }
         Some(was)
     }
@@ -1827,7 +1929,12 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        match self.by_watch.entry(picked.watch) {
+            HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
+            HashEntry::Vacant(watch) => {
+                watch.insert(WatchSlots::new(slot));
+            }
+        }
         self.slots.insert(slot, picked);
     }
 
@@ -3734,7 +3841,7 @@ impl State {
                     let changes = joined(changes);
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                            at.append_to(&mut slots);
                         }
                     }
                 }
@@ -7662,5 +7769,47 @@ mod picks_tests {
         assert!(admit_heap_pass_frame(&gate, u64::MAX));
         assert!(!admit_heap_pass_frame(&gate, u64::MAX - 1));
         assert!(!admit_heap_pass_frame(&gate, u64::MAX));
+    }
+}
+
+
+#[cfg(test)]
+mod watch_slots_tests {
+    use super::WatchSlots;
+
+    #[test]
+    fn watch_slots_promote_and_demote_without_losing_order_or_duplicates() {
+        let mut slots = WatchSlots::new(u32::MAX);
+        let mut expected = std::collections::BTreeSet::from([u32::MAX]);
+        let mut out = Vec::new();
+
+        for i in 0..80 {
+            let slot = i * 37 % 80;
+            slots.insert(slot);
+            slots.insert(slot);
+            expected.insert(slot);
+            out.clear();
+            slots.append_to(&mut out);
+            assert!(out.iter().copied().eq(expected.iter().copied()));
+            match expected.len() {
+                ..=7 => assert!(matches!(slots, WatchSlots::Inline { .. })),
+                8..=64 => assert!(matches!(slots, WatchSlots::Shared(_))),
+                _ => assert!(matches!(slots, WatchSlots::Tree(_))),
+            }
+        }
+
+        for slot in 0..80 {
+            assert!(!slots.remove(slot));
+            assert!(!slots.remove(slot));
+            expected.remove(&slot);
+            out.clear();
+            slots.append_to(&mut out);
+            assert!(out.iter().copied().eq(expected.iter().copied()));
+        }
+        assert!(matches!(slots, WatchSlots::Inline { .. }));
+        assert!(slots.remove(u32::MAX));
+        out.clear();
+        slots.append_to(&mut out);
+        assert!(out.is_empty());
     }
 }
