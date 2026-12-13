@@ -701,3 +701,34 @@ pub(crate) fn counts() -> [u64; 5] {
         COUNT[3].load(Ordering::Relaxed),
     ]
 }
+
+#[cfg(test)]
+mod upload_growth_tests {
+    use super::{Kind, take_or_grow};
+
+    #[test]
+    fn upload_growth_does_not_gate_other_heap_kinds_or_uncoordinated_requests() {
+        let result = take_or_grow(Kind::Upload, true, || None, || {
+            // Simulate a driver callback while the upload heap is being created.
+            assert_eq!(take_or_grow(Kind::Upload, true, || None, || Some(0)), None);
+            assert_eq!(take_or_grow(Kind::Upload, false, || None, || Some(1)), Some(1));
+            for kind in [Kind::ReadBack, Kind::Card, Kind::Shared, Kind::CardTilesFixed] {
+                assert_eq!(take_or_grow(kind, true, || None, || Some(2)), Some(2));
+            }
+            Some(3)
+        });
+        assert_eq!(result, Some(3));
+    }
+
+    #[test]
+    fn an_existing_upload_piece_does_not_wait_for_the_growth_gate() {
+        let result = take_or_grow(Kind::Upload, true, || Some(Some(17)), || panic!("existing piece should win"));
+        assert_eq!(result, Some(17));
+    }
+
+    #[test]
+    fn a_refused_upload_pool_does_not_attempt_a_second_growth() {
+        let result = take_or_grow(Kind::Upload, true, || Some(None), || panic!("refused pool must not grow"));
+        assert_eq!(result, None::<usize>);
+    }
+}
