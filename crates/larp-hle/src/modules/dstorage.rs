@@ -244,9 +244,24 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Conservative staging floor from installed physical RAM. It raises the
+/// console's 32 MiB request only on PCs with room for concurrent decode work.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 64 << 20,
+    }
+}
+
+fn effective_staging(requested: u64, ram_gib: Option<u64>, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or_else(|| requested.max(staging_floor(ram_gib)))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = effective_staging(u64::from(size), total_ram_gib(), staging_override());
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -592,7 +607,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: effective_staging(STAGING, total_ram_gib(), staging_override()),
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -1545,6 +1560,29 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod staging_budget_tests {
+    use super::{STAGING, effective_staging, staging_floor};
+
+    #[test]
+    fn staging_floor_scales_without_forcing_large_pools_on_small_systems() {
+        assert_eq!(staging_floor(Some(8)), STAGING);
+        assert_eq!(staging_floor(Some(13)), STAGING);
+        assert_eq!(staging_floor(Some(14)), 64 << 20);
+        assert_eq!(staging_floor(Some(19)), 64 << 20);
+        assert_eq!(staging_floor(Some(20)), 128 << 20);
+        assert_eq!(staging_floor(None), 64 << 20);
+    }
+
+    #[test]
+    fn explicit_staging_override_wins_over_the_adaptive_floor() {
+        assert_eq!(effective_staging(STAGING, Some(32), Some(48 << 20)), 48 << 20);
+        assert_eq!(effective_staging(STAGING, Some(8), None), STAGING);
+        assert_eq!(effective_staging(96 << 20, Some(8), None), 96 << 20);
+        assert_eq!(effective_staging(STAGING, Some(32), None), 128 << 20);
     }
 }
 
