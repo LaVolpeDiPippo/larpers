@@ -1655,17 +1655,28 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    thread_local! {
+        // Reuse the drained queue's allocation on this submit thread.
+        static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut queued = SPARE.take();
+    let buffer = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        std::mem::swap(&mut queued, &mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = &feed.heap else {
+            // Keep the queued work in the feed if there is no destination heap.
+            std::mem::swap(&mut queued, &mut feed.queued);
+            SPARE.set(queued);
+            return;
+        };
+        heap.shadow.buffer.clone()
     };
     if queued.is_empty() {
+        SPARE.set(queued);
         return;
     }
     if crate::cardzones::times() {
@@ -1687,13 +1698,15 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         })
         .collect();
     host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    SPARE.set(queued);
 }
 
 
