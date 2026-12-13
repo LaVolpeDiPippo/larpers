@@ -107,8 +107,19 @@ impl<H: Clone> Slabs<H> {
 }
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
 
+/// Whether small owned-copy heap placement is enabled (`LARP_COPY_SLAB`, default on).
+/// Keep the opt-out available for driver A/B checks without changing the default path.
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
+}
+
 /// A fresh, never-previously-used range for a small owned buffer copy.
+/// `None` lets the caller use a committed resource instead.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !enabled() {
+        return None;
+    }
     SLABS.lock().unwrap_or_else(|e| e.into_inner()).place(size, make)
 }
 
