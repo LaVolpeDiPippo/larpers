@@ -2046,16 +2046,19 @@ fn in_structure_memory(address: u64) -> bool {
 fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        match std::env::var("LARP_DROP_UNBUILT_RT")
-            .ok()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("1" | "on" | "true") => true,
-            Some("0" | "off" | "false") => false,
-            _ => larp_shader::emit::host_is_amd(),
-        }
+        drop_unbuilt_for(
+            larp_shader::emit::host_is_amd(),
+            std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
+        )
     })
+}
+
+fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true") => true,
+        Some("0" | "off" | "false") => false,
+        _ => amd,
+    }
 }
 
 fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
@@ -2074,21 +2077,15 @@ fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
 
 #[cfg(test)]
 mod drop_unbuilt_tests {
-    fn enabled(amd: bool, asked: Option<&str>) -> bool {
-        match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("1" | "on" | "true") => true,
-            Some("0" | "off" | "false") => false,
-            _ => amd,
-        }
-    }
+    use super::drop_unbuilt_for;
 
     #[test]
     fn guard_defaults_to_radeon_and_respects_override() {
-        assert!(enabled(true, None));
-        assert!(!enabled(false, None));
-        assert!(enabled(false, Some(" 1 ")));
-        assert!(!enabled(true, Some(" OFF ")));
-        assert!(!enabled(false, Some("invalid")));
+        assert!(drop_unbuilt_for(true, None));
+        assert!(!drop_unbuilt_for(false, None));
+        assert!(drop_unbuilt_for(false, Some(" 1 ")));
+        assert!(!drop_unbuilt_for(true, Some(" OFF ")));
+        assert!(!drop_unbuilt_for(false, Some("invalid")));
     }
 }
 
