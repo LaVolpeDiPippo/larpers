@@ -49,4 +49,7 @@
 // These programs also read group memory from lanes outside the active EXEC mask.
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide):
+    // LDS[0] is read by lanes outside the narrowed EXEC mask.
+    0xeb9a057a81d18c42, // CS_TraceShadowRays_ScreenSpaceOnlyFullRes
 ]
