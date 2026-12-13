@@ -1132,28 +1132,83 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Number of texture detilers. Keep this modest on 6-core CPUs: the title's
+/// recording and render threads still need headroom during streaming bursts.
+fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
+    if let Some(n) = raw.and_then(|value| value.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 8);
+    }
+    if logical >= 16 {
+        4
+    } else if logical >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A texture's updates always go to the same worker, keeping detile/upload
+/// order for one handle while different textures can be processed in parallel.
+fn texevent_shard_for(address: u64, shards: usize) -> usize {
+    if shards <= 1 {
+        return 0;
+    }
+    (((address >> 12) ^ (address >> 24)) as usize) % shards
+}
+
+/// Hands `late` to the per-texture worker pool, started on first use.
+/// Without a worker the drain reads its bytes synchronously as before.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+    struct Shard {
+        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
+        more: std::sync::Condvar,
+    }
+    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
+    let shards = POOL.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
+        let count = texevent_threads_for(logical, raw.as_deref());
+        let mut shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let shard = Arc::new(Shard {
+                queue: Mutex::new(std::collections::VecDeque::new()),
+                more: std::sync::Condvar::new(),
+            });
+            let worker = shard.clone();
+            let work = move || {
+                crate::host::frame_thread();
+                loop {
+                    let next = {
+                        let mut queue = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = queue.pop_front() {
+                                break item;
+                            }
+                            queue = worker.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&next, false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
+                Ok(_) => shards.push(shard),
+                Err(error) if shards.is_empty() => {
+                    tracing::warn!(error = %error, "texture events: no detile worker; drains will read texture bytes synchronously");
+                    return Vec::new();
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, workers = shards.len(), "texture events: partial detile worker pool started");
+                    break;
+                }
             }
         }
+        tracing::info!(workers = shards.len(), logical, "texture events: per-texture detile workers started");
+        shards
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if !shards.is_empty() {
+        let shard = &shards[texevent_shard_for(late.address, shards.len())];
+        shard.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
+        shard.more.notify_one();
     }
 }
 
@@ -5384,6 +5439,33 @@ mod precreate_tests {
     }
 }
 
+
+#[cfg(test)]
+mod texevent_worker_tests {
+    use super::{texevent_shard_for, texevent_threads_for};
+
+    #[test]
+    fn worker_count_scales_conservatively_for_six_core_cpus() {
+        assert_eq!(texevent_threads_for(2, None), 1);
+        assert_eq!(texevent_threads_for(4, None), 2);
+        assert_eq!(texevent_threads_for(8, None), 2);
+        assert_eq!(texevent_threads_for(12, None), 2);
+        assert_eq!(texevent_threads_for(16, None), 4);
+        assert_eq!(texevent_threads_for(16, Some("1")), 1);
+        assert_eq!(texevent_threads_for(16, Some("4")), 4);
+        assert_eq!(texevent_threads_for(16, Some("99")), 8);
+        assert_eq!(texevent_threads_for(16, Some("0")), 1);
+    }
+
+    #[test]
+    fn one_texture_always_uses_the_same_fifo_shard() {
+        let handle = 0x1234_5000;
+        let shard = texevent_shard_for(handle, 2);
+        assert_eq!(texevent_shard_for(handle, 2), shard);
+        assert_eq!(texevent_shard_for(handle, 1), 0);
+        assert!(shard < 2);
+    }
+}
 
 #[cfg(test)]
 mod upload_arena_tests {
