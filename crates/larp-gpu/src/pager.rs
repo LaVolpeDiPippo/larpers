@@ -660,7 +660,7 @@ impl State {
             refuse(REFUSED_ROOM, u64::from(n) * SLOT as u64);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        t.set_used(after_page);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
