@@ -1611,7 +1611,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         return Got::Other(view);
     }
     let (kept, mip_stamp) = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
-        Ok(kept) => kept,
+        Ok(pair) => pair,
         Err(got) => return got,
     };
     let mut flags = 0;
@@ -1691,7 +1691,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return Got::Gone;
     };
     let (kept, mip_stamp) = match make_kept(view, words) {
-        Ok(kept) => kept,
+        Ok(pair) => pair,
         Err(got) => return got,
     };
     let mut flags = 0;
