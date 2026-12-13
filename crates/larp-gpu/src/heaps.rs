@@ -187,6 +187,8 @@ fn needs_room(pool: &Pool) -> bool {
 }
 
 static GROWTH: [Mutex<()>; KINDS] = [const { Mutex::new(()) }; KINDS];
+static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
+const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 2;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -199,7 +201,7 @@ fn request_upload_growth(device: &ID3D12Device) {
         let device = device.clone();
         let work = move || {
             while rx.recv().is_ok() {
-                let _growth = GROWTH[Kind::Upload as usize].lock().unwrap_or_else(|e| e.into_inner());
+                let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
                 if needs_room(&pools()[Kind::Upload as usize]) {
                     let _ = grow(&device, Kind::Upload, 0);
                 }
@@ -285,8 +287,9 @@ fn retire_uploads(heaps: Vec<Heap>) {
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     second();
     let one = crate::perf_flags::heap_grow_one();
-    let mut growth = None;
-    loop {
+    // Only an outer None is a miss. Some(None) preserves the pool's OOM
+    // backoff/refusal without trying to grow or waiting on another caller.
+    let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool.heaps.iter().enumerate().filter_map(|(i, heap)| {
@@ -305,27 +308,41 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             heap.empty_since = None;
             let result = (heap.heap.clone(), i, at);
             let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
-            drop(pools);
-            if ahead {
-                request_upload_growth(device);
-            }
-            return Some(result);
+            return Some(Some((result, ahead)));
         }
-        if pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms()) {
-            return None;
-        }
-        if !one || growth.is_some() {
-            break;
-        }
-        drop(pools);
-        growth = Some(GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner()));
-    }
-    let made = grow(device, kind, len)?;
-    drop(growth);
-    if one && kind == Kind::Upload && len >= MOST / 2 && kind.heap_size().saturating_sub(len) < 2 * MOST {
+        (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
+    };
+    let make = || {
+        let made = grow(device, kind, len)?;
+        let ahead = one && kind == Kind::Upload && len >= MOST / 2
+            && kind.heap_size().saturating_sub(len) < 2 * MOST;
+        Some((made, ahead))
+    };
+    let (piece, ahead) = take_or_grow(kind, one, available, make)?;
+    if ahead {
         request_upload_growth(device);
     }
-    Some(made)
+    Some(piece)
+}
+
+/// Serialize only upload-heap growth. Other heap kinds keep their existing
+/// per-kind lock and backoff behavior.
+fn take_or_grow<T>(
+    kind: Kind,
+    one: bool,
+    available: impl Fn() -> Option<Option<T>>,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !one {
+        available().unwrap_or_else(make)
+    } else if kind == Kind::Upload {
+        UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, available, make)
+    } else {
+        available().unwrap_or_else(|| {
+            let _growth = GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+            available().unwrap_or_else(make)
+        })
+    }
 }
 
 /// A zero-length growth installs a spare and never changes the pool's
