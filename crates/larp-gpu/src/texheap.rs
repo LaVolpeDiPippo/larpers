@@ -80,7 +80,7 @@ fn allocator_flags() -> u32 {
 
 /// Default size of a heap in the texture pools. The allocator can choose
 /// smaller or larger blocks once, from the card's budget and remaining headroom.
-pub(crate) pub(crate) const BLOCK: u64 = 64 << 20;
+pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
