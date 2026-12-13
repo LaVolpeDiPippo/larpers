@@ -2976,33 +2976,6 @@ fn distinct_handles(handles: &mut Vec<u64>) {
     handles.retain(|&handle| seen.insert(handle));
 }
 
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
-    let made = with_registry(|r| {
-        let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
-        let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
-        let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
-        if waiting.is_empty() {
-            r.waiting.remove(&handle);
-        }
-        let Some(entry) = ahead.pop() else { return false };
-        add(HANDLE_PASSED, ahead.len() as u64);
-        for e in ahead {
-            e.hosted.leave();
-        }
-        // (The handle's entry leaves only at its release, which takes
-        // those waiting with it.)
-        let Some(shown) = r.entries.get_mut(&handle) else {
-            entry.hosted.leave();
-            return false;
-        };
-        std::mem::replace(shown, entry).hosted.leave();
-        add(HANDLE_SENT, 1);
-        true
-    });
-    if made {
-        told(handle);
-    }
-}
 
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
