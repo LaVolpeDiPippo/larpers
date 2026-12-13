@@ -121,6 +121,33 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .clone()
 }
 
+/// Like `shader_hashed`, but takes ownership of a catalog record so replay
+/// can move its bytes into the shared shader table instead of retaining a
+/// second full catalog copy during pipeline warm-up.
+pub(crate) fn shader_hashed_owned(stage: &'static str, bytes: Vec<u8>, full: blake3::Hash) -> Arc<Shader> {
+    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let table = shaders.get_or_insert_with(HashMap::new);
+    if let Some(shader) = table.get(full.as_bytes()) {
+        return Arc::clone(shader);
+    }
+
+    let cull = crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes);
+    let len = bytes.len() as u64;
+    let container: Arc<[u8]> = Arc::from(bytes);
+    let shader = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        cull,
+        container,
+        translated: OnceLock::new(),
+        quad: OnceLock::new(),
+    });
+    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    table.insert(*full.as_bytes(), shader.clone());
+    shader
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
