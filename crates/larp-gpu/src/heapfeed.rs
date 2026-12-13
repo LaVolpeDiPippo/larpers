@@ -1710,7 +1710,8 @@ mod outside_scratch_tests {
         assert_eq!(scratch.capacity(), capacity);
 
         outside_into(120, 230, &skip, &mut scratch);
-        assert!(scratch.is_empty());
+        // [150, 200) remains uncovered between the two excluded ranges.
+        assert_eq!(scratch, [(150, 200)]);
         assert_eq!(scratch.capacity(), capacity);
     }
 
