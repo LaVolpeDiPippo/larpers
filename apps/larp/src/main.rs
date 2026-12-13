@@ -31,6 +31,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 /// Separate Rust worker allocations from the Windows process heap.
 /// The title's CRT allocator, VirtualAlloc and the D3D12 driver are unchanged.
+/// Diagnostics builds use larp_gpu's Counting allocator instead.
+#[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
