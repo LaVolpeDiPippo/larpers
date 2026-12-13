@@ -599,11 +599,74 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     OK
 }
 
+/// Why a frame-generation context must not be sent to the runtime:
+/// empty dimensions, inputs larger than the pictures, or an unknown format.
+fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String> {
+    let [w, h] = size;
+    let [rw, rh] = render;
+    if w == 0 || h == 0 || rw == 0 || rh == 0 {
+        return Some(format!("a size of nothing (pictures {w}x{h}, inputs {rw}x{rh})"));
+    }
+    if rw > w || rh > h {
+        return Some(format!("inputs of {rw}x{rh}, larger than the pictures of {w}x{h}"));
+    }
+    if format == 0 {
+        return Some("a picture format the runtime has no name for".to_owned());
+    }
+    None
+}
+
+/// Why a frame does not fit the context that was created for it. In
+/// particular, depth and motion-vector resources must cover every input
+/// pixel that the runtime will read.
+fn unfit_frame(
+    size: [u32; 2],
+    max_render: [u32; 2],
+    frame: [u32; 2],
+    render: [u32; 2],
+    depth: [u32; 2],
+    vectors: [u32; 2],
+    picture: [u32; 2],
+    output: [u32; 2],
+) -> Option<String> {
+    let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
+    let text = |dimensions: [u32; 2]| format!("{}x{}", dimensions[0], dimensions[1]);
+    if frame != size || picture != size || output != size {
+        return Some(format!(
+            "pictures of {} (ours {} and {}) given to a context made for {}",
+            text(frame), text(picture), text(output), text(size)
+        ));
+    }
+    if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
+        return Some(format!(
+            "inputs of {} given to a context made for {} at most",
+            text(render), text(max_render)
+        ));
+    }
+    if !fits(render, depth) || !fits(render, vectors) {
+        return Some(format!(
+            "inputs of {} in a depth texture of {} and a motion vector texture of {}",
+            text(render), text(depth), text(vectors)
+        ));
+    }
+    None
+}
+
+/// The width and height of a live D3D12 texture.
+fn dims(texture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: the frame owns live resource references for the whole call.
+    let desc = unsafe { texture.GetDesc() };
+    [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height]
+}
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     /// The runtime that made it.
     library: ffx::Library,
     handle: ffx::Context,
+    /// The display size and maximum input size this context was created for.
+    size: [u32; 2],
+    max_render: [u32; 2],
     /// The swap chain this context enabled AMD's callbacks on (0: none).
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
@@ -726,6 +789,12 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
+        if ffx::device_removed() {
+            return Err("the host device is removed".to_owned());
+        }
+        if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
+            return Err(format!("the context is not asked for: {why}"));
+        }
         // AMD documents async compute as an opt-in pair: the context must
         // advertise support and each frame's Configure must allow it. Keep
         // it to the verified RDNA4 proxy path; other cards and the direct
@@ -802,6 +871,8 @@ impl Context {
         Ok(Context {
             library,
             handle,
+            size,
+            max_render: render,
             configured_onto: AtomicUsize::new(0),
             next: AtomicU64::new(0),
             async_workloads: async_enabled,
@@ -851,6 +922,21 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        if ffx::device_removed() {
+            return Err("the host device is removed".to_owned());
+        }
+        if let Some(why) = unfit_frame(
+            self.size,
+            self.max_render,
+            f.size,
+            f.render,
+            dims(f.depth),
+            dims(f.vectors),
+            dims(f.picture),
+            dims(f.output),
+        ) {
+            return Err(format!("the frame is not given to the context: {why}"));
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -946,5 +1032,36 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod frame_validation_tests {
+    use super::{unfit_context, unfit_frame};
+
+    #[test]
+    fn contexts_reject_empty_oversized_or_unknown_inputs() {
+        assert_eq!(unfit_context([2560, 1440], [1712, 960], 10), None);
+        assert_eq!(unfit_context([2560, 1440], [2560, 1440], 10), None);
+        assert!(unfit_context([0, 1440], [1712, 960], 10).is_some());
+        assert!(unfit_context([2560, 1440], [1712, 0], 10).is_some());
+        assert!(unfit_context([1712, 960], [2560, 1440], 10).is_some());
+        assert!(unfit_context([2560, 1440], [1712, 960], 0).is_some());
+    }
+
+    #[test]
+    fn frames_must_fit_the_context_and_backing_textures() {
+        let (size, render) = ([2560, 1440], [1712, 960]);
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
     }
 }
