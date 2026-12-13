@@ -900,3 +900,117 @@ pub(crate) fn report(frames: f64) {
     crate::streamed::report(frames);
     crate::wcheap::report(frames);
 }
+
+
+#[cfg(test)]
+mod refresh_optimization_tests {
+    use super::*;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn missing(parts: &[(usize, usize)], from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for_each_missing(parts, from, to, |a, b| out.push((a, b)));
+        out
+    }
+
+    #[test]
+    fn allocation_free_missing_ranges_cover_boundaries_and_gaps() {
+        assert_eq!(missing(&[], 10, 10), Vec::<(usize, usize)>::new());
+        assert_eq!(missing(&[], 20, 10), Vec::<(usize, usize)>::new());
+        assert_eq!(missing(&[], 10, 50), vec![(10, 50)]);
+        assert_eq!(missing(&[(10, 50)], 10, 50), Vec::<(usize, usize)>::new());
+        assert_eq!(missing(&[(0, 100)], 10, 50), Vec::<(usize, usize)>::new());
+        assert_eq!(missing(&[(0, 20)], 10, 50), vec![(20, 50)]);
+        assert_eq!(missing(&[(30, 60)], 10, 50), vec![(10, 30)]);
+        assert_eq!(missing(&[(20, 40)], 10, 50), vec![(10, 20), (40, 50)]);
+        assert_eq!(
+            missing(&[(0, 5), (15, 25), (35, 45), (60, 70)], 10, 50),
+            vec![(10, 15), (25, 35), (45, 50)]
+        );
+    }
+
+    #[test]
+    fn interval_merge_keeps_sorted_disjoint_coalesced_ranges() {
+        let mut parts = Vec::new();
+        merge_interval(&mut parts, 0x300, 0x400);
+        merge_interval(&mut parts, 0x100, 0x200);
+        merge_interval(&mut parts, 0x200, 0x280);
+        merge_interval(&mut parts, 0x280, 0x300);
+        merge_interval(&mut parts, 0x800, 0x900);
+        merge_interval(&mut parts, 0x850, 0xA00);
+        assert_eq!(parts, vec![(0x100, 0x400), (0x800, 0xA00)]);
+    }
+
+    #[test]
+    fn refresh_batches_marks_and_evicts_only_stale_entries_inside_window() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x7_8000_0000usize;
+        let end_of_test = base + 0x20_000;
+        end(base, end_of_test, Ended::Released);
+
+        make(Class::WcHeap, base + 0x1000, base + 0x3000, base, "refresh optimization test");
+        make(Class::WcHeap, base + 0x5000, base + 0x7000, base, "refresh optimization test");
+
+        let held = Held::default();
+        let mut copied_ranges = Vec::new();
+        let (plain, copied) = refresh(&held, base, base + 0x8000, Path::Refresh, |a, b| {
+            copied_ranges.push((a, b));
+            b - a
+        }).expect("two final ranges intersect the request");
+        assert_eq!(
+            plain,
+            vec![
+                (base, base + 0x1000),
+                (base + 0x3000, base + 0x5000),
+                (base + 0x7000, base + 0x8000),
+            ]
+        );
+        assert_eq!(
+            copied_ranges,
+            vec![(base + 0x1000, base + 0x3000), (base + 0x5000, base + 0x7000)]
+        );
+        assert_eq!(copied, 0x4000);
+
+        // A warm one-range refresh must not copy the already held bytes again.
+        let (plain_warm, copied_warm) = refresh(
+            &held,
+            base + 0x1000,
+            base + 0x3000,
+            Path::Refresh,
+            |_, _| panic!("a warm final range must not be copied twice"),
+        ).expect("the final range still exists");
+        assert!(plain_warm.is_empty());
+        assert_eq!(copied_warm, 0);
+
+        // A stale entry outside the next requested window must be preserved.
+        held.lock().insert(base + 0x1_0000, (u64::MAX, vec![(base + 0x1_0000, base + 0x1_0100)]));
+
+        // End the first range while the second remains final. The next refresh
+        // drops only the stale first entry and leaves the unrelated entry alone.
+        end(base + 0x1000, base + 0x3000, Ended::Released);
+        let (plain_after_end, copied_after_end) = refresh(
+            &held,
+            base,
+            base + 0x8000,
+            Path::Refresh,
+            |_, _| panic!("the remaining final range is already held"),
+        ).expect("the second final range still intersects the request");
+        assert_eq!(copied_after_end, 0);
+        assert_eq!(
+            plain_after_end,
+            vec![
+                (base, base + 0x5000),
+                (base + 0x7000, base + 0x8000),
+            ]
+        );
+        {
+            let map = held.lock();
+            assert!(!map.contains_key(&(base + 0x1000)), "ended entry inside the window must be evicted");
+            assert!(map.contains_key(&(base + 0x5000)), "live entry must remain held");
+            assert!(map.contains_key(&(base + 0x1_0000)), "entry outside the window must remain untouched");
+        }
+
+        end(base, end_of_test, Ended::Released);
+    }
+}
