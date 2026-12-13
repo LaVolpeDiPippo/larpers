@@ -430,7 +430,10 @@ pub(crate) fn decode_settings(bytes: &[u8]) -> String {
         [0xFE, 0xFF, rest @ ..] => decode_utf16(rest, u16::from_be_bytes),
         _ => String::from_utf8_lossy(bytes).into_owned(),
     };
-    text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned()
+    text.strip_prefix('\u{FEFF}')
+        .unwrap_or(&text)
+        .trim_end_matches('\0')
+        .to_owned()
 }
 
 fn read_text(path: &Path) -> std::io::Result<String> {
@@ -1138,7 +1141,7 @@ mod settings_text_tests {
 
     #[test]
     fn reads_ansi_comment_bytes_but_does_not_use_a_corrupted_path() {
-        let text = decode_settings(b"; r\\xE9glages\npipeline_cache_dir = D:\\cache\n");
+        let text = decode_settings(b"; r\xe9glages\npipeline_cache_dir = D:\\cache\n");
         assert!(text.contains("U+FFFD") || text.contains('\u{FFFD}'));
         assert_eq!(layer_value_in("pipeline_cache_dir = D:\\cache\n", "pipeline_cache_dir").as_deref(), Some(r"D:\cache"));
         assert_eq!(
