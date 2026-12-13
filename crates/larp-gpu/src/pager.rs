@@ -816,7 +816,7 @@ unsafe fn alloc_map_locked(t: &Locked<'_>, st: &mut State, map: *mut u8) -> bool
     for (i, &bytes) in sizes.iter().enumerate() {
         let gpu = i >= virtuals;
         let at = if bytes < BIG {
-            st.slots(&t, slots_for(bytes), gpu)
+            st.slots(t, slots_for(bytes), gpu)
         } else {
             st.block(round64k(bytes), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
@@ -833,7 +833,7 @@ unsafe fn alloc_map_locked(t: &Locked<'_>, st: &mut State, map: *mut u8) -> bool
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if bytes < BIG {
-                st.unslot(&t, at, slots_for(bytes), "a refused map's hand-out back");
+                st.unslot(t, at, slots_for(bytes), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
                 let _ = st.unblock(at, round64k(bytes), kind, "a refused map's hand-out back");
@@ -903,7 +903,7 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            st.unslot(t, at, slots_for(size), "a map's small chunk");
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
