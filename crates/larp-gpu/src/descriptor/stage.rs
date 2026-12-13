@@ -2724,3 +2724,28 @@ mod burst_log_tests {
         let _ = (&CHANGES, &MET_LOOK);
     }
 }
+
+
+#[cfg(test)]
+mod mip_range_invalidation_tests {
+    use super::Ranged;
+
+    #[test]
+    fn mip_changes_visit_only_the_exact_handle_ranges() {
+        let first = (1u64 << 62) | 0x1000;
+        let second = (1u64 << 62) | 0x3400;
+        let unrelated = (1u64 << 62) | 0x8800;
+        let mut index: Ranged<u64, u32> = Ranged::default();
+        index.insert(11, 101, first, first + 1);
+        index.insert(12, 102, second, second + 1);
+        index.insert(13, 103, unrelated, unrelated + 1);
+
+        let mut visited = Vec::new();
+        let stats = index.meeting_mips(&[first, second], |id, value| visited.push((id, *value)));
+        visited.sort_unstable();
+
+        assert_eq!(visited, [(11, 101), (12, 102)]);
+        assert_eq!(stats.0, 2);
+        assert_eq!(stats.1, 2);
+    }
+}
