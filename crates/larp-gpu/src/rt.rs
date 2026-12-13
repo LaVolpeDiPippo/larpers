@@ -2047,7 +2047,7 @@ fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         drop_unbuilt_for(
-            larp_shader::emit::host_is_amd(),
+            larp_shader::emit::host_is_amd_now(),
             std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
         )
     })
