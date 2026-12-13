@@ -538,7 +538,7 @@ fn windows_path_key(path: &Path) -> String {
     key.push_str(prefix);
     let mut separator = false;
     for ch in rest.chars() {
-        if ch == '\\\\' {
+        if ch == '\\' {
             if !separator {
                 key.push(ch);
             }
