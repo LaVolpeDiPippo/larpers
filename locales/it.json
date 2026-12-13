@@ -101,7 +101,7 @@
     "look.start.prompts.label": "Icone dei pulsanti",
     "look.start.sensitivity.about": "Di quanto ruota la telecamera per il movimento del mouse (1 è il valore predefinito del layer).",
     "look.start.sensitivity.label": "Sensibilità del mouse",
-    "look.start.stream_budget.about": "La memoria in cui il gioco carica texture e geometria, al posto di quella della console: abbassala per una scheda con meno memoria.",
+    "look.start.stream_budget.about": "Obiettivo per i budget delle categorie texture e geometria. Abbassalo per una scheda con meno memoria; il pool totale resta disponibile per caricamenti necessari come mappa e telefono.",
     "look.start.stream_budget.label": "Budget di streaming",
     "look.start.stretch.about": "Riempie tutta la finestra con l'immagine invece di mantenerne le proporzioni con delle barre.",
     "look.start.stretch.label": "Adatta alla finestra",
