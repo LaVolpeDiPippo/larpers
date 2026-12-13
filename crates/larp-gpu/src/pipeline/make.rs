@@ -1725,6 +1725,36 @@ fn next() -> Arc<Pending> {
 /// count, of which those past the first leave when the hold ends.
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
 /// `low`, `medium`, `high`, `max` or a number.
+/// Free physical RAM budgeted to each concurrent pipeline compile.
+/// Translation and the D3D12 driver compiler can use several hundred MiB
+/// apiece while the game itself continues allocating memory.
+const PHYS_PER_WORKER: u64 = 3 << 29;
+
+/// Fit the normal worker pool to the RAM actually free at startup. Keep at
+/// least two workers for progress; an explicit worker setting bypasses this.
+fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, usize) {
+    let (steady, while_held) = counts;
+    let Some(available) = available else {
+        return counts;
+    };
+    let cap = usize::try_from(available / PHYS_PER_WORKER)
+        .unwrap_or(usize::MAX)
+        .max(2);
+    (steady.min(cap), while_held.min(cap))
+}
+
+/// Available physical RAM in bytes, or none when Windows cannot report it.
+fn available_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: dwLength is set to the exact structure size.
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 && memory.ullAvailPhys > 0)
+        .then_some(memory.ullAvailPhys)
+}
+
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -1759,6 +1789,19 @@ fn worker_count() -> (usize, usize) {
             logical,
             "host pipeline workers: AMD gameplay pool leaves CPU headroom; menu preload pool capped at 8 (amdxc64 compiler safety, larp #208; LARP_PRELOAD_THREADS wins)"
         );
+    }
+    if asked.is_none() {
+        let before = (workers, while_held);
+        (workers, while_held) = fit_to_free_ram(before, available_physical_ram());
+        if (before != (workers, while_held) {
+            tracing::info!(
+                before_steady = before.0,
+                before_held = before.1,
+                workers,
+                while_held,
+                "host pipeline workers: reduced to fit currently available physical RAM"
+            );
+        }
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
@@ -2852,5 +2895,32 @@ mod amd_worker_count_tests {
         assert_eq!(amd_gameplay_worker_cap(12), 6);
         assert_eq!(amd_gameplay_worker_cap(24), 8);
         assert_eq!(amd_gameplay_worker_cap(32), 8);
+    }
+}
+
+
+#[cfg(test)]
+mod available_ram_worker_tests {
+    use super::fit_to_free_ram;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn pipeline_workers_scale_to_free_physical_ram() {
+        assert_eq!(fit_to_free_ram((8, 12), None), (8, 12));
+        assert_eq!(fit_to_free_ram((8, 12), Some(24 * GIB)), (8, 12));
+        assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 8));
+        assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (4, 4));
+        assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (2, 2));
+        assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 2));
+    }
+
+    #[test]
+    fn free_ram_limit_never_increases_the_requested_worker_pool() {
+        for available in [0, GIB, 3 * GIB, 6 * GIB, 12 * GIB, 64 * GIB] {
+            let fitted = fit_to_free_ram((4, 8), Some(available));
+            assert!(fitted.0 <= 4);
+            assert!(fitted.1 <= 8);
+        }
     }
 }
