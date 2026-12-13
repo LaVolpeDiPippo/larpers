@@ -2086,10 +2086,21 @@ fn say_drained() {
     }
 }
 
-/// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
-/// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// Breakable-glass alpha prepass pixel shader that faults in `amdxc64` on
+/// RDNA 4 (RX 9000) and RDNA 2 (RX 6000). Known RDNA 3 (RX 7000) devices keep
+/// the prepass; other/unknown AMD devices use the conservative skip path.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// RDNA 3 devices on which the breakable-glass prepass is known to work.
+/// Keep the workaround off these cards to avoid losing the glass effect.
+fn glass_safe_device(device: u32) -> bool {
+    matches!(
+        device,
+        0x744C // Navi 31
+        | 0x747E // Navi 32
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
+    )
+}
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
@@ -2133,14 +2144,24 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether the selected AMD adapter is not in the known-safe RDNA 3 set.
+/// Unknown AMD devices stay conservative; non-AMD devices are unaffected.
+fn amd_glass_prepass_affected() -> bool {
+    static AFFECTED: OnceLock<bool> = OnceLock::new();
+    *AFFECTED.get_or_init(|| {
+        crate::host::host()
+            .and_then(|h| h.adapter_ids())
+            .is_some_and(|(vendor, device)| vendor == 0x1002 && !glass_safe_device(device))
+    })
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    amd_glass_prepass_affected()
+        && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 /// Mesh program at whose DispatchMesh AMD's RX 9000 driver can lose the
@@ -2217,9 +2238,9 @@ fn say_left_out() {
             }
         }
         let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if crate::host::host().is_some_and(|h| h.is_amd()) && !glass_kept {
+        if amd_glass_prepass_affected() && !glass_kept {
             out.push(format!(
-                "{AMD_GLASS_PREPASS} (AMD amdxc64 breakable-glass prepass workaround; LARP_AMD_GLASS_PREPASS=1 keeps it)"
+                "{AMD_GLASS_PREPASS} (AMD RDNA 2/4 or unknown-device amdxc64 breakable-glass workaround; LARP_AMD_GLASS_PREPASS=1 keeps it)"
             ));
         }
         if out.is_empty() {
@@ -2741,6 +2762,20 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_glass_prepass_defaults_to_known_rdna3_devices_only() {
+        for id in [0x73F0, 0x744C, 0x747E, 0x7480, 0x7483, 0x7499, 0x749F] {
+            assert!(glass_safe_device(id), "{id:#06x}");
+        }
+        // Unknown/other AMD devices, RDNA 2 and RDNA 4 stay on the safe skip path.
+        for id in [
+            0, 0x164E, 0x731F, 0x73A4, 0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF,
+            0x7408, 0x7424, 0x743F, 0x74A1, 0x74FF, 0x7550, 0x7590,
+        ] {
+            assert!(!glass_safe_device(id), "{id:#06x}");
+        }
+    }
 
     #[test]
     fn amd_rx9000_mesh_workaround_is_scoped_by_pci_id_and_overridable() {
