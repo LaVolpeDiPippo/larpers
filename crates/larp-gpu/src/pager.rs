@@ -145,7 +145,7 @@ static RESERVED: AtomicUsize = AtomicUsize::new(0);
 /// never a prebuilt structure's title address, nor an address the title would rebase as one
 /// of its windows'.
 pub(crate) fn meets_window(at: u64, len: u64) -> bool {
-    // Acquire pairs with the Release stores in \`open\` and \`clear_arena\`.
+    // Acquire pairs with the Release stores in `open` and `clear_arena`.
     let size = RESERVED.load(std::sync::atomic::Ordering::Acquire) as u64;
     let base = ARENA[0].load(Relaxed) as u64;
     let Some(end) = base.checked_add(size) else {
@@ -154,7 +154,7 @@ pub(crate) fn meets_window(at: u64, len: u64) -> bool {
     size != 0 && at < end && base < at.saturating_add(len.max(1))
 }
 
-/// Whether \`[at, at + len)\` lies in the committed-page arena.
+/// Whether `[at, at + len)` lies in the committed-page arena.
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     let size = ARENA[1].load(std::sync::atomic::Ordering::Acquire);
     let base = ARENA[0].load(Relaxed);
@@ -251,7 +251,7 @@ fn lower_budget() {
     );
 }
 
-/// Whole 64 KiB pages for a non-empty reservation that fits the allocator's \`u32\` page indices.
+/// Whole 64 KiB pages for a non-empty reservation that fits the allocator's `u32` page indices.
 fn arena_pages(len: usize) -> Option<u32> {
     let pages = u32::try_from(len / PAGE).ok()?;
     (pages > 0).then_some(pages)
@@ -266,7 +266,7 @@ fn clear_arena() {
     *state() = None;
 }
 
-/// The arena \`[base, base + len)\` was reserved (in place of \`xmem_pager_init\`):
+/// The arena `[base, base + len)` was reserved (in place of `xmem_pager_init`):
 /// hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
     let Some(pages) = base.checked_add(len).and_then(|_| arena_pages(len)) else {
@@ -296,7 +296,7 @@ pub fn open(base: usize, len: usize) {
     crate::rt::window_opened(base as u64, len as u64);
 }
 
-/// The arena of \`len\` bytes could not be reserved: the pager's windows stay unset.
+/// The arena of `len` bytes could not be reserved: the pager's windows stay unset.
 pub fn not_reserved(len: usize) {
     clear_arena();
     tracing::error!(
@@ -463,8 +463,8 @@ impl Buddy {
     }
 }
 
-/// The order of the block for \`bytes\`: the power of two of pages that holds
-/// them (\`MAX_ORDER + 1\` when the request exceeds the buddy allocator's limit).
+/// The order of the block for `bytes`: the power of two of pages that holds
+/// them (`MAX_ORDER + 1` when the request exceeds the buddy allocator's limit).
 fn order_for(bytes: u64) -> usize {
     let pages = bytes.div_ceil(PAGE as u64).max(1);
     pages
@@ -472,13 +472,13 @@ fn order_for(bytes: u64) -> usize {
         .map_or(MAX_ORDER + 1, |rounded| (rounded.trailing_zeros() as usize).min(MAX_ORDER + 1))
 }
 
-/// Rounds \`bytes\` up to 64 KiB, or returns \`None\` if that would overflow.
+/// Rounds `bytes` up to 64 KiB, or returns `None` if that would overflow.
 fn round64k_checked(bytes: u64) -> Option<u64> {
     bytes.checked_add(0xFFFF).map(|rounded| rounded & !0xFFFF)
 }
 
 /// Saturating fallback for diagnostics/refusal paths. Allocation paths should
-/// validate with \`round64k_checked\` before using the result.
+/// validate with `round64k_checked` before using the result.
 fn round64k(bytes: u64) -> u64 {
     round64k_checked(bytes).unwrap_or(!0xFFFF)
 }
@@ -526,15 +526,15 @@ impl State {
         self.base.saturating_add((page as usize).saturating_mul(PAGE))
     }
 
-    /// The arena page of \`address\`, if it lies in the arena and fits \`u32\`.
+    /// The arena page of `address`, if it lies in the arena and fits `u32`.
     fn page_of(&self, address: usize) -> Option<u32> {
         let off = address.checked_sub(self.base)?;
         let page = u32::try_from(off / PAGE).ok()?;
         (page < self.pages).then_some(page)
     }
 
-    /// Whether a storage read still writes the block of 2^\`order\` pages at
-    /// \`page\`. Invalid order arithmetic is treated as an unbounded range.
+    /// Whether a storage read still writes the block of 2^`order` pages at
+    /// `page`. Invalid order arithmetic is treated as an unbounded range.
     fn written(&self, page: u32, order: usize) -> bool {
         let Some(f) = IN_FLIGHT.get() else { return false };
         let started = std::time::Instant::now();
@@ -968,6 +968,10 @@ pub unsafe fn free_map(map: *mut u8) {
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
+    let Some(count) = virtuals.checked_add(physicals) else {
+        breach(format_args!("a resource map release has an overflowing chunk count; nothing is given back"));
+        return;
+    };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
     let mut g = state();
@@ -991,7 +995,7 @@ pub unsafe fn free_map(map: *mut u8) {
              first to one before the last, as here"
         ));
     }
-    for i in 0..virtuals + physicals {
+    for i in 0..count {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
@@ -1697,6 +1701,36 @@ mod pager_budget_regression_tests {
             assert_eq!(map, before);
         });
     }
+
+    #[test]
+    fn malformed_chunk_sizes_are_rejected_before_budget_or_arena_mutation() {
+        with_map_pool(u64::MAX, 4, |t, st| {
+            let breaches_before = BREACHES.load(Relaxed);
+            let mut overflowing_round = resource_map(1, &[u64::MAX]);
+            let before = overflowing_round.clone();
+            // SAFETY: live map header/chunk memory; the chunk's 64 KiB rounding overflows.
+            assert!(!unsafe { alloc_map_locked(t, st, overflowing_round.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+            assert!(st.small.is_empty());
+            // Invalid metadata is not reported as physical memory starvation.
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
+            assert_eq!(BREACHES.load(Relaxed), breaches_before + 1);
+            assert_eq!(overflowing_round, before);
+
+            let mut overflowing_sum = resource_map(1, &[1 << 63, 1 << 63]);
+            let before = overflowing_sum.clone();
+            // SAFETY: the sum of individually roundable chunks overflows u64.
+            assert!(!unsafe { alloc_map_locked(t, st, overflowing_sum.as_mut_ptr().cast()) });
+            assert_eq!(t.used(), 0);
+            assert!(st.blocks.is_empty());
+            assert!(st.small.is_empty());
+            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
+            assert_eq!(BREACHES.load(Relaxed), breaches_before + 2);
+            assert_eq!(overflowing_sum, before);
+        });
+    }
+
 }
 
 
