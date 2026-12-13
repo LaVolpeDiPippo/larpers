@@ -70,7 +70,7 @@ impl Shard {
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         Some(48..) => 768,
-        Some(24..) => 512,
+        Some(24..) => 256,
         Some(15..) => 192,
         _ => 0,
     }
@@ -219,6 +219,18 @@ mod tests {
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
     }
+    #[test]
+    fn default_budget_scales_conservatively_with_physical_ram() {
+        assert_eq!(budget_mb(None), 0);
+        assert_eq!(budget_mb(Some(8)), 0);
+        assert_eq!(budget_mb(Some(14)), 0);
+        assert_eq!(budget_mb(Some(15)), 192);
+        assert_eq!(budget_mb(Some(23)), 192);
+        assert_eq!(budget_mb(Some(24)), 256);
+        assert_eq!(budget_mb(Some(47)), 256);
+        assert_eq!(budget_mb(Some(48)), 768);
+    }
+
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
