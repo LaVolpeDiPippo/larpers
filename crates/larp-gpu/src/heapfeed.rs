@@ -219,6 +219,9 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Scratch for splitting announcements around card-owned ranges.
+    /// Reused under `FEED` so ordinary writes do not allocate a fresh Vec.
+    range_scratch: Vec<(usize, usize)>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -237,6 +240,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    range_scratch: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -464,6 +468,14 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    outside_into(from, to, skip, &mut out);
+    out
+}
+
+/// The same split as [`outside`], into a reusable buffer. The caller owns
+/// `out`; clearing it retains capacity between hot-path announcements.
+fn outside_into(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
     let mut at = from;
     for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
         if a > at {
@@ -474,7 +486,6 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     if at < to {
         out.push((at, to));
     }
-    out
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -521,9 +532,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // Reuse a per-feed scratch vector: this announcement runs under
+            // the feed lock, and the interval split is needed on every write.
+            let mut pieces = std::mem::take(&mut feed.range_scratch);
+            outside_into(from, to, &feed.cards_own, &mut pieces);
             let mut kept = 0;
-            for (a, b) in pieces {
+            for (a, b) in pieces.iter().copied() {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -541,6 +555,8 @@ pub fn written(address: usize, len: usize, event: Event) {
                     }
                 }
             }
+            // Return the temporary range buffer to the feed for the next announcement.
+            feed.range_scratch = pieces;
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -1673,5 +1689,39 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod outside_scratch_tests {
+    use super::outside_into;
+
+    #[test]
+    fn scratch_split_matches_owned_ranges_and_retains_capacity() {
+        let skip = [(120, 150), (200, 230), (260, 400)];
+        let mut scratch = Vec::with_capacity(8);
+        outside_into(100, 300, &skip, &mut scratch);
+        assert_eq!(scratch, [(100, 120), (150, 200), (230, 260)]);
+        let capacity = scratch.capacity();
+
+        outside_into(125, 245, &skip, &mut scratch);
+        assert_eq!(scratch, [(150, 200), (230, 245)]);
+        assert_eq!(scratch.capacity(), capacity);
+
+        outside_into(120, 230, &skip, &mut scratch);
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.capacity(), capacity);
+    }
+
+    #[test]
+    fn scratch_split_handles_no_skip_and_fully_excluded_ranges() {
+        let mut scratch = Vec::new();
+        outside_into(10, 20, &[], &mut scratch);
+        assert_eq!(scratch, [(10, 20)]);
+        outside_into(10, 20, &[(0, 30)], &mut scratch);
+        assert!(scratch.is_empty());
+        outside_into(20, 10, &[], &mut scratch);
+        assert!(scratch.is_empty());
     }
 }
