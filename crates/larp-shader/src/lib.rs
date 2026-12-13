@@ -90,6 +90,9 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    // The per-program classifier lowering changes whether packed tile flags
+    // use R32_UINT, so cached translations must distinguish the override.
+    "LARP_CLASSIFIER_UINT",
     "LARP_BVH_FENCES",
     "LARP_HEAP_FIRST_LANE",
     "LARP_COHERENT_VIEWS",
