@@ -2965,14 +2965,31 @@ fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
 }
 
 fn distinct_handles(handles: &mut Vec<u64>) {
-    if handles.len() <= 1 {
+    let len = handles.len();
+    if len <= 1 {
         return;
     }
     if handles.is_sorted() {
         handles.dedup();
         return;
     }
-    let mut seen = crate::host::FastSet::default();
+    // A drain normally publishes only a few handles. Avoid allocating a set
+    // for that common case; keep first-publication order stable.
+    if len <= 8 {
+        let mut seen = [0u64; 8];
+        let mut count = 0usize;
+        handles.retain(|handle| {
+            if seen[..count].contains(handle) {
+                false
+            } else {
+                seen[count] = *handle;
+                count += 1;
+                true
+            }
+        });
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(len, Default::default());
     handles.retain(|&handle| seen.insert(handle));
 }
 
