@@ -2918,6 +2918,64 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
+/// Publishes all mip textures sent by one drain under a single registry lock,
+/// then invalidates each changed handle once.
+pub(crate) fn handles_sent(sent: &[(u64, Arc<Hosted>)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut changed = with_registry(|r| {
+        let mut changed = Vec::with_capacity(sent.len().min(r.waiting.len()));
+        for (handle, hosted) in sent {
+            if r.waiting.is_empty() {
+                break;
+            }
+            if handle_sent_in(r, *handle, hosted) {
+                changed.push(*handle);
+            }
+        }
+        changed
+    });
+    distinct_handles(&mut changed);
+    crate::descriptor::stage::mips_changed(&changed);
+}
+
+fn handle_sent_in(r: &mut Registry, handle: u64, hosted: &Arc<Hosted>) -> bool {
+    let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
+    let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
+    let entry = {
+        let mut ahead = waiting.drain(..=at);
+        let Some(entry) = ahead.next_back() else { return false };
+        add(HANDLE_PASSED, ahead.len() as u64);
+        for e in ahead {
+            e.hosted.leave();
+        }
+        entry
+    };
+    if waiting.is_empty() {
+        r.waiting.remove(&handle);
+    }
+    let Some(shown) = r.entries.get_mut(&handle) else {
+        entry.hosted.leave();
+        return false;
+    };
+    std::mem::replace(shown, entry).hosted.leave();
+    add(HANDLE_SENT, 1);
+    true
+}
+
+fn distinct_handles(handles: &mut Vec<u64>) {
+    if handles.len() <= 1 {
+        return;
+    }
+    if handles.is_sorted() {
+        handles.dedup();
+        return;
+    }
+    let mut seen = crate::host::FastSet::default();
+    handles.retain(|&handle| seen.insert(handle));
+}
+
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
