@@ -9203,6 +9203,12 @@ impl Host {
     }
 
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
+        // A mapping can race an earlier copy to a different chunk of the same
+        // reserved resource (not only an unmap). Publish prior copies before
+        // the graphics wait so the later tile fence orders subsequent copies.
+        if unmaps || self.tiles_after_copies() {
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
         if unmaps {
             self.graphics_send(crate::queues::SEND_TILES, |_| false);
         } else {
