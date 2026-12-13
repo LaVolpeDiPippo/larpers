@@ -173,6 +173,25 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 ///
 /// Called from [`open`], after the title sets the native budget and before
 /// the first hand-out.
+/// Scales one category target relative to the title's native total pool.
+/// The title counts these budgets in 64 KiB units.
+#[inline]
+fn scale_category_budget(category: u64, target: u64, native_pool: u64) -> u64 {
+    if native_pool == 0 {
+        return 0;
+    }
+    ((u128::from(category) * u128::from(target) / u128::from(native_pool)) as u64) & !0xFFFF
+}
+
+/// Reserves additional title-pool bytes without wrapping or exceeding its
+/// native budget. Reused slots have a zero charge and therefore remain valid
+/// even when the pool is exactly full.
+#[inline]
+fn reserve_within_budget(used: u64, charge: u64, budget: u64) -> Option<u64> {
+    let next = used.checked_add(charge)?;
+    (next <= budget).then_some(next)
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     if asked == 0 {
@@ -196,7 +215,7 @@ fn lower_budget() {
         // image; init is paused and no hand-out can race these writes.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = scale_category_budget(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -626,16 +645,11 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        let Some(after_page) = t.used().checked_add(PAGE as u64) else {
+        let Some(after_page) = reserve_within_budget(t.used(), PAGE as u64, t.budget()) else {
             t.starve();
             refuse(REFUSED_BUDGET, PAGE as u64);
             return None;
         };
-        if after_page > t.budget() {
-            t.starve();
-            refuse(REFUSED_BUDGET, PAGE as u64);
-            return None;
-        }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
             refuse(REFUSED_ROOM, u64::from(n) * SLOT as u64);
@@ -763,16 +777,11 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             blocks = total;
         }
     }
-    let Some(reserved) = t.used().checked_add(blocks) else {
+    let Some(reserved) = reserve_within_budget(t.used(), blocks, t.budget()) else {
         t.starve();
         refuse(REFUSED_BUDGET, blocks);
         return false;
     };
-    if reserved > t.budget() {
-        t.starve();
-        refuse(REFUSED_BUDGET, blocks);
-        return false;
-    }
     // Hold the block reservation while small chunks reuse pages or charge
     // only the genuinely new pages they need.
     t.set_used(reserved);
@@ -1277,5 +1286,32 @@ mod refusal_log_tests {
         assert!(line.contains("3 of 0.5 MB for room"));
         assert!(line.contains("1900.0 MB of a 2048.0 MB budget"));
         assert!(line.contains("missing streamed models and textures"));
+    }
+}
+
+
+
+#[cfg(test)]
+mod budget_policy_tests {
+    use super::{reserve_within_budget, scale_category_budget};
+
+    #[test]
+    fn category_targets_scale_against_the_native_pool_in_64k_units() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(scale_category_budget(4 * MIB, 2 * MIB, 8 * MIB), MIB);
+        assert_eq!(scale_category_budget(4 * MIB, 8 * MIB, 8 * MIB), 4 * MIB);
+        assert_eq!(scale_category_budget(4 * MIB, MIB, 0), 0);
+        // 1,000,000 * 512,000 / 1,000,000 = 512,000;
+        // round down to the 64 KiB granularity used by the title.
+        assert_eq!(scale_category_budget(1_000_000, 512_000, 1_000_000), 458_752);
+    }
+
+    #[test]
+    fn reservations_allow_exact_fit_and_reject_overflow_or_oversubscription() {
+        assert_eq!(reserve_within_budget(100, 50, 150), Some(150));
+        assert_eq!(reserve_within_budget(100, 51, 150), None);
+        assert_eq!(reserve_within_budget(u64::MAX - 4, 8, u64::MAX), None);
+        assert_eq!(reserve_within_budget(150, 0, 150), Some(150));
+        assert_eq!(reserve_within_budget(151, 0, 150), None);
     }
 }
