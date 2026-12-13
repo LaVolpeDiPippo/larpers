@@ -222,7 +222,13 @@ mod tests {
 
     #[test]
     fn replaced_heap_is_returned_for_release_after_unlock() {
-        let c = counts();
+        // Use isolated counters: other allocator tests run concurrently and
+        // may otherwise make the global growth budget legitimately refuse.
+        static TEST_COUNTS: Counts = Counts {
+            live: AtomicU64::new(0),
+            kept: AtomicU64::new(0),
+        };
+        let c = &TEST_COUNTS;
         let old_book = Arc::new(Book { counts: c });
         let mut slabs = Slabs::<u32> {
             counts: c,
