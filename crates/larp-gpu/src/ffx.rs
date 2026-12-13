@@ -288,6 +288,12 @@ pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
 }
 
+/// Whether the host D3D12 device has been removed. The frame-generation
+/// runtime is not safe to call with an already removed device.
+pub fn device_removed() -> bool {
+    crate::descriptor::host::device_removed().is_some()
+}
+
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
 pub fn backend() -> Option<BackendDx12> {
     let host = crate::host::host()?;
