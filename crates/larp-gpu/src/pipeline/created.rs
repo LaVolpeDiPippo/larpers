@@ -1240,7 +1240,7 @@ mod owned_shader_replay_tests {
 
         let parsed = read_owned_shaders(Cursor::new(&file), file.len() as u64).unwrap();
         assert_eq!(parsed.len(), 1);
-        assert!(matches!(parsed.get(&short), Some(StoredShader::Bytes(_, stored)) if stored == bytes));
+        assert!(matches!(parsed.get(&short), Some(StoredShader::Bytes(_, stored)) if stored.as_slice() == bytes));
 
         let mut listed = ListedShaders(parsed);
         let first = listed.resolve("pixel", &short).unwrap();
@@ -1265,7 +1265,7 @@ mod owned_shader_replay_tests {
         assert_eq!(parsed.len(), 1);
         let full = blake3::hash(b"complete record");
         let short = full.to_hex()[..16].to_owned();
-        assert!(matches!(parsed.get(&short), Some(StoredShader::Bytes(hash, bytes)) if *hash == full && bytes == b"complete record"));
+        assert!(matches!(parsed.get(&short), Some(StoredShader::Bytes(hash, bytes)) if *hash == full && bytes.as_slice() == b"complete record"));
         assert!(complete_end < file.len());
     }
 
@@ -1273,7 +1273,7 @@ mod owned_shader_replay_tests {
     fn invalid_or_empty_shader_catalogs_load_as_empty() {
         let invalid = b"not a shader catalog";
         assert!(read_owned_shaders(Cursor::new(invalid), invalid.len() as u64).unwrap().is_empty());
-        assert!(read_owned_shaders(Cursor::new([]), 0).unwrap().is_empty());
+        assert!(read_owned_shaders(Cursor::new([0u8; 0]), 0).unwrap().is_empty());
 
         let mut short_tag = SHADERS_TAG.to_vec();
         short_tag.extend_from_slice(&2u32.to_le_bytes());
