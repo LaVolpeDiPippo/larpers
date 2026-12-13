@@ -1753,7 +1753,7 @@ impl WatchSlots {
                 if slots.len() == 1 {
                     *self = Self::new(slots[0]);
                 }
-                slots.is_empty()
+                false
             }
             Self::Tree(tree) => {
                 tree.remove(&slot);
