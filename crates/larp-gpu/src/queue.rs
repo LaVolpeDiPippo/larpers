@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -64,6 +64,26 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Number of queues in `WAITING`, for the no-wait fast path.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Adds a queue to the waiting list once, publishing its length for
+/// `release_held`'s lock-free empty fast path.
+fn mark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    if !waiting.contains(&(this as usize)) {
+        waiting.push(this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
+    }
+}
+
+/// Removes a queue from the waiting list and publishes the new length.
+/// The caller must not already hold `WAITING`.
+fn unmark_waiting(this: This) {
+    let mut waiting = lock(&WAITING);
+    waiting.retain(|&q| q != this as usize);
+    WAITING_LEN.store(waiting.len(), Ordering::Release);
+}
 
 /// Serializes tests that touch the process-wide waiting-queue list.
 #[cfg(test)]
@@ -306,10 +326,7 @@ fn submit_cut(this: This, lists: &[This]) {
                 held.push_back(Held::Run(taken, order, [0; 2]));
             }
         }
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(this as usize)) {
-            waiting.push(this as usize);
-        }
+        mark_waiting(this);
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
@@ -465,7 +482,7 @@ fn drain_held_with_value(
                 moved = true;
             }
             if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
+                unmark_waiting(q as This);
             }
         }
         if !moved {
@@ -541,7 +558,7 @@ fn drain_held_with_value(
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(by: Releaser) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -743,6 +760,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
+        WAITING_LEN.store(waiting.len(), Ordering::Release);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -912,12 +930,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             }
         }
         if behind {
-            {
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&(this as usize)) {
-                    waiting.push(this as usize);
-                }
-            }
+            mark_waiting(this);
             // The fence may have got there meanwhile.
             release_held(Releaser::Queue);
         }
@@ -1294,10 +1307,7 @@ mod present_wait_tests {
             Some(u32::MAX),
         );
         lock(&queue(q).held).push_back(Held::Value(wait));
-        let mut waiting = lock(&WAITING);
-        if !waiting.contains(&(q as usize)) {
-            waiting.push(q as usize);
-        }
+        mark_waiting(q);
     }
 
     fn make_fence() -> GuestObject {
@@ -1325,9 +1335,8 @@ mod present_wait_tests {
         {
             lock(&queue(presenting.0).held).push_back(Held::Wait(gate.0 as usize, 1));
             lock(&queue(other.0).held).push_back(Held::Wait(gate.0 as usize, 1));
-            let mut waiting = lock(&WAITING);
-            waiting.push(presenting.0 as usize);
-            waiting.push(other.0 as usize);
+            mark_waiting(presenting.0);
+            mark_waiting(other.0);
         }
 
         // The presenting queue may pass its own unmet wait; the unrelated
@@ -1352,7 +1361,8 @@ mod present_wait_tests {
         assert!(lock(&queue(other.0).held).is_empty());
 
         // Ensure the global list does not retain test-owned COM pointers.
-        lock(&WAITING).retain(|&q| q != presenting.0 as usize && q != other.0 as usize);
+        unmark_waiting(presenting.0);
+        unmark_waiting(other.0);
     }
 
     #[test]
@@ -1409,9 +1419,8 @@ mod present_wait_tests {
             assert_eq!(crate::fence::value(other_done.0), 7);
             assert!(!lock(&WAITING).contains(&(other.0 as usize)));
 
-            lock(&WAITING).retain(|&q| {
-                q != presenting.0 as usize && q != other.0 as usize
-            });
+            unmark_waiting(presenting.0);
+            unmark_waiting(other.0);
         }
     }
 }
