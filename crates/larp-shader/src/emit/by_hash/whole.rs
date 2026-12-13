@@ -228,4 +228,8 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+// Screen-space reflection ray pre-passes (car paint and glass). Keep the
+    // console's wave-wide execution masks on 32-lane hosts to avoid 4x4 blocks.
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
 ]
