@@ -15134,36 +15134,36 @@ fn emit_mips_waves(
             states[i] = to;
         }
     };
-    let flush = |states: &mut [D3D12_RESOURCE_STATES],
-                 barriers: &mut Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
-                 wave_steps: &mut Vec<usize>,
-                 wave_gen: &mut u32,
-                 on_wave: &mut dyn FnMut(&[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize])| {
+    fn flush(
+        barriers: &mut Vec<(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
+        wave_steps: &mut Vec<usize>,
+        wave_gen: &mut u32,
+        on_wave: &mut impl FnMut(&[(usize, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)], &[usize]),
+    ) {
         if !wave_steps.is_empty() {
             on_wave(barriers, wave_steps);
             barriers.clear();
             wave_steps.clear();
-            *wave_gen = wave_gen.wrapping_add(1).max(1);
+            *wave_gen = (*wave_gen).wrapping_add(1).max(1);
         }
-        let _ = states;
-    };
+    }
 
     for (step_idx, &step) in steps.iter().enumerate() {
         match step {
             MipsStep::Upload(i) => {
                 if slots[i].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST) {
-                    flush(states, &mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
+                    flush(&mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
                 }
                 move_to(states, &mut barriers, i, D3D12_RESOURCE_STATE_COPY_DEST);
                 slots[i].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
                 wave_steps.push(step_idx);
             }
             MipsStep::GpuUpload(i) => {
-                flush(states, &mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
+                flush(&mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
                 move_to(states, &mut barriers, i, D3D12_RESOURCE_STATE_COPY_DEST);
                 slots[i].mark(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST);
                 wave_steps.push(step_idx);
-                flush(states, &mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
+                flush(&mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
             }
             MipsStep::Copy { from, into } => {
                 if from == into {
@@ -15172,7 +15172,7 @@ fn emit_mips_waves(
                 if slots[from].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_SOURCE)
                     || slots[into].conflicts(wave_gen, D3D12_RESOURCE_STATE_COPY_DEST)
                 {
-                    flush(states, &mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
+                    flush(&mut barriers, &mut wave_steps, &mut wave_gen, &mut on_wave);
                 }
                 move_to(states, &mut barriers, from, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 move_to(states, &mut barriers, into, D3D12_RESOURCE_STATE_COPY_DEST);
