@@ -376,12 +376,19 @@ fn lowering_of(h: u64) -> Lowering {
 /// Whether classifiers' packed tile flags use typed R32_UINT views.
 /// An explicit override wins; otherwise the host vendor is checked on every
 /// call because the device may not have been created when this module loads.
+fn classifier_uint_override(value: Option<&str>) -> Option<bool> {
+    value.map(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 fn classifier_uint() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        std::env::var("LARP_CLASSIFIER_UINT")
-            .ok()
-            .map(|value| !matches!(value.trim(), "0" | "off"))
+        classifier_uint_override(std::env::var("LARP_CLASSIFIER_UINT").ok().as_deref())
     });
     asked.unwrap_or_else(super::host_is_amd_now)
 }
@@ -600,5 +607,22 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod classifier_uint_override_tests {
+    use super::classifier_uint_override;
+
+    #[test]
+    fn override_accepts_conventional_boolean_values() {
+        assert_eq!(classifier_uint_override(None), None);
+        assert_eq!(classifier_uint_override(Some("1")), Some(true));
+        assert_eq!(classifier_uint_override(Some("on")), Some(true));
+        assert_eq!(classifier_uint_override(Some(" 0 ")), Some(false));
+        assert_eq!(classifier_uint_override(Some("OFF")), Some(false));
+        assert_eq!(classifier_uint_override(Some("False")), Some(false));
+        assert_eq!(classifier_uint_override(Some("no")), Some(false));
     }
 }
