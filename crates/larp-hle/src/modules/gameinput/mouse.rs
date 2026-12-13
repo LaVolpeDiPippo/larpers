@@ -526,12 +526,37 @@ fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<Str
 
 /// Add the folder containing the game's settings.ini as the final search
 /// location, avoiding duplicate folders on Windows (case/slash insensitive).
+fn windows_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    // Keep a UNC prefix, but collapse repeated separators everywhere else.
+    let (prefix, rest) = if let Some(rest) = raw.strip_prefix("\\\\") {
+        ("\\\\", rest)
+    } else {
+        ("", raw.as_str())
+    };
+    let mut key = String::with_capacity(raw.len());
+    key.push_str(prefix);
+    let mut separator = false;
+    for ch in rest.chars() {
+        if ch == '\\\\' {
+            if !separator {
+                key.push(ch);
+            }
+            separator = true;
+        } else {
+            key.push(ch);
+            separator = false;
+        }
+    }
+    key
+}
+
 fn controls_candidates(mut searched: Vec<PathBuf>, settings: &Path) -> Vec<PathBuf> {
     if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
         searched.push(dir.join("controls.ini"));
     }
     let mut seen = std::collections::HashSet::new();
-    searched.retain(|p| seen.insert(p.to_string_lossy().replace('/', "\\").to_lowercase()));
+    searched.retain(|p| seen.insert(windows_path_key(p)));
     searched
 }
 
