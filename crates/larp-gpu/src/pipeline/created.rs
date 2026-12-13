@@ -526,27 +526,104 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     whole as u64
 }
 
-pub(crate) fn container_bytes() -> Vec<u8> {
-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
+/// A shader container from the on-disk catalog. The first replay moves its
+/// bytes into the global shader table; subsequent records share the Arc.
+pub(crate) enum StoredShader {
+    Bytes(blake3::Hash, Vec<u8>),
+    Shared(Arc<Shader>),
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(crate) struct ListedShaders(HashMap<String, StoredShader>);
 
-impl<'a> ListedShaders<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+impl ListedShaders {
+    /// Test/helper constructor for an in-memory catalog.
+    pub(crate) fn new(bytes: &[u8]) -> Self {
         let mut entries = HashMap::new();
         visit_shaders(bytes, |full, container| {
-            entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
+            entries.insert(
+                full.to_hex()[..16].to_owned(),
+                StoredShader::Bytes(full, container.to_vec()),
+            );
         });
         Self(entries)
     }
 
-    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
-        let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+    /// Read shader records one at a time instead of retaining the entire
+    /// catalog Vec while the global shader table makes its own containers.
+    /// A torn final length or body is ignored, matching `visit_shaders`.
+    pub(crate) fn load() -> Self {
+        let Some(dir) = super::blobs::dir() else { return Self(HashMap::new()) };
+        let Ok(file) = File::open(dir.join(SHADERS_FILE)) else { return Self(HashMap::new()) };
+        let Ok(file_len) = file.metadata().map(|metadata| metadata.len()) else {
+            return Self(HashMap::new());
+        };
+        let reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
+        Self(read_owned_shaders(reader, file_len).unwrap_or_default())
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        let stored = self.0.get_mut(short)?;
+        match stored {
+            StoredShader::Shared(shader) => Some(Arc::clone(shader)),
+            StoredShader::Bytes(full, bytes) => {
+                let full = *full;
+                let owned = std::mem::take(bytes);
+                let shader = super::shader_hashed_owned(stage, owned, full);
+                *stored = StoredShader::Shared(shader.clone());
+                Some(shader)
+            }
+        }
+    }
+}
+
+/// File records are kept in insertion order, with the last complete duplicate
+/// hash winning just as it did in the old borrowed-slice index.
+fn read_owned_shaders(mut reader: impl Read, file_len: u64) -> io::Result<HashMap<String, StoredShader>> {
+    let mut entries = HashMap::new();
+    if file_len < SHADERS_TAG.len() as u64 {
+        return Ok(entries);
+    }
+    let mut tag = [0u8; 8];
+    if reader.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
+        return Ok(entries);
+    }
+    let mut remaining = file_len - SHADERS_TAG.len() as u64;
+    loop {
+        if remaining < 4 {
+            break;
+        }
+        let mut length = [0u8; 4];
+        if reader.read_exact(&mut length).is_err() {
+            break;
+        }
+        remaining -= 4;
+        let length = u32::from_le_bytes(length) as usize;
+        let length_u64 = length as u64;
+        if length_u64 > remaining {
+            break;
+        }
+        let mut container = Vec::new();
+        container.try_reserve_exact(length).map_err(|error| {
+            io::Error::new(io::ErrorKind::OutOfMemory, error)
+        })?;
+        container.resize(length, 0);
+        if reader.read_exact(&mut container).is_err() {
+            break;
+        }
+        remaining -= length_u64;
+        let full = blake3::hash(&container);
+        entries.insert(
+            full.to_hex()[..16].to_owned(),
+            StoredShader::Bytes(full, container),
+        );
+    }
+    Ok(entries)
 }
 
 /// The list of graphics pipelines asked for in earlier runs, with
