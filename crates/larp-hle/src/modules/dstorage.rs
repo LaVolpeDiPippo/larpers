@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+mod prefetch;
 mod stats;
 mod store;
 
@@ -291,6 +292,8 @@ struct File {
     /// reuses decoded bytes from an earlier file object.
     generation: u64,
     file: std::fs::File,
+    /// Reused file mapping handle for bounded DirectStorage read-ahead hints.
+    mapping: prefetch::Mapping,
     /// Handles the workers read through, reopened from `file` and given
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
@@ -308,7 +311,14 @@ impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed), file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File {
+            generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
+            file,
+            mapping: prefetch::Mapping::default(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -500,7 +510,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -518,7 +528,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -645,15 +655,22 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let prefetch = !std::env::var("LARP_DSTORAGE_PREFETCH")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let next = if prefetch {
+            lanes.lanes[&job.lane].reads.front().map(|r| r.1.request)
+        } else {
+            None
+        };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), next.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -664,6 +681,7 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -825,10 +843,24 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let mut dropped_requests = Vec::new();
+    let mut dropped = Vec::new();
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, into) = command {
+            destinations.remove(r.address_destination());
+            dropped_requests.push(r);
+            if let Some(into) = into {
+                dropped.push(into);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, into) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        dropped_requests.push(r);
+        if let Some(into) = into {
+            dropped.push(into);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -838,6 +870,11 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    drop(dropped_requests);
+    for into in dropped {
+        larp_gpu::mips::landed(into, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -868,6 +905,78 @@ impl Request {
     /// (not with `PAGE_DESTINATION`).
     fn address_destination(&self) -> Option<(usize, usize)> {
         (self.options & PAGE_DESTINATION == 0).then_some((self.destination as usize, self.destination_size as usize))
+    }
+
+    /// The file object for a file-backed request. Memory sources and
+    /// unsupported options never dereference `source`.
+    fn file_source(&self) -> Option<*mut Instance<File>> {
+        (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
+            .then(|| self.source.cast_mut().cast())
+    }
+}
+
+/// A queued read pins its source file so the title may release its own
+/// IDStorageFile reference immediately after enqueueing.
+struct QueuedRequest {
+    request: Request,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        if let Some(file) = request.file_source() {
+            add_ref_instance(file);
+        }
+        Self { request }
+    }
+
+    fn prefetch_next(&self, next: &Request) {
+        let Some(file) = self.file_source() else {
+            return;
+        };
+        // The next request can already have completed. Only prefetch the
+        // next request on this same file, and only while the current pin lives.
+        if next.file_source() != Some(file)
+            || next.destination.is_null()
+            || (next.options == 0 && next.source_size > next.destination_size)
+        {
+            return;
+        }
+        // SAFETY: this queued request holds the file reference until release_file.
+        let entry = &unsafe { &*file }.state;
+        // Don't issue read-ahead on a disk with seek penalties or an unknown
+        // drive type; the 990 PRO / other SSD path is the intended fast case.
+        if entry.no_readers.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(id) = entry.id.as_ref() else {
+            return;
+        };
+        if store::wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
+            return;
+        }
+        entry.mapping.hint(&entry.file, id.size, next.offset, next.source_size);
+    }
+
+    /// Release outside the scheduler lock, before status completion is published.
+    fn release_file(&mut self) {
+        if let Some(file) = self.request.file_source() {
+            self.request.source = std::ptr::null();
+            release(file);
+        }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        self.release_file();
+    }
+}
+
+impl std::ops::Deref for QueuedRequest {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
     }
 }
 
@@ -903,7 +1012,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
@@ -937,7 +1046,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1077,7 +1186,7 @@ fn cached_inflate<T>(cached: Option<Result<T, HRESULT>>) -> Option<T> {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &QueuedRequest, into: Option<&Destination>, next: Option<&Request>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1170,6 +1279,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
+    if let Some(next) = next {
+        request.prefetch_next(next);
+    }
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
