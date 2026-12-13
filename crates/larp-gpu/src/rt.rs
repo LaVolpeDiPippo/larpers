@@ -3652,6 +3652,10 @@ fn triangle_dispatch(
 /// Records [`TRIANGLES`] from the geometry descriptions as the build takes them, one
 /// geometry per dispatch or a compatible pair within the same bottom level.
 
+fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) -> [bool; 4] {
+    previous.replace(current).map_or([true; 4], |old| std::array::from_fn(|i| old[i] != current[i]))
+}
+
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
