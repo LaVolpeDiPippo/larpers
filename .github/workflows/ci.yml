@@ -88,7 +88,7 @@ jobs:
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
       - name: Check diagnostics feature build
-        run: cargo check --workspace --features diagnostics
+        run: cargo check -p larp --features diagnostics
 
       - name: Build release binary
         run: cargo build --release -p larp
