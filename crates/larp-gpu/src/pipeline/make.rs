@@ -1102,8 +1102,7 @@ fn listed() {
         let began = Instant::now();
         super::manifest::load();
         let list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
+        let mut stored = super::created::ListedShaders::load();
         let with_variant = super::created::quads();
         let [mut resolved, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
@@ -1208,8 +1207,8 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             "No recorded pipeline catalog was found. Start the game normally once and let LARP save created-pipelines.bin, then close it and run preload again.".to_owned(),
         );
     }
-    let bytes = super::created::container_bytes();
-    if bytes.is_empty() {
+    let mut stored = super::created::ListedShaders::load();
+    if stored.is_empty() {
         write_offline_progress("failed", 0, began);
         return Err(
             "The pipeline catalog exists, but created-shaders.bin is missing or empty. Run the game normally again so LARP can save the shader containers, then retry.".to_owned(),
@@ -1217,7 +1216,6 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     }
     HOLD.store(true, Ordering::Relaxed);
     LISTED_QUEUED.store(false, Ordering::Relaxed);
-    let mut stored = super::created::ListedShaders::new(&bytes);
     let with_variant = super::created::quads();
     let [mut resolved, mut variants, mut without_shader] = [0u64; 3];
     let mut scheduled = 0u64;
