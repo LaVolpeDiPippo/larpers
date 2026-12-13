@@ -1266,6 +1266,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    // Radeon can hang when a translated ray query reaches a top-level
+    // structure allocated by the title but not built yet. Do not bind the
+    // empty TLAS for such addresses; let the draw path drop that dispatch.
+    if drop_unbuilt()
+        && let Some(address) = title.filter(|&address| address != 0 && in_structure_memory(address))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, address, "a top level in the title's structure memory not built yet");
+        return None;
+    }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     // SAFETY: a live buffer.
@@ -1995,8 +2005,11 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2014,6 +2027,68 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             Some(e) => e.1 += 1,
             None => u.push((hash.to_owned(), 1)),
         }
+    }
+    run
+}
+
+/// Whether a title address lies inside one of the game's allocated structure blocks.
+fn in_structure_memory(address: u64) -> bool {
+    let blocks = blocks();
+    blocks
+        .by_gpu
+        .range(..=address)
+        .next_back()
+        .is_some_and(|(&gpu, block)| address - gpu < block.width)
+}
+
+/// Avoid dispatching ray queries over a title-owned top-level structure before
+/// the game has built it. Default on Radeon, opt-out with LARP_DROP_UNBUILT_RT=0.
+fn drop_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("LARP_DROP_UNBUILT_RT")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true") => true,
+            Some("0" | "off" | "false") => false,
+            _ => larp_shader::emit::host_is_amd(),
+        }
+    })
+}
+
+fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|seen| seen == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: dispatch over an unbuilt title structure is dropped (LARP_DROP_UNBUILT_RT=0 restores the previous behavior)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    fn enabled(amd: bool, asked: Option<&str>) -> bool {
+        match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true") => true,
+            Some("0" | "off" | "false") => false,
+            _ => amd,
+        }
+    }
+
+    #[test]
+    fn guard_defaults_to_radeon_and_respects_override() {
+        assert!(enabled(true, None));
+        assert!(!enabled(false, None));
+        assert!(enabled(false, Some(" 1 ")));
+        assert!(!enabled(true, Some(" OFF ")));
+        assert!(!enabled(false, Some("invalid")));
     }
 }
 
