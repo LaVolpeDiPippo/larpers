@@ -2877,10 +2877,11 @@ mod leave_out_tests {
 }
 
 /// Automatic AMD worker count that remains after the menu hold.
-/// Keep at most half the logical processors busy with background pipeline
-/// compiles during gameplay, while the existing menu pool remains capped at eight.
+/// Use one worker per six logical processors, up to three: on a 6-core /
+/// 12-thread CPU this leaves two background PSO compilers during gameplay,
+/// rather than letting six compete with the title. The menu pool is unchanged.
 fn amd_gameplay_worker_cap(logical: usize) -> usize {
-    (logical / 2).clamp(2, 8)
+    (logical / 6).clamp(1, 3)
 }
 
 #[cfg(test)]
@@ -2888,12 +2889,14 @@ mod amd_worker_count_tests {
     use super::amd_gameplay_worker_cap;
 
     #[test]
-    fn gameplay_workers_leave_half_the_logical_processors_free_up_to_eight() {
-        assert_eq!(amd_gameplay_worker_cap(4), 2);
-        assert_eq!(amd_gameplay_worker_cap(8), 4);
-        assert_eq!(amd_gameplay_worker_cap(12), 6);
-        assert_eq!(amd_gameplay_worker_cap(24), 8);
-        assert_eq!(amd_gameplay_worker_cap(32), 8);
+    fn gameplay_workers_scale_conservatively_for_six_core_cpus() {
+        assert_eq!(amd_gameplay_worker_cap(4), 1);
+        assert_eq!(amd_gameplay_worker_cap(8), 1);
+        assert_eq!(amd_gameplay_worker_cap(11), 1);
+        assert_eq!(amd_gameplay_worker_cap(12), 2);
+        assert_eq!(amd_gameplay_worker_cap(18), 3);
+        assert_eq!(amd_gameplay_worker_cap(24), 3);
+        assert_eq!(amd_gameplay_worker_cap(32), 3);
     }
 }
 
