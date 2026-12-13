@@ -250,8 +250,7 @@ fn staging_floor(ram_gib: Option<u64>) -> u64 {
     match ram_gib {
         Some(gb) if gb >= 20 => 128 << 20,
         Some(gb) if gb >= 14 => 64 << 20,
-        Some(_) => STAGING,
-        None => 64 << 20,
+        Some(_) | None => STAGING,
     }
 }
 
@@ -1574,7 +1573,7 @@ mod staging_budget_tests {
         assert_eq!(staging_floor(Some(14)), 64 << 20);
         assert_eq!(staging_floor(Some(19)), 64 << 20);
         assert_eq!(staging_floor(Some(20)), 128 << 20);
-        assert_eq!(staging_floor(None), 64 << 20);
+        assert_eq!(staging_floor(None), STAGING);
     }
 
     #[test]
