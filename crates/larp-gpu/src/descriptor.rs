@@ -1271,10 +1271,14 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     {
         return;
     }
+    // The test hook exposes the parking checkpoint so the contention test
+    // can release a writer deterministically; production keeps the native wait.
+    #[cfg(test)]
+    read_tests::sleep(std::time::Duration::from_millis(1));
     // SAFETY: both pointers are aligned live u64 values for the duration
     // of WaitOnAddress. A concurrent writer clears the parked bit and wakes
     // every reader when the final writer leaves.
-    #[cfg(windows)]
+    #[cfg(all(not(test), windows))]
     unsafe {
         windows_sys::Win32::System::Threading::WaitOnAddress(
             stripe.as_ptr().cast(),
@@ -1283,7 +1287,7 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
             1,
         );
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(test), not(windows)))]
     std::thread::sleep(std::time::Duration::from_millis(1));
 }
 
