@@ -9,8 +9,8 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
+//! built by `build.rs`), behind the functions here: pools of the layer's
+//! whose heap size is chosen from the card's budget, by what they may hold
 //! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
 //! one size), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
@@ -105,7 +105,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
 struct Allocator {
     raw: *mut c_void,
     block: u64,
-};
+}
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
