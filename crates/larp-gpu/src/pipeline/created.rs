@@ -538,6 +538,20 @@ pub(crate) enum StoredShader {
 pub(crate) struct ListedShaders(HashMap<String, StoredShader>);
 
 impl ListedShaders {
+    /// In-memory constructor kept for unit tests and offline benchmarks.
+    /// Production replay uses `load` so it never holds a whole extra catalog.
+    #[cfg(test)]
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        let mut entries = HashMap::new();
+        visit_shaders(bytes, |full, container| {
+            entries.insert(
+                full.to_hex()[..16].to_owned(),
+                StoredShader::Bytes(full, container.to_vec()),
+            );
+        });
+        Self(entries)
+    }
+
     /// Read shader records one at a time instead of retaining the entire
     /// catalog Vec while the global shader table makes its own containers.
     /// A torn final length or body is ignored, matching `visit_shaders`.
@@ -1039,7 +1053,8 @@ mod tests {
         let stored = ListedShaders::new(&bytes);
         let [mut programs, mut kills, mut asked, mut went_on, mut changed, mut failed] = [0usize; 6];
         let mut named = Vec::new();
-        for (short, (_, container, _)) in &stored.0 {
+        for (short, stored_shader) in &stored.0 {
+            let StoredShader::Bytes(_, container) = stored_shader else { continue };
             let n = live_quad_kills(container);
             if n == 0 {
                 continue;
@@ -1094,7 +1109,8 @@ mod tests {
         let mut failed: Vec<(String, String)> = stored
             .0
             .iter()
-            .filter_map(|(short, (_, container, _))| {
+            .filter_map(|(short, stored_shader)| {
+                let StoredShader::Bytes(_, container) = stored_shader else { return None };
                 larp_shader::emit::translate(container).err().map(|e| (short.clone(), e.to_string()))
             })
             .collect();
@@ -1123,7 +1139,12 @@ mod tests {
             for r in &recipes {
                 for (stage, short) in &r.shaders {
                     let s = if fast { stored.resolve(stage, short).unwrap() }
-                        else { super::super::shader(stage, stored.0.get(short).unwrap().1) };
+                        else {
+                            let StoredShader::Bytes(_, container) = stored.0.get(short).unwrap() else {
+                                panic!("offline benchmark starts with an in-memory shader record");
+                            };
+                            super::super::shader(stage, container)
+                        };
                     fingerprint.update(s.stage.as_bytes());
                     fingerprint.update(s.hash.as_bytes());
                     used += 1;
