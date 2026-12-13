@@ -78,12 +78,34 @@ fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// Default size of a heap in the texture pools. The allocator can choose
+/// smaller or larger blocks once, from the card's budget and remaining headroom.
 pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_STREAMING: u64 = 128 << 20;
+
+/// Select the heap size before the allocator is initialized. Smaller blocks
+/// reduce stranded VRAM when the budget is tight; larger blocks reduce heap
+/// creation churn when the card has ample room.
+fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    match figures {
+        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => BLOCK_COMPACT,
+        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        _ => BLOCK,
+    }
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
-struct Allocator(*mut c_void);
+struct Allocator {
+    raw: *mut c_void,
+    block: u64,
+};
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
 unsafe impl Send for Allocator {}
@@ -92,7 +114,21 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// The heap size actually selected for this run (the default before the
+/// first placed texture initializes the allocator).
+pub(crate) fn block() -> u64 {
+    ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(BLOCK, |a| a.block)
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    if let Some(allocator) = ALLOCATOR.get() {
+        return allocator.as_ref();
+    }
+    // Ask for the budget before initializing the OnceLock: cardmem's first
+    // sample also asks texheap::bytes(), which must observe an uninitialized
+    // allocator rather than re-enter its initializer.
+    let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
+    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -102,16 +138,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, allocator_flags(), &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                    Ok(Allocator { raw: allocator, block })
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        "placed textures: host textures cut from D3D12 Memory Allocator's pools; heap size {} MB",
+                        block >> 20
                     );
                     Some(allocator)
                 }
@@ -123,7 +158,6 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         })
         .as_ref()
 }
-
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -137,12 +171,12 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(allocator.block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
         larp_d3d12ma_texture(
-            allocator.0,
+            allocator.raw,
             host.device.as_raw(),
             desc,
             state.0,
@@ -189,7 +223,7 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
 }
 
@@ -201,8 +235,42 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+        larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+        larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+
+#[cfg(test)]
+mod block_size_tests {
+    use super::{BLOCK, BLOCK_COMPACT, BLOCK_STREAMING, select_block_size};
+    use crate::cardmem::Figures;
+
+    const GIB: u64 = 1 << 30;
+
+    fn card(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    #[test]
+    fn block_size_tracks_vram_budget_and_headroom() {
+        assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, card(9 * GIB, 0)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
+        assert_eq!(select_block_size(None, card(12 * GIB, 0)), BLOCK);
+        assert_eq!(select_block_size(None, card(16 * GIB, 0)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(16 * GIB, 11 * GIB)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(16 * GIB, 12 * GIB)), BLOCK_COMPACT);
+    }
+
+    #[test]
+    fn explicit_heap_size_override_is_validated_and_takes_precedence() {
+        assert_eq!(select_block_size(Some(" 8 "), card(16 * GIB, 0)), 8 << 20);
+        assert_eq!(select_block_size(Some("128"), card(5 * GIB, 0)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("256"), None), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), card(5 * GIB, 0)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), None), BLOCK);
+        assert_eq!(select_block_size(Some("auto"), None), BLOCK);
+    }
 }
