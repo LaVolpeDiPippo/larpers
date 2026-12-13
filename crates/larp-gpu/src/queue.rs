@@ -538,7 +538,7 @@ fn drain_held_with_value(
                         _ => unreachable!(),
                     }
                     if held.is_empty() {
-                        lock(&WAITING).retain(|&w| w != q);
+                        unmark_waiting(q as This);
                     }
                     forced_backstop = true;
                 }
@@ -595,7 +595,7 @@ pub(crate) fn release_held(by: Releaser) {
 /// deferred, then allow only the presenting queue to pass an unmet wait.
 /// This preserves waits on unrelated compute/direct queues.
 fn release_held_at_present(late: bool, presenting: This) {
-    if lock(&WAITING).is_empty() {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
