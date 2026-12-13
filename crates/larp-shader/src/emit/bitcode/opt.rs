@@ -1092,9 +1092,10 @@ impl Module {
             if then_block == else_block {
                 continue;
             }
+            let mut block_changed = false;
             loop {
                 let V::Inst(inst) = condition else { break };
-                let Op::Bin(Bin::Xor, left, right) = self.insts[inst as usize].op else {
+                let Op::Bin(Bin::Xor, left, right) = &self.insts[inst as usize].op else {
                     break;
                 };
                 // Boolean NOT is XOR with the single-bit value one, and only
@@ -1103,18 +1104,19 @@ impl Module {
                 if self.int_bits(ty) != Some(1) {
                     break;
                 }
-                if self.int_k(left) == Some((1, 1)) {
-                    condition = right;
-                } else if self.int_k(right) == Some((1, 1)) {
-                    condition = left;
+                if self.int_k(*left) == Some((1, 1)) {
+                    condition = *right;
+                } else if self.int_k(*right) == Some((1, 1)) {
+                    condition = *left;
                 } else {
                     break;
                 }
                 std::mem::swap(&mut then_block, &mut else_block);
-                changed = true;
+                block_changed = true;
             }
-            if changed {
+            if block_changed {
                 self.blocks[block].term = Some(Term::CondBr(condition, then_block, else_block));
+                changed = true;
             }
         }
         changed
