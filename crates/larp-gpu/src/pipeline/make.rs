@@ -1751,8 +1751,7 @@ fn available_physical_ram() -> Option<u64> {
         ..unsafe { std::mem::zeroed() }
     };
     // SAFETY: dwLength is set to the exact structure size.
-    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0 && memory.ullAvailPhys > 0)
-        .then_some(memory.ullAvailPhys)
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullAvailPhys)
 }
 
 fn worker_count() -> (usize, usize) {
@@ -1793,7 +1792,7 @@ fn worker_count() -> (usize, usize) {
     if asked.is_none() {
         let before = (workers, while_held);
         (workers, while_held) = fit_to_free_ram(before, available_physical_ram());
-        if (before != (workers, while_held) {
+        if before != (workers, while_held) {
             tracing::info!(
                 before_steady = before.0,
                 before_held = before.1,
