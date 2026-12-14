@@ -5393,22 +5393,15 @@ impl<'a> Lower<'a> {
         }
         if rdna4_float() & RDNA4_FLOAT_LEGACY_MUL != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let known_nonzero = |lower: &Self, value: V| {
-                lower.s.m.float_k(value).is_some_and(|constant| constant != 0.0 && constant.is_finite())
+                lower.s.m.f32_value(value).is_some_and(|constant| constant != 0.0 && constant.is_finite())
             };
-            if a == b || (fa && fb) || known_nonzero(self, a) || known_nonzero(self, b) {
+            if a == b || known_nonzero(self, a) || known_nonzero(self, b) {
                 return m;
             }
             let zero = self.s.m.f32(0);
-            let checked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
-                _ => {
-                    let (a_abs, b_abs) = (self.unary(6, a), self.unary(6, b));
-                    self.binary(36, a_abs, b_abs)
-                }
-            };
+            let (a_abs, b_abs) = (self.unary(6, a), self.unary(6, b));
+            let checked = self.binary(36, a_abs, b_abs);
             let is_zero = self.s.m.cmp(c, pred::OEQ, checked, zero);
             return self.s.m.select(c, is_zero, zero, m);
         }
