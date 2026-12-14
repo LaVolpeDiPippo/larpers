@@ -198,14 +198,29 @@ fn on_wine() -> bool {
     })
 }
 
-/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
-/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
-fn windows_switch(name: &str) -> bool {
-    match std::env::var(name).ok().as_deref().map(str::trim) {
+/// The AMD-package native-Windows translator defaults from LarpCity v1.4.
+/// Keep these optimizations AMD-specific in this build: other vendors and Wine
+/// retain their native translation unless a user explicitly overrides a switch.
+pub const WINDOWS_AMD_DEFAULTS: bool = true;
+
+fn windows_amd_switch_for(
+    value: Option<&str>,
+    is_amd: bool,
+    on_wine: bool,
+) -> bool {
+    match value.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !on_wine(),
+        _ => WINDOWS_AMD_DEFAULTS && is_amd && !on_wine,
     }
+}
+
+fn windows_amd_switch(name: &str) -> bool {
+    windows_amd_switch_for(
+        std::env::var(name).ok().as_deref(),
+        lower::host_is_amd(),
+        on_wine(),
+    )
 }
 
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
@@ -215,12 +230,12 @@ fn windows_switch(name: &str) -> bool {
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
 /// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
-/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
+/// native Windows AMD (measured on RX 7900 XT), off on other vendors and under Wine;
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+    *ON.get_or_init(|| windows_amd_switch("LARP_LOOP_EXIT"))
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
@@ -228,12 +243,12 @@ pub fn loop_exit() -> bool {
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
 /// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
-/// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
+/// on other vendors and under Wine; `0` / `1` say otherwise. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
 /// takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+    *ON.get_or_init(|| windows_amd_switch("LARP_JOIN_EDGES"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1481,5 +1496,30 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_amd_switch_tests {
+    use super::{windows_amd_switch_for, WINDOWS_AMD_DEFAULTS};
+
+    #[test]
+    fn native_windows_defaults_are_scoped_to_amd_build_and_adapter() {
+        assert!(WINDOWS_AMD_DEFAULTS);
+        assert!(windows_amd_switch_for(None, true, false));
+        assert!(!windows_amd_switch_for(None, false, false));
+        assert!(!windows_amd_switch_for(None, true, true));
+    }
+
+    #[test]
+    fn explicit_overrides_win_without_enabling_other_vendor_defaults() {
+        for wine in [false, true] {
+            for amd in [false, true] {
+                assert!(windows_amd_switch_for(Some(" 1 "), amd, wine));
+                assert!(!windows_amd_switch_for(Some(" 0 "), amd, wine));
+            }
+        }
+        assert!(!windows_amd_switch_for(Some("junk"), false, false));
+        assert!(windows_amd_switch_for(Some("junk"), true, false));
     }
 }
