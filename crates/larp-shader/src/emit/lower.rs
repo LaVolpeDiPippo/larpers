@@ -5301,10 +5301,29 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         if rdna4_float() & RDNA4_FLOAT_MED3 != 0 {
-            let lo = self.binary(36, a, b);
-            let hi = self.binary(35, a, b);
-            let t = self.binary(36, hi, third);
-            return self.binary(35, lo, t);
+            // The median may be reduced to a clamp only when exactly two
+            // operands are compile-time constants and neither is NaN.
+            // Keeping the general NaN path below is essential: the console
+            // returns the minimum of the three when any operand is NaN.
+            let constants = [a, b, third].map(|value| self.s.m.float_k(value));
+            let clamp = match constants {
+                [None, Some(lo), Some(hi)] => Some((a, b, third, lo, hi)),
+                [Some(lo), None, Some(hi)] => Some((b, a, third, lo, hi)),
+                [Some(lo), Some(hi), None] => Some((third, a, b, lo, hi)),
+                _ => None,
+            };
+            if let Some((value, low_value, high_value, low, high)) = clamp
+                && !low.is_nan()
+                && !high.is_nan()
+            {
+                let (low_value, high_value) = if low.total_cmp(&high).is_le() {
+                    (low_value, high_value)
+                } else {
+                    (high_value, low_value)
+                };
+                let raised = self.binary(35, value, low_value);
+                return self.binary(36, raised, high_value);
+            }
         }
         let c = self.cur;
         let lo = self.binary(36, a, b);
@@ -5394,7 +5413,7 @@ impl<'a> Lower<'a> {
         if rdna4_float() & RDNA4_FLOAT_LEGACY_MUL != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let known_nonzero = |lower: &Self, value: V| {
-                lower.s.m.f32_value(value).is_some_and(|constant| constant != 0.0 && constant.is_finite())
+                lower.s.m.float_k(value).is_some_and(|constant| constant != 0.0 && constant.is_finite())
             };
             if a == b || known_nonzero(self, a) || known_nonzero(self, b) {
                 return m;
