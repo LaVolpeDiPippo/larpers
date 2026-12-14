@@ -1118,10 +1118,63 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// Approximate bytes and entries currently queued in `larp-reaper`.
+/// The byte estimate gives unknown-size objects a conservative charge, and
+/// the entry cap also bounds batches whose allocator size is not available.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_ADMISSION: Mutex<()> = Mutex::new(());
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_ENTRY_BUDGET: usize = 4096;
+const REAPER_MIN_ENTRY_BYTES: usize = 4096;
+const REAPER_UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
+
+/// Minimum accounted bytes for one release-only object. A zero estimate is
+/// unknown, not free: charge it as one MiB instead of bypassing the budget.
+fn reaper_entry_bytes(bytes: usize) -> usize {
+    if bytes == 0 { REAPER_UNKNOWN_ENTRY_BYTES } else { bytes.max(REAPER_MIN_ENTRY_BYTES) }
+}
+
+/// Both limits are checked together while `REAPER_ADMISSION` is held.
+fn reaper_has_room(queued_entries: usize, queued_bytes: usize, add_entries: usize, add_bytes: usize) -> bool {
+    queued_entries.checked_add(add_entries).is_some_and(|n| n <= REAPER_ENTRY_BUDGET)
+        && queued_bytes.checked_add(add_bytes).is_some_and(|n| n <= REAPER_BYTE_BUDGET)
+}
+
+/// Reserve and enqueue a release-only batch, or return it for inline drop.
+/// The admission mutex makes the two counters a single bounded reservation.
+fn reaper_enqueue(bytes: usize, batch: Vec<ReleaseEntry>) -> Result<(), Vec<ReleaseEntry>> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let entries = batch.len();
+    let Some(tx) = reaper_tx() else {
+        return Err(batch);
+    };
+    let _admission = REAPER_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    let queued_entries = REAPER_ENTRIES.load(Ordering::Relaxed);
+    let queued_bytes = REAPER_BYTES.load(Ordering::Relaxed);
+    if !reaper_has_room(queued_entries, queued_bytes, entries, bytes) {
+        return Err(batch);
+    }
+    REAPER_ENTRIES.store(queued_entries + entries, Ordering::Relaxed);
+    REAPER_BYTES.store(queued_bytes + bytes, Ordering::Relaxed);
+    match tx.try_send((bytes, entries, batch)) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full((bytes, entries, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((bytes, entries, batch))) => {
+            REAPER_ENTRIES.fetch_sub(entries, Ordering::Relaxed);
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            Err(batch)
+        }
+    }
+}
+
+fn release_batch_bytes(batch: &[ReleaseEntry]) -> usize {
+    batch.iter().fold(0usize, |total, (_, bytes, _)| {
+        total.saturating_add(reaper_entry_bytes(*bytes))
+    })
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     let started = STARTED.load(Ordering::Acquire);
@@ -1137,11 +1190,11 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         .push((started, bytes, Box::new(object)));
 }
 
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
+fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, Vec<ReleaseEntry>)>(64);
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
@@ -1152,11 +1205,11 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                while let Ok((bytes, batch)) = rx.recv() {
+                while let Ok((bytes, entries, batch)) = rx.recv() {
                     drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
+                    let _admission = REAPER_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+                    REAPER_ENTRIES.fetch_sub(entries, Ordering::Relaxed);
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
                 }
             })
             .ok()
@@ -1169,7 +1222,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// and within both its byte and entry budgets, falling back to inline drop otherwise.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1198,57 +1251,52 @@ fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
+    if crate::perf_flags::opt_release_held() {
+        let batch_bytes = release_batch_bytes(&release_done);
+        if let Err(batch) = reaper_enqueue(batch_bytes, release_done) {
+            drop(batch);
         }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+    } else {
+        drop(release_done);
     }
-    drop(release_done);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
+    if crate::perf_flags::opt_release_held() {
+        let entry: ReleaseEntry = (0, bytes, Box::new(object));
+        let batch_bytes = reaper_entry_bytes(bytes);
+        if let Err(mut batch) = reaper_enqueue(batch_bytes, vec![entry]) {
+            drop(batch.pop());
         }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    } else {
+        drop(object);
     }
-    drop(object);
+}
+
+#[cfg(test)]
+mod reaper_budget_tests {
+    use super::{reaper_entry_bytes, reaper_has_room, REAPER_BYTE_BUDGET, REAPER_ENTRY_BUDGET,
+        REAPER_MIN_ENTRY_BYTES, REAPER_UNKNOWN_ENTRY_BYTES};
+
+    #[test]
+    fn unknown_and_tiny_objects_have_a_nonzero_charge() {
+        assert_eq!(reaper_entry_bytes(0), REAPER_UNKNOWN_ENTRY_BYTES);
+        assert_eq!(REAPER_UNKNOWN_ENTRY_BYTES, REAPER_BYTE_BUDGET / 64);
+        assert_eq!(reaper_entry_bytes(1), REAPER_MIN_ENTRY_BYTES);
+        assert_eq!(reaper_entry_bytes(REAPER_MIN_ENTRY_BYTES + 1), REAPER_MIN_ENTRY_BYTES + 1);
+    }
+
+    #[test]
+    fn both_reaper_limits_are_enforced_without_overflow() {
+        assert!(reaper_has_room(0, 0, 1, REAPER_UNKNOWN_ENTRY_BYTES));
+        assert!(reaper_has_room(REAPER_ENTRY_BUDGET - 1, 0, 1, 0));
+        assert!(!reaper_has_room(REAPER_ENTRY_BUDGET, 0, 1, 0));
+        assert!(!reaper_has_room(0, REAPER_BYTE_BUDGET, 1, 1));
+        assert!(!reaper_has_room(usize::MAX, 0, 1, 0));
+        assert!(!reaper_has_room(0, usize::MAX, 0, 1));
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
