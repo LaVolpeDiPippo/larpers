@@ -124,6 +124,35 @@ pub(crate) fn is_rdna4() -> bool {
     RDNA4.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the active adapter is the RX 9060 XT / RX 9060 family (PCI ID 0x7590).
+static RX9060: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_rx9060(on: bool) {
+    RX9060.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn is_rx9060() -> bool {
+    RX9060.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn is_rx9060_adapter(is_amd: bool, device_id: u32) -> bool {
+    is_amd && device_id == 0x7590
+}
+
+#[cfg(test)]
+mod rx9060_tests {
+    use super::is_rx9060_adapter;
+
+    #[test]
+    fn rx9060_optimization_gate_uses_only_the_amd_7590_device_id() {
+        assert!(is_rx9060_adapter(true, 0x7590));
+        assert!(!is_rx9060_adapter(false, 0x7590));
+        assert!(!is_rx9060_adapter(true, 0x7550));
+        assert!(!is_rx9060_adapter(true, 0x7551));
+        assert!(!is_rx9060_adapter(true, 0x7591));
+    }
+}
+
 /// Exact DXGI IDs confirmed for RDNA4 products. Unknown IDs deliberately stay on
 /// the generic shader lowering; do not replace this whitelist with a broad range.
 const RDNA4_DEVICE_IDS: [u32; 3] = [
