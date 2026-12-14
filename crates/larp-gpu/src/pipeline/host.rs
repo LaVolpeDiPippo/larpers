@@ -1327,7 +1327,7 @@ mod rdna4_root_constants_tests {
             &[
                 (8, D3D12_SHADER_VISIBILITY_PIXEL),
                 (0, D3D12_SHADER_VISIBILITY_VERTEX),
-                (2, D3D12_SHADER_VISIBILITY_COMPUTE),
+                (2, D3D12_SHADER_VISIBILITY_ALL),
             ],
         );
         assert_eq!(assigned, vec![Some((1, 8)), None, Some((2, 2))]);
