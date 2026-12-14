@@ -716,8 +716,9 @@ unsafe impl Send for Op {}
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 const AHEAD_QUEUE_PLACES: usize = 1024;
-/// Bound speculative allocations separately from the card's full texture budget.
-/// A texture larger than this may still be made as the single in-flight item.
+/// Soft admission target for successful speculative placements awaiting a drain.
+/// It is checked before each worker allocation; concurrent/in-flight or oversized
+/// textures can temporarily take the pending total above this target.
 const AHEAD_GPU_BUDGET: u64 = 512 << 20;
 
 /// Consult memory pressure only on the pre-creator workers, never while the
