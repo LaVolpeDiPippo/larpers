@@ -19,6 +19,23 @@ fn missing_replacement_sources_are_a_build_error() {
     assert!(error.contains(&*missing.to_string_lossy()));
 }
 
+/// AMD's Windows driver can remove the D3D12 device when a shadow query helper is
+/// emitted as an out-of-line DXIL function call. Keep all replacement shader sources inline.
+#[test]
+fn no_replacement_keeps_a_function_out_of_line() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let sources: Vec<_> = shader_sources::source_files(&dir)
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli"))
+        .collect();
+    assert!(!sources.is_empty());
+    for path in sources {
+        let source = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        assert!(!source.contains("[noinline]"), "{}", path.display());
+    }
+}
+
 #[test]
 fn an_error_while_listing_is_not_a_partial_source_set() {
     let sources = std::path::Path::new("shaders/replace");
