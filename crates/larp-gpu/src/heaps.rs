@@ -70,7 +70,6 @@ const RX9060_FIXED_TILE_QUARANTINE_MS: u64 = 5_000;
 /// A small, reusable cache after the quarantine has elapsed (4 * 4 MiB).
 const RX9060_FIXED_TILE_SPARES: usize = 4;
 const RX9060_FIXED_TILE_PRESSURE_SPARES: usize = 1;
-const RX9060_FIXED_TILE_PRESSURE_IDLE_MS: u64 = 1_000;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,14 +518,10 @@ fn rx9060_fixed_tile_retire_indices(mut idle: Vec<(u64, usize)>, keep: usize) ->
     idle.into_iter().take(retire).map(|(_, index)| index).collect()
 }
 
-/// Release only aged, completely empty fixed-tile heaps. Keep a small reusable
-/// reserve; under VRAM/RAM pressure both the grace period and reserve shrink.
+/// Release only aged, completely empty fixed-tile heaps. The five-second
+/// quarantine never shrinks: pressure reduces only the reusable spare count.
 fn trim_rx9060_fixed_tile_spares(now: u64, pressure: bool) {
-    let idle_ms = if pressure {
-        RX9060_FIXED_TILE_PRESSURE_IDLE_MS
-    } else {
-        RX9060_FIXED_TILE_QUARANTINE_MS
-    };
+    let idle_ms = RX9060_FIXED_TILE_QUARANTINE_MS;
     let keep = if pressure {
         RX9060_FIXED_TILE_PRESSURE_SPARES
     } else {
