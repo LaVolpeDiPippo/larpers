@@ -509,12 +509,11 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    child.env("LARP_RT", "hardware");
+    if !launch.subrender_auto {
+        child.env("LARP_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
+    }
     child
-        .env("LARP_RT", "hardware")
-        .env(
-            "LARP_SUBRENDER_WORKERS",
-            launch.subrender_workers.to_string(),
-        )
         .env(
             "LARP_LAZY_PIPELINES",
             if launch.lazy_pipelines { "1" } else { "0" },
