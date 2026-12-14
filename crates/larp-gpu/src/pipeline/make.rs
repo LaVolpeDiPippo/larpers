@@ -2428,10 +2428,13 @@ fn is_bad_key(key: &str) -> bool {
 }
 
 /// Whether the driver's compiler crashes are caught
-/// (`LARP_COMPILER_GUARD=0`: not).
+/// (default: AMD host only; `LARP_COMPILER_GUARD=0`: not, `=1`: force on).
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_COMPILER_GUARD")
+            .map_or_else(|_| amd_host(), |value| value.trim() != "0")
+    })
 }
 
 /// Worker threads that can be told apart by the guard, over the run.
