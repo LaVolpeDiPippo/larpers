@@ -645,9 +645,12 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
                     while let Ok(batch) = receive.recv() {
                         for hosted in batch {
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                // A speculative failure is not cached: the ordered drain
-                                // may retry after the frame's memory trim.
-                                let _ = hosted.try_precreate();
+                                // Share the same pending-VRAM and host-RAM guard as the
+                                // dedicated ahead worker. Failed speculative placement is
+                                // not cached; the ordered drain can retry after memory trim.
+                                if can_precreate() {
+                                    let _ = hosted.try_precreate();
+                                }
                             }));
                         }
                     }
@@ -717,6 +720,14 @@ const AHEAD_QUEUE_PLACES: usize = 1024;
 /// A texture larger than this may still be made as the single in-flight item.
 const AHEAD_GPU_BUDGET: u64 = 512 << 20;
 
+/// Consult memory pressure only on the pre-creator workers, never while the
+/// mip operation queue is locked.
+fn can_precreate() -> bool {
+    crate::texevents::precreated_pending_bytes() < AHEAD_GPU_BUDGET
+        && !crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
+        && crate::host::host_ram_ok()
+}
+
 fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<std::sync::Weak<Hosted>>> {
     static THREAD: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<std::sync::Weak<Hosted>>>> =
         std::sync::OnceLock::new();
@@ -726,10 +737,7 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<std::sync::Weak
             crate::host::frame_thread();
             larp_tracy::thread_name("larp-mips-ahead");
             while let Ok(weak) = receive.recv() {
-                if crate::texevents::precreated_pending_bytes() >= AHEAD_GPU_BUDGET
-                    || crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
-                    || !crate::host::host_ram_ok()
-                {
+                if !can_precreate() {
                     continue;
                 }
                 let Some(hosted) = weak.upgrade() else { continue };
@@ -752,11 +760,9 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<std::sync::Weak
 /// does not keep a texture alive, and a full queue is harmless: the drain remains
 /// responsible for making the resource and preserving every copy.
 fn ahead(hosted: &std::sync::Arc<Hosted>) {
-    if hosted.made().is_some() || hosted.unmade()
-        || crate::texevents::precreated_pending_bytes() >= AHEAD_GPU_BUDGET
-        || crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
-        || !crate::host::host_ram_ok()
-    {
+    // Only cheap, non-blocking checks here: queue() may still hold OPS.
+    // The worker performs the VRAM/host-RAM checks immediately before allocation.
+    if hosted.made().is_some() || hosted.unmade() {
         return;
     }
     if let Some(send) = ahead_thread() {
