@@ -242,8 +242,8 @@ pub fn loop_exit() -> bool {
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
-/// on other vendors and under Wine; `0` / `1` say otherwise. Part of the
+/// Exact: no instruction moves. On by default on native Windows AMD (measured on an
+/// RX 7900 XT), off on other vendors and under Wine; `0` / `1` say otherwise. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
 /// takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
