@@ -591,6 +591,8 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Start the non-blocking texture pre-creator before taking the handles lock.
+    let _ = ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -643,7 +645,9 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
                     while let Ok(batch) = receive.recv() {
                         for hosted in batch {
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let _ = hosted.texture(crate::texevents::Maker::Drain);
+                                // A speculative failure is not cached: the ordered drain
+                                // may retry after the frame's memory trim.
+                                let _ = hosted.try_precreate();
                             }));
                         }
                     }
@@ -669,7 +673,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
 }
 
 fn burst_workers(cpus: usize) -> usize {
-    (cpus / 2).saturating_sub(1).min(3)
+    (cpus / 2).saturating_sub(1).min(2)
 }
 
 #[cfg(test)]
@@ -682,8 +686,8 @@ mod burst_tests {
         assert_eq!(burst_workers(2), 0);
         assert_eq!(burst_workers(4), 1);
         assert_eq!(burst_workers(6), 2);
-        assert_eq!(burst_workers(12), 3);
-        assert_eq!(burst_workers(64), 3);
+        assert_eq!(burst_workers(12), 2);
+        assert_eq!(burst_workers(64), 2);
     }
 }
 
@@ -708,8 +712,78 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+const AHEAD_QUEUE_PLACES: usize = 1024;
+/// Bound speculative allocations separately from the card's full texture budget.
+/// A texture larger than this may still be made as the single in-flight item.
+const AHEAD_GPU_BUDGET: u64 = 512 << 20;
+
+fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<std::sync::Weak<Hosted>>> {
+    static THREAD: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<std::sync::Weak<Hosted>>>> =
+        std::sync::OnceLock::new();
+    THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<std::sync::Weak<Hosted>>(AHEAD_QUEUE_PLACES);
+        let work = move || {
+            crate::host::frame_thread();
+            larp_tracy::thread_name("larp-mips-ahead");
+            while let Ok(weak) = receive.recv() {
+                if crate::texevents::precreated_pending_bytes() >= AHEAD_GPU_BUDGET
+                    || crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
+                    || !crate::host::host_ram_ok()
+                {
+                    continue;
+                }
+                let Some(hosted) = weak.upgrade() else { continue };
+                if hosted.made().is_none() && !hosted.unmade() {
+                    let _ = hosted.try_precreate();
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(error) => {
+                tracing::warn!(%error, "mip handles: no texture pre-creator; ordered drains make textures as before");
+                None
+            }
+        }
+    }).as_ref()
+}
+
+/// Hand a newly queued texture to the background pre-creator. The weak reference
+/// does not keep a texture alive, and a full queue is harmless: the drain remains
+/// responsible for making the resource and preserving every copy.
+fn ahead(hosted: &std::sync::Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade()
+        || crate::texevents::precreated_pending_bytes() >= AHEAD_GPU_BUDGET
+        || crate::cardmem::figures().is_some_and(|f| f.used >= f.target())
+        || !crate::host::host_ram_ok()
+    {
+        return;
+    }
+    if let Some(send) = ahead_thread() {
+        let _ = send.try_send(std::sync::Arc::downgrade(hosted));
+    }
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let ops: Vec<Op> = ops.into_iter().collect();
+    if ops.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let from = queued.len();
+    queued.extend(ops);
+    let mut last: Option<&std::sync::Arc<Hosted>> = None;
+    for op in &queued[from..] {
+        let hosted = match op {
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. }
+            | Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        if last.is_none_or(|previous| !std::sync::Arc::ptr_eq(previous, hosted)) {
+            ahead(hosted);
+        }
+        last = Some(hosted);
+    }
 }
 
 /// What waits for the submission about to start, in order.
