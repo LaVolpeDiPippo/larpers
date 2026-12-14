@@ -2189,17 +2189,67 @@ impl Mine {
     }
 }
 
+/// Clears entry e's published key if it still answers generation.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
-/// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// (super::forget): entry i's view of generation answers no more.
+/// Called with the view table locked; returns whether entry i's page
+/// exists so the caller can retire any kept view after dropping VIEWS.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Retires the kept view of table entry i for generation after VIEWS has
+/// been dropped. The generation is rechecked under e.kept so a reused slot
+/// of a newer generation is preserved.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires kept views for entries collected while VIEWS was held, batching
+/// their destruction through the normal live-list ordering.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
