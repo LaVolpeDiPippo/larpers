@@ -1327,6 +1327,15 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     WORLD_LOAD_PHASES_DONE.store(true, Ordering::Release);
+    if WORLD_LOAD_HOLD_ENDED_MS.load(Ordering::Acquire) != 0 {
+        tracing::info!(
+            world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+            world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            commit_low = WORLD_LOAD_COMMIT_LOW.load(Ordering::Relaxed),
+            "pipelines: world-load retention finished; no further pipelines are marked to keep"
+        );
+    }
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
