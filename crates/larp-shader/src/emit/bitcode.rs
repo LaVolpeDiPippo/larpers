@@ -378,6 +378,32 @@ impl Module {
         }
     }
 
+    /// The value of an f32 constant, also following a bitcast from an i32.
+    /// Used only for lowering decisions; unknown values remain on the exact path.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    let (ty, value) = &self.consts[i as usize];
+                    return match value {
+                        Const::Float(bits) => Some(f32::from_bits(*bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(*bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = *inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
