@@ -239,6 +239,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     } else {
         std::env::var(var).ok()?
     };
+    parse_env_value(s, var, &text)
+}
+
+/// Parses an environment value without reading process-global state.
+/// Keeping this separate makes the validation deterministic and testable.
+fn parse_env_value(s: &Setting, var: &str, text: &str) -> Option<(String, f64)> {
     let value = match s.target {
         Target::UpscalerScale => {
             // Accept the same preset names as upscaler_mode in settings.ini,
@@ -1165,7 +1171,7 @@ mod upscaler_scale_env_tests {
     use super::*;
     use larp_game::settings::{Setting, Target, SETTINGS};
 
-    fn scale_from_env(value: &str) -> Option<(String, f64)> {
+    fn scale_from_text(value: &str) -> Option<(String, f64)> {
         const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
         let default = SETTINGS
             .iter()
@@ -1175,34 +1181,29 @@ mod upscaler_scale_env_tests {
             env: Some(VAR),
             ..*default
         };
-        // SAFETY: this test uses a unique variable name and removes it before returning.
-        unsafe { std::env::set_var(VAR, value) };
-        let parsed = env(&setting);
-        // SAFETY: paired with the set above; no other code reads this test-only variable.
-        unsafe { std::env::remove_var(VAR) };
-        parsed
+        parse_env_value(&setting, VAR, value)
     }
 
     #[test]
-    fn upscaler_scale_environment_accepts_menu_preset_names() {
+    fn upscaler_scale_value_accepts_menu_preset_names() {
         assert_eq!(
-            scale_from_env("quality"),
+            scale_from_text("quality"),
             Some(("quality".to_owned(), 2.0 / 3.0))
         );
         assert_eq!(
-            scale_from_env(" Ultra Performance "),
+            scale_from_text(" Ultra Performance "),
             Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
         );
         assert_eq!(
-            scale_from_env("NATIVE"),
+            scale_from_text("NATIVE"),
             Some(("NATIVE".to_owned(), 1.0))
         );
     }
 
     #[test]
-    fn upscaler_scale_environment_keeps_numeric_compatibility() {
-        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
-        assert_eq!(scale_from_env("0.2"), None);
-        assert_eq!(scale_from_env("junk"), None);
+    fn upscaler_scale_value_keeps_numeric_compatibility() {
+        assert_eq!(scale_from_text("0.75"), Some(("0.75".to_owned(), 0.75)));
+        assert_eq!(scale_from_text("0.2"), None);
+        assert_eq!(scale_from_text("junk"), None);
     }
 }
