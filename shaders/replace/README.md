@@ -12,6 +12,7 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- No `[noinline]`: AMD's native Windows driver has removed the D3D12 device (0x887A0020) when compiling function calls left out of line in the DXIL of the shadow-query replacements. The `shader_sources` test keeps every replacement source free of this attribute.
 
 ## Descriptor heap layouts
 
