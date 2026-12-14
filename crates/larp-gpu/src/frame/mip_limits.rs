@@ -7,12 +7,14 @@
 //! build reads; it never mutates the title's job or retains its pointer.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const NATIVE: u32 = 4;
 /// Zero until the exact-build eligibility detour has actually been installed.
 static QUARTERS: AtomicU32 = AtomicU32::new(0);
+/// Updated once at frame origin, not once for every texture eligibility check.
+static PRESSURE: AtomicBool = AtomicBool::new(false);
 static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
 
 pub fn enable() {
@@ -37,10 +39,12 @@ pub(super) fn frame() {
         return;
     }
     let target = super::clock_interval();
+    let pressure = under_pressure();
     let quarters = {
         let mut previous = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-        sample(&mut previous, Instant::now(), target, under_pressure())
+        sample(&mut previous, Instant::now(), target, pressure)
     };
+    PRESSURE.store(pressure, Relaxed);
     QUARTERS.store(quarters, Relaxed);
 }
 
@@ -73,7 +77,7 @@ pub struct Scale(u32);
 
 pub fn scale() -> Option<Scale> {
     let quarters = QUARTERS.load(Relaxed);
-    (quarters > NATIVE && !under_pressure()).then_some(Scale(quarters))
+    (quarters > NATIVE && !PRESSURE.load(Relaxed)).then_some(Scale(quarters))
 }
 
 impl Scale {
