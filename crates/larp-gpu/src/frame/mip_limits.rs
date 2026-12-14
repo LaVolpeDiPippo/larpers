@@ -64,6 +64,7 @@ fn sample(previous: &mut Option<Sample>, at: Instant, target: Duration, pressure
     if quarters <= NATIVE {
         return NATIVE;
     }
+    current.slow = true;
     if old.slow { quarters } else { NATIVE }
 }
 
