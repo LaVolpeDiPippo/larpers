@@ -5335,6 +5335,15 @@ mod build_range_tests {
     }
 
     #[test]
+    fn rehydrate_lease_range_bounds_a_full_build() {
+        const LEASE: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert_eq!(build_room(None, Some(LEASE)), LEASE);
+        assert!(build_writes(false, None, REBUILD) > build_room(None, Some(LEASE)));
+        assert!(build_writes(true, Some(LEASE), REBUILD) <= build_room(None, Some(LEASE)));
+    }
+
+    #[test]
     fn a_sparse_span_and_title_range_both_bound_the_build() {
         assert_eq!(build_room(Some(2048), Some(4096)), 2048);
         assert_eq!(build_room(Some(8192), Some(4096)), 4096);
