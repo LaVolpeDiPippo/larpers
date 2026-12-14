@@ -22,6 +22,19 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether an opt-in performance feature was explicitly enabled.
+fn flag_explicit_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -74,12 +87,18 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")
 }
 
-/// Allow FSR interpolation to overlap the next title frame on async compute.
-/// Enabled by default on the verified RDNA4 AMD swap-chain path; set
-/// LARP_FSR_FG_ASYNC=0 to force the lower-memory synchronous path.
+/// Allow FSR interpolation to overlap the next title frame on AMD's
+/// asynchronous workload path. This stays opt-in: a sibling native-Windows
+/// RDNA4 VODKA build reported device removal with asynchronous compute on an
+/// RX 9070 XT, so the 9060 XT should use the synchronous path until verified
+/// on that exact adapter/driver. Set LARP_FSR_FG_ASYNC=1 to A/B test it.
 pub(crate) fn fsr_fg_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FSR_FG_ASYNC", "FSR frame-generation async compute")
+    *ON.get_or_init(|| {
+        let on = flag_explicit_on(std::env::var_os("LARP_FSR_FG_ASYNC").as_deref());
+        tracing::info!(on, "perf: FSR frame-generation async compute (LARP_FSR_FG_ASYNC; explicit opt-in)");
+        on
+    })
 }
 
 pub(crate) fn opt_release_held() -> bool {
@@ -146,6 +165,17 @@ mod tests {
     fn zero_or_off_turn_it_off_even_with_spaces() {
         for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
             assert!(!flag_on(Some(OsStr::new(v))), "{v:?} should turn the flag off");
+        }
+    }
+
+    #[test]
+    fn async_fsr_is_enabled_only_by_an_explicit_true_value() {
+        use super::flag_explicit_on;
+        assert!(!flag_explicit_on(None));
+        assert!(!flag_explicit_on(Some(OsStr::new("0"))));
+        assert!(!flag_explicit_on(Some(OsStr::new("off"))));
+        for v in ["1", "on", "TRUE", " yes ", "\t1\r\n"] {
+            assert!(flag_explicit_on(Some(OsStr::new(v))), "{v:?} should opt in");
         }
     }
 }
