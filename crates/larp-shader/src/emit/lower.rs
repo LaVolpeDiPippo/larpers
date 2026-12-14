@@ -2060,6 +2060,63 @@ pub fn rdna4_f16_enabled() -> bool {
     rdna4_for(host_is_rdna4(), switch(&S, "LARP_RDNA4_F16"))
 }
 
+/// RDNA4-native float lowering bits. Each enabled form replaces a multi-instruction
+/// compatibility sequence with the corresponding RDNA4 scalar/vector operation.
+const RDNA4_FLOAT_MAX_MIN: u32 = 1;
+const RDNA4_FLOAT_LEGACY_MUL: u32 = 2;
+const RDNA4_FLOAT_MED3: u32 = 4;
+const RDNA4_FLOAT_FRACT: u32 = 8;
+const RDNA4_FLOAT_ALL: u32 = 15;
+
+fn parse_rdna4_float_mask(value: Option<&str>) -> u32 {
+    let Some(value) = value else { return RDNA4_FLOAT_ALL };
+    let value = value.trim();
+    if value == "0" || value.eq_ignore_ascii_case("off") {
+        return 0;
+    }
+    if value == "1" || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("all") {
+        return RDNA4_FLOAT_ALL;
+    }
+    let parsed = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map(|hex| u32::from_str_radix(hex, 16).ok())
+        .unwrap_or_else(|| value.parse::<u32>().ok());
+    parsed.map_or(RDNA4_FLOAT_ALL, |bits| bits & RDNA4_FLOAT_ALL)
+}
+
+fn rdna4_float_for(is_rdna4: bool, value: Option<&str>) -> u32 {
+    if is_rdna4 { parse_rdna4_float_mask(value) } else { 0 }
+}
+
+/// Effective LARP_RDNA4_FLOAT mask. These instruction substitutions are
+/// restricted to positively identified RDNA4 adapters on native Windows;
+/// other GPUs retain the exact general lowering.
+pub fn rdna4_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("LARP_RDNA4_FLOAT").ok();
+        rdna4_float_for(host_is_rdna4(), value.as_deref())
+    })
+}
+
+#[cfg(test)]
+mod rdna4_float_tests {
+    use super::{RDNA4_FLOAT_ALL, rdna4_float_for};
+
+    #[test]
+    fn native_float_forms_are_rdna4_only_and_individually_selectable() {
+        assert_eq!(rdna4_float_for(false, None), 0);
+        assert_eq!(rdna4_float_for(true, None), RDNA4_FLOAT_ALL);
+        assert_eq!(rdna4_float_for(true, Some("off")), 0);
+        assert_eq!(rdna4_float_for(true, Some("0")), 0);
+        assert_eq!(rdna4_float_for(true, Some("on")), RDNA4_FLOAT_ALL);
+        assert_eq!(rdna4_float_for(true, Some("0x3")), 3);
+        assert_eq!(rdna4_float_for(true, Some("8")), 8);
+        assert_eq!(rdna4_float_for(true, Some("not-a-mask")), RDNA4_FLOAT_ALL);
+    }
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -4998,6 +5055,9 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if rdna4_float() & RDNA4_FLOAT_MAX_MIN != 0 {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -5239,6 +5299,12 @@ impl<'a> Lower<'a> {
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if rdna4_float() & RDNA4_FLOAT_MED3 != 0 {
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            return self.binary(35, lo, t);
+        }
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -5262,6 +5328,9 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if rdna4_float() & RDNA4_FLOAT_FRACT != 0 && below_one.to_bits() == 0x3F7F_FFFF {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -5320,6 +5389,27 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if rdna4_float() & RDNA4_FLOAT_LEGACY_MUL != 0 {
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+            let known_nonzero = |lower: &Self, value: V| {
+                lower.s.m.float_k(value).is_some_and(|constant| constant != 0.0 && constant.is_finite())
+            };
+            if a == b || (fa && fb) || known_nonzero(self, a) || known_nonzero(self, b) {
+                return m;
+            }
+            let zero = self.s.m.f32(0);
+            let checked = match (fa, fb) {
+                (true, _) => a,
+                (_, true) => b,
+                _ => {
+                    let (a_abs, b_abs) = (self.unary(6, a), self.unary(6, b));
+                    self.binary(36, a_abs, b_abs)
+                }
+            };
+            let is_zero = self.s.m.cmp(c, pred::OEQ, checked, zero);
+            return self.s.m.select(c, is_zero, zero, m);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
