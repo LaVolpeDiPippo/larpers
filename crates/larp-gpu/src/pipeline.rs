@@ -1039,6 +1039,7 @@ static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// queued pipelines are made, so the first menu can accept input meanwhile.
 pub fn render_phase_wait_installed() {
     PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
+    make::render_phase_wait_installed();
 }
 
 fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
