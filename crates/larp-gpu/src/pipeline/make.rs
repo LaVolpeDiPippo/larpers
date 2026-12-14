@@ -53,6 +53,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Created by the title during world loading, after the menu hold and
+    /// before render phases are built. Kept resident within the commit cap.
+    world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -90,6 +93,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             first: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             base: None,
         }
     }
@@ -110,6 +114,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             first: AtomicBool::new(false),
+            world: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -178,7 +183,11 @@ impl Pending {
         // when their blob is present, and kept resident for the session.
         // Other unasked graphics pipelines remain warm-only and are released.
         let drawn = !self.computes() && (self.shaders.iter().any(|shader| shader.cull) || (keep_drawn() && drawn_before(&self.key)));
+        let world = !self.computes()
+            && self.world.load(Ordering::Relaxed)
+            && keep_world_pipeline();
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !world
             && if self.computes() {
                 *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
             } else {
@@ -251,7 +260,7 @@ impl Pending {
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
+        let keep = made.is_none() || compute || drawn || world || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -261,6 +270,9 @@ impl Pending {
             asked
         };
         if keep {
+            if world && made.is_some() {
+                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -1063,8 +1075,10 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) -> bool {
-    // One made and released already has its blob: its first draw makes it.
-    if p.warmed.load(Ordering::Relaxed) {
+    // One made and released already has its blob: its first draw makes it,
+    // unless the title created it during world loading; that one must be
+    // materialized now and retained through its first world frames.
+    if p.warmed.load(Ordering::Relaxed) && !p.world.load(Ordering::Relaxed) {
         return false;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
@@ -1081,6 +1095,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if keep_world_load() && !p.computes() && in_world_load()
+        && world_load_admits(&p)
+    {
+        p.world.store(true, Ordering::Relaxed);
+    }
     queue(&p);
     p
 }
@@ -1144,6 +1163,129 @@ fn listed() {
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
+
+/// Whether world-load pipeline retention is enabled (default on).
+fn keep_world_load() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_KEEP_WORLD_LOAD").map_or(true, |v| {
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "pipelines: keep pipelines created during world loading (LARP_KEEP_WORLD_LOAD)");
+        on
+    })
+}
+
+/// The render-phase wait is installed only for a verified title build.
+static WORLD_LOAD_PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
+static WORLD_LOAD_PHASES_DONE: AtomicBool = AtomicBool::new(false);
+static WORLD_LOAD_HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(256);
+static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
+static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
+static WORLD_LOAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+static WORLD_LOAD_COMMIT_CHECKS: AtomicU64 = AtomicU64::new(0);
+static WORLD_LOAD_MAKE_CHECKS: AtomicU64 = AtomicU64::new(0);
+static WORLD_LOAD_MARK_LOCK: Mutex<()> = Mutex::new(());
+
+const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
+const WORLD_LOAD_FLOOR: usize = 256;
+const WORLD_LOAD_TIERS: [(u64, usize); 2] = [(16 << 30, 1024), (8 << 30, 512)];
+const WORLD_LOAD_COMMIT_CHECK_STRIDE: u64 = 16;
+
+/// How many world-load graphics PSOs may be retained, according to free commit
+/// headroom sampled when the menu hold ends. Unknown memory info uses the floor.
+fn world_load_cap(headroom: Option<u64>) -> usize {
+    headroom
+        .and_then(|bytes| WORLD_LOAD_TIERS.iter().find(|(from, _)| bytes >= *from))
+        .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
+}
+
+fn under_world_load_cap(marked: u64, cap: usize) -> bool {
+    usize::try_from(marked).is_ok_and(|marked| marked < cap)
+}
+
+/// Atomic reservation: concurrent pipeline creation threads cannot pass the
+/// cap together and keep more PSOs than the memory budget allows.
+fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
+    marked.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        under_world_load_cap(n, cap).then_some(n + 1)
+    }).is_ok()
+}
+
+fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
+    under_world_load_cap(marked, cap) && !commit_low
+}
+
+fn refresh_world_load_commit_guard() {
+    if let Some(left) = left_to_commit() {
+        WORLD_LOAD_COMMIT_LOW.store(left < COMMIT_LOW, Ordering::Relaxed);
+    }
+}
+
+fn note_world_load_hold_ended() {
+    if !keep_world_load() || std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+        return;
+    }
+    let headroom = left_to_commit();
+    let cap = world_load_cap(headroom);
+    WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
+    WORLD_LOAD_COMMIT_LOW.store(headroom.is_some_and(|bytes| bytes < COMMIT_LOW), Ordering::Relaxed);
+    WORLD_LOAD_HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Release);
+    tracing::info!(
+        commit_headroom_mb = headroom.map(|bytes| bytes >> 20),
+        world_load_cap = cap,
+        "pipelines: world-load retention window opened"
+    );
+}
+
+fn in_world_load() -> bool {
+    let began = WORLD_LOAD_HOLD_ENDED_MS.load(Ordering::Acquire);
+    WORLD_LOAD_PHASES_HOOKED.load(Ordering::Acquire)
+        && !HOLD.load(Ordering::Relaxed)
+        && !WORLD_LOAD_PHASES_DONE.load(Ordering::Acquire)
+        && began != 0
+        && crate::host::now_ms().saturating_sub(began) < WORLD_LOAD_WINDOW_MS
+}
+
+fn world_load_admits(p: &Pending) -> bool {
+    if p.world.load(Ordering::Relaxed) {
+        return true;
+    }
+    let _mark = WORLD_LOAD_MARK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if p.world.load(Ordering::Relaxed) || !in_world_load() {
+        return p.world.load(Ordering::Relaxed);
+    }
+    let checks = WORLD_LOAD_COMMIT_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if checks.is_multiple_of(WORLD_LOAD_COMMIT_CHECK_STRIDE) {
+        refresh_world_load_commit_guard();
+    }
+    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+    if !world_load_may_mark(marked, cap, WORLD_LOAD_COMMIT_LOW.load(Ordering::Relaxed))
+        || !take_world_load_place(&WORLD_LOAD_MARKED, cap)
+    {
+        return false;
+    }
+    p.world.store(true, Ordering::Release);
+    true
+}
+
+/// Refresh commit pressure occasionally while long-running world PSO builds
+/// finish; no per-pipeline OS memory query is made on the hot creation path.
+fn keep_world_pipeline() -> bool {
+    let checks = WORLD_LOAD_MAKE_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if checks.is_multiple_of(WORLD_LOAD_COMMIT_CHECK_STRIDE) {
+        refresh_world_load_commit_guard();
+    }
+    !WORLD_LOAD_COMMIT_LOW.load(Ordering::Relaxed)
+}
+
+/// Called only after the verified render-phase wait detour was installed.
+pub(crate) fn render_phase_wait_installed() {
+    WORLD_LOAD_PHASES_HOOKED.store(true, Ordering::Release);
+}
+
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
@@ -1184,6 +1326,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    WORLD_LOAD_PHASES_DONE.store(true, Ordering::Release);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1712,9 +1855,12 @@ fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
 }
 
 fn end_hold() {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    HOLD.store(false, Ordering::Relaxed);
-    AVAILABLE.notify_all();
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(false, Ordering::Relaxed);
+        AVAILABLE.notify_all();
+    }
+    note_world_load_hold_ended();
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -3063,6 +3209,56 @@ mod commit_headroom_tests {
         assert!(waits_for_commit(true, COMMIT_LOW));
         assert!(waits_for_commit(true, COMMIT_ENOUGH - 1));
         assert!(!waits_for_commit(true, COMMIT_ENOUGH));
+    }
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{WORLD_LOAD_FLOOR, WORLD_LOAD_TIERS, under_world_load_cap,
+        take_world_load_place, world_load_cap, world_load_may_mark};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn world_load_cap_scales_with_available_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(WORLD_LOAD_FLOOR, 256);
+        assert_eq!(WORLD_LOAD_TIERS, [(16 << 30, 1024), (8 << 30, 512)]);
+        assert_eq!(world_load_cap(None), 256);
+        assert_eq!(world_load_cap(Some(0)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+    }
+
+    #[test]
+    fn world_load_reservation_never_exceeds_cap_under_concurrency() {
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..50 {
+                let marked = AtomicU64::new(0);
+                let gate = std::sync::Barrier::new(THREADS);
+                let placed: usize = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..THREADS).map(|_| scope.spawn(|| {
+                        gate.wait();
+                        usize::from(take_world_load_place(&marked, cap))
+                    })).collect();
+                    workers.into_iter().map(|worker| worker.join().unwrap()).sum()
+                });
+                assert_eq!(placed, cap);
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64);
+            }
+        }
+    }
+
+    #[test]
+    fn world_load_is_disabled_by_low_commit_and_stops_at_exact_cap() {
+        assert!(world_load_may_mark(0, 256, false));
+        assert!(world_load_may_mark(255, 256, false));
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(!world_load_may_mark(0, 256, true));
+        assert!(under_world_load_cap(0, 256));
+        assert!(!under_world_load_cap(u64::MAX, 256));
     }
 }
 
