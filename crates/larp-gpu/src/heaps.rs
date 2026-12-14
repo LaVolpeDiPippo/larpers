@@ -64,6 +64,13 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 const SPARE_IDLE_MS: u64 = 5_000;
+/// Keep an emptied RX 9060 fixed-tile heap alive and out of reuse briefly
+/// after its final sparse mapping is retired.
+const RX9060_FIXED_TILE_QUARANTINE_MS: u64 = 5_000;
+/// A small, reusable cache after the quarantine has elapsed (4 * 4 MiB).
+const RX9060_FIXED_TILE_SPARES: usize = 4;
+const RX9060_FIXED_TILE_PRESSURE_SPARES: usize = 1;
+const RX9060_FIXED_TILE_PRESSURE_IDLE_MS: u64 = 1_000;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,9 +227,15 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 
 /// Run infrequently from allocation/return paths. Keep at most two empty
 /// upload heaps (256 MiB with the normal heap size), but return them promptly
-/// under shared-memory or physical-RAM pressure.
+/// under shared-memory or physical-RAM pressure. RX 9060's fixed ray-tracing
+/// heaps also pass through here so their short quarantine works independently
+/// of the upload-heap tuning flags.
 fn second() {
-    if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
+    let fixed_tile_quarantine = crate::perf_flags::fixed_tile_quarantine();
+    if !crate::perf_flags::upload_heap_retain()
+        && !crate::perf_flags::heap_grow_one()
+        && !fixed_tile_quarantine
+    {
         return;
     }
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -238,6 +251,8 @@ fn second() {
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
     let pressure = shared_pressure || !crate::host::host_ram_ok();
     PRESSURE.store(pressure, std::sync::atomic::Ordering::Relaxed);
+    let fixed_tile_pressure = pressure
+        || crate::cardmem::figures().is_some_and(|figures| figures.used >= figures.target());
     if crate::perf_flags::upload_heap_retain() {
         let mut retired = Vec::new();
         {
@@ -258,6 +273,9 @@ fn second() {
         retire_uploads(retired);
     }
     trim_idle_card_spare();
+    if fixed_tile_quarantine {
+        trim_rx9060_fixed_tile_spares(now, fixed_tile_pressure);
+    }
 }
 
 /// Release driver heaps away from the render/present path when possible.
@@ -292,8 +310,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
+        let now = crate::host::now_ms();
+        let quarantine_fixed = kind == Kind::CardTilesFixed && crate::perf_flags::fixed_tile_quarantine();
         let fullest = pool.heaps.iter().enumerate().filter_map(|(i, heap)| {
             let heap = heap.as_ref()?;
+            if quarantine_fixed && !rx9060_fixed_tile_reusable(heap.empty_since, now) {
+                return None;
+            }
             let (&at, &bytes) = heap.free.iter().find(|&(_, &bytes)| bytes >= len)?;
             Some((heap.free_bytes, i, at, bytes))
         }).min_by_key(|&(free, ..)| free);
@@ -447,16 +470,24 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        let quarantine_fixed = kind == Kind::CardTilesFixed && crate::perf_flags::fixed_tile_quarantine();
+        if kind == Kind::Card || retain || quarantine_fixed {
             h.empty_since = Some(crate::host::now_ms());
         }
-        if retain && pool.heaps.iter().flatten().filter(|heap| heap.empty()).count() <= UPLOAD_LIMIT {
-            return;
-        }
-        if pool.heaps.iter().enumerate().any(|(i, heap)| i != heap_index && heap.as_ref().is_some_and(Heap::empty)) {
-            pool.heaps[heap_index].take()
-        } else {
+        // Never destroy a just-emptied RX 9060 fixed-tile heap in the return
+        // path. The driver may still be retiring sparse-tile translations
+        // after the host fence; the bounded, aged sweep below releases it.
+        if quarantine_fixed {
             None
+        } else {
+            if retain && pool.heaps.iter().flatten().filter(|heap| heap.empty()).count() <= UPLOAD_LIMIT {
+                return;
+            }
+            if pool.heaps.iter().enumerate().any(|(i, heap)| i != heap_index && heap.as_ref().is_some_and(Heap::empty)) {
+                pool.heaps[heap_index].take()
+            } else {
+                None
+            }
         }
     };
     // Drop the resource heap outside the allocator lock.
@@ -473,6 +504,53 @@ fn release(kind: Kind, released: Option<Heap>) {
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Empty RX 9060 fixed-tile heaps cannot be reused until their quarantine has
+/// elapsed. Non-empty heaps (None) and all other adapters retain the old path.
+fn rx9060_fixed_tile_reusable(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_none_or(|since| now.saturating_sub(since) >= RX9060_FIXED_TILE_QUARANTINE_MS)
+}
+
+/// Which old empty heaps to release: keep the newest requested number of idle spares.
+fn rx9060_fixed_tile_retire_indices(mut idle: Vec<(u64, usize)>, keep: usize) -> Vec<usize> {
+    idle.sort_unstable_by_key(|&(since, index)| (since, index));
+    let retire = idle.len().saturating_sub(keep);
+    idle.into_iter().take(retire).map(|(_, index)| index).collect()
+}
+
+/// Release only aged, completely empty fixed-tile heaps. Keep a small reusable
+/// reserve; under VRAM/RAM pressure both the grace period and reserve shrink.
+fn trim_rx9060_fixed_tile_spares(now: u64, pressure: bool) {
+    let idle_ms = if pressure {
+        RX9060_FIXED_TILE_PRESSURE_IDLE_MS
+    } else {
+        RX9060_FIXED_TILE_QUARANTINE_MS
+    };
+    let keep = if pressure {
+        RX9060_FIXED_TILE_PRESSURE_SPARES
+    } else {
+        RX9060_FIXED_TILE_SPARES
+    };
+    let released = {
+        let mut pools = pools();
+        let pool = &mut pools[Kind::CardTilesFixed as usize];
+        let idle: Vec<(u64, usize)> = pool.heaps.iter().enumerate().filter_map(|(index, slot)| {
+            let heap = slot.as_ref()?;
+            if !heap.empty() {
+                return None;
+            }
+            let since = heap.empty_since?;
+            (now.saturating_sub(since) >= idle_ms).then_some((since, index))
+        }).collect();
+        rx9060_fixed_tile_retire_indices(idle, keep)
+            .into_iter()
+            .filter_map(|index| pool.heaps.get_mut(index).and_then(Option::take))
+            .collect::<Vec<_>>()
+    };
+    for heap in released {
+        release(Kind::CardTilesFixed, Some(heap));
+    }
 }
 
 /// Return a cold, empty card heap to VRAM when the allocator reports a
@@ -700,6 +778,28 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod rx9060_fixed_tile_tests {
+    use super::{rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices};
+
+    #[test]
+    fn fixed_tile_heap_is_not_reused_until_its_quarantine_elapses() {
+        assert!(rx9060_fixed_tile_reusable(None, 0));
+        assert!(!rx9060_fixed_tile_reusable(Some(100), 5_099));
+        assert!(rx9060_fixed_tile_reusable(Some(100), 5_100));
+        assert!(!rx9060_fixed_tile_reusable(Some(5_000), 9_999));
+        assert!(rx9060_fixed_tile_reusable(Some(5_000), 10_000));
+    }
+
+    #[test]
+    fn fixed_tile_trim_releases_oldest_spares_and_keeps_a_bounded_recent_reserve() {
+        let idle = vec![(40, 4), (10, 1), (30, 3), (20, 2), (50, 5)];
+        assert_eq!(rx9060_fixed_tile_retire_indices(idle.clone(), 2), [1, 2, 3]);
+        assert_eq!(rx9060_fixed_tile_retire_indices(idle.clone(), 4), [1]);
+        assert!(rx9060_fixed_tile_retire_indices(idle, 8).is_empty());
+    }
 }
 
 #[cfg(test)]
