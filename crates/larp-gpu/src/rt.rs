@@ -1650,7 +1650,7 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1674,9 +1674,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2106,6 +2106,19 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     crate::host::read_into(at as *const u8, bytes).then_some(v)
 }
 
+/// Bytes written by a build: a compatible update writes its standing structure's size;
+/// otherwise the full prebuild size.
+#[inline]
+fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
+    if updating { standing.unwrap_or(full) } else { full }
+}
+
+/// Bytes available at a destination: the title's range and any sparse span,
+/// whichever is smaller. A rehydrate without either is bounded by its lease.
+#[inline]
+fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
+    span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
+}
 /// One structure of a call, as the host builds it.
 struct Job {
     dest: u64,
@@ -2138,6 +2151,9 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's: the range the title gave its destination at the call ([`placed`]).
+    /// Zero for a rehydrate, which has no title-owned block.
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2189,10 +2205,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span, range)) = placed(dest, need, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
+            job.range = range;
             job.scratch = Some(scratch);
             jobs.push(job);
         }
@@ -2354,7 +2371,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _range)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2502,6 +2519,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3257,18 +3275,34 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
-                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
-                    continue;
+            // A build must fit both the span reserved for it and the range the title gave
+            // its destination. This second check is required even without sparse tiles:
+            // an update can cease to be compatible between the call and recording, becoming
+            // a full build larger than a compacted structure's range.
+            let writes = build_writes(
+                updating,
+                m.get(&job.dest).map(|s| s.size),
+                info.ResultDataMaxSizeInBytes,
+            );
+            let room = build_room(
+                job.span.as_ref().map(|(_, spanned)| *spanned),
+                job.block.as_ref().map(|_| job.range),
+            );
+            if writes > room {
+                C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        at = format_args!("{:#x}", job.dest),
+                        writes,
+                        room,
+                        update_asked = job.flags & 0x20 != 0,
+                        updating,
+                        "host ray tracing: a build larger than the range the title gave the structure; refused (an update made a full build; the first 16 are said)"
+                    );
                 }
+                gone(m, job.dest);
+                continue;
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
             match job.scratch {
@@ -5269,5 +5303,36 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+}
+
+#[cfg(test)]
+mod build_range_tests {
+    use super::{build_room, build_writes};
+
+    #[test]
+    fn compatible_updates_use_standing_size_and_full_builds_use_prebuild_size() {
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert_eq!(build_writes(true, Some(COMPACTED), REBUILD), COMPACTED);
+        assert_eq!(build_writes(false, Some(COMPACTED), REBUILD), REBUILD);
+        assert_eq!(build_writes(true, None, REBUILD), REBUILD);
+    }
+
+    #[test]
+    fn title_range_bounds_full_builds_even_without_sparse_tiles() {
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert_eq!(build_room(None, Some(COMPACTED)), COMPACTED);
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(None, Some(COMPACTED)));
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(None, Some(COMPACTED)));
+    }
+
+    #[test]
+    fn a_sparse_span_and_title_range_both_bound_the_build() {
+        assert_eq!(build_room(Some(2048), Some(4096)), 2048);
+        assert_eq!(build_room(Some(8192), Some(4096)), 4096);
+        assert_eq!(build_room(None, None), u64::MAX);
+        assert_eq!(build_room(None, Some(0)), 0);
     }
 }
