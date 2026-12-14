@@ -2113,8 +2113,8 @@ fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
     if updating { standing.unwrap_or(full) } else { full }
 }
 
-/// Bytes available at a destination: the title's range and any sparse span,
-/// whichever is smaller. A rehydrate without either is bounded by its lease.
+/// Bytes available at a destination: the title's block range (or the chosen
+/// rehydrate lease range) and any sparse span, whichever is smaller.
 #[inline]
 fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
@@ -3284,9 +3284,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 m.get(&job.dest).map(|s| s.size),
                 info.ResultDataMaxSizeInBytes,
             );
+            // The title-owned block is bounded by the range captured at
+            // placement. A rehydrate has no such block: its destination is
+            // either the existing mapped lease or a newly reserved lease.
+            let range = job.block.as_ref().map(|_| job.range)
+                .or_else(|| lease.as_ref().map(|l| l.len))
+                .or_else(|| m.get(&job.dest).map(|s| s.size));
             let room = build_room(
                 job.span.as_ref().map(|(_, spanned)| *spanned),
-                job.block.as_ref().map(|_| job.range),
+                range,
             );
             if writes > room {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
