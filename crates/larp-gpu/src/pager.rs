@@ -694,14 +694,14 @@ impl State {
             ));
             return None;
         }
+        // Invalidate deferred piece reads and RT structures before this block
+        // is published to the buddy allocator and can be handed to another owner.
+        crate::pieces::released(address, PAGE << b.order);
+        crate::rt::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         let committed_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
         self.counted = self.counted.saturating_sub(committed_bytes);
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
 
@@ -812,11 +812,10 @@ impl State {
             ));
             return;
         }
+        // Invalidate the old piece identity before publishing the slots as free.
+        crate::pieces::released(address, n as usize * SLOT);
+        crate::rt::released(address, n as usize * SLOT);
         s.used &= !mask;
-        // The buffers whose memory lies in the slots have their pieces
-        // released, and the ray-tracing structures named in them end.
-        crate::pieces::released(address, (n as usize) << 12);
-        crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
             self.set_small(page, s);
             return;
