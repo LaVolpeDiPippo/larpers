@@ -1984,6 +1984,17 @@ static HOST_RDNA4: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::ne
 const HOST_RDNA4_ON: u8 = 1;
 const HOST_RDNA4_PINNED: u8 = 2;
 
+/// Whether the active host is specifically the AMD RX 9060 family, native Windows only.
+static HOST_RX9060: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_host_rx9060(on: bool) {
+    HOST_RX9060.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_is_rx9060() -> bool {
+    HOST_RX9060.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The [`HOST_RDNA4`] state after the runtime reports its adapter (`on`): `None`, no
 /// change, once an offline target is pinned.
 fn host_rdna4_reported(state: u8, on: bool) -> Option<u8> {
@@ -2086,18 +2097,18 @@ fn parse_rdna4_float_mask(value: Option<&str>) -> u32 {
     parsed.map_or(RDNA4_FLOAT_ALL, |bits| bits & RDNA4_FLOAT_ALL)
 }
 
-fn rdna4_float_for(is_rdna4: bool, value: Option<&str>) -> u32 {
-    if is_rdna4 { parse_rdna4_float_mask(value) } else { 0 }
+fn rdna4_float_for(is_rx9060: bool, value: Option<&str>) -> u32 {
+    if is_rx9060 { parse_rdna4_float_mask(value) } else { 0 }
 }
 
 /// Effective LARP_RDNA4_FLOAT mask. These instruction substitutions are
-/// restricted to positively identified RDNA4 adapters on native Windows;
+/// restricted to the positively identified RX 9060 family on native Windows;
 /// other GPUs retain the exact general lowering.
 pub fn rdna4_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("LARP_RDNA4_FLOAT").ok();
-        rdna4_float_for(host_is_rdna4(), value.as_deref())
+        rdna4_float_for(host_is_rx9060(), value.as_deref())
     })
 }
 
@@ -2106,7 +2117,7 @@ mod rdna4_float_tests {
     use super::{RDNA4_FLOAT_ALL, rdna4_float_for};
 
     #[test]
-    fn native_float_forms_are_rdna4_only_and_individually_selectable() {
+    fn native_float_forms_are_rx9060_only_and_individually_selectable() {
         assert_eq!(rdna4_float_for(false, None), 0);
         assert_eq!(rdna4_float_for(true, None), RDNA4_FLOAT_ALL);
         assert_eq!(rdna4_float_for(true, Some("off")), 0);
