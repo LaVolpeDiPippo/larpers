@@ -183,9 +183,14 @@ impl Pending {
         // when their blob is present, and kept resident for the session.
         // Other unasked graphics pipelines remain warm-only and are released.
         let drawn = !self.computes() && (self.shaders.iter().any(|shader| shader.cull) || (keep_drawn() && drawn_before(&self.key)));
-        let world = !self.computes()
-            && self.world.load(Ordering::Relaxed)
-            && keep_world_pipeline();
+        let world_candidate = !self.computes() && self.world.load(Ordering::Relaxed);
+        let world = world_candidate && keep_world_pipeline();
+        // Once commit headroom falls below its floor, stop treating this
+        // pipeline as a world-retention candidate; a warmed blob then stays
+        // warm-only instead of being repeatedly re-queued.
+        if world_candidate && !world {
+            self.world.store(false, Ordering::Relaxed);
+        }
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && !world
             && if self.computes() {
