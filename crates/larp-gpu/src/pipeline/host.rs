@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -617,12 +617,27 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
+        // On the RX 9060 XT / other verified RDNA4 adapters, place each
+        // stage's hot per-draw user data before its root views. AMD's native
+        // driver can keep these values in user-data SGPRs instead of pushing
+        // them behind descriptor addresses.
+        let hoisted_user_data = if rdna4_root_constants_first() {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| {
+                    Some((translation(shader, quad)?.host.user_data_dwords(), visibility))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
+        for (stage_index, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
-                user_data: None,
+                user_data: hoisted_user_data[stage_index],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -633,19 +648,9 @@ impl HostPipeline {
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
-            if dwords > 0 {
+            if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
+                params.push(user_data_param(dwords, visibility));
             }
             for (slots, kind, out) in [
                 (
@@ -1245,6 +1250,91 @@ fn mesh_pipeline(
 }
 
 /// The bytes of shader code (none for an absent stage).
+/// One root-constant parameter for a stage's user data.
+fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: 0,
+                RegisterSpace: USER_DATA_SPACE,
+                Num32BitValues: dwords,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Pushes every non-empty stage's user data before root views and records the
+/// resulting root parameter indices in the same order as the stages.
+fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    wanted: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    wanted
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let index = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (index, dwords)
+            })
+        })
+        .collect()
+}
+
+/// Only use the root-constant ordering change on a positively identified,
+/// native-Windows RDNA4 adapter. Keep the original root signature on all
+/// other GPUs; LARP_ROOT_CONSTANTS_FIRST=0 is an A/B rollback.
+fn rdna4_root_constants_first_for(is_rdna4: bool, override_value: Option<&str>) -> bool {
+    if !is_rdna4 {
+        return false;
+    }
+    !matches!(
+        override_value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn rdna4_root_constants_first() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_ROOT_CONSTANTS_FIRST").ok();
+        rdna4_root_constants_first_for(crate::perf_flags::is_rdna4(), value.as_deref())
+    })
+}
+
+#[cfg(test)]
+mod rdna4_root_constants_tests {
+    use super::{rdna4_root_constants_first_for, user_data_param, hoist_user_data};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn root_constants_reordering_is_limited_to_rdna4_and_can_be_disabled() {
+        assert!(rdna4_root_constants_first_for(true, None));
+        assert!(rdna4_root_constants_first_for(true, Some("1")));
+        assert!(!rdna4_root_constants_first_for(true, Some(" 0 ")));
+        assert!(!rdna4_root_constants_first_for(true, Some("off")));
+        assert!(!rdna4_root_constants_first_for(false, None));
+        assert!(!rdna4_root_constants_first_for(false, Some("1")));
+    }
+
+    #[test]
+    fn hoisting_assigns_indices_before_later_parameters() {
+        let mut params = vec![user_data_param(4, D3D12_SHADER_VISIBILITY_VERTEX)];
+        let assigned = hoist_user_data(
+            &mut params,
+            &[
+                (8, D3D12_SHADER_VISIBILITY_PIXEL),
+                (0, D3D12_SHADER_VISIBILITY_VERTEX),
+                (2, D3D12_SHADER_VISIBILITY_COMPUTE),
+            ],
+        );
+        assert_eq!(assigned, vec![Some((1, 8)), None, Some((2, 2))]);
+        assert_eq!(params.len(), 3);
+    }
+}
+
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
         return Vec::new();
