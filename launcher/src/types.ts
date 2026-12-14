@@ -48,6 +48,7 @@ export interface LaunchOptions {
   dlssInt8: string
   rt: string
   mipBias: number | null
+  subrenderAuto: boolean
   subrenderWorkers: number
   lazyPipelines: boolean
   perfOverlay: boolean
