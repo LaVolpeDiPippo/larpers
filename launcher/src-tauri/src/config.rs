@@ -54,6 +54,8 @@ pub struct LaunchOptions {
     pub dlss_int8: String,
     pub rt: String,
     pub mip_bias: Option<f32>,
+    /// Use the renderer's CPU-aware worker default unless the manual count is selected.
+    pub subrender_auto: bool,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
@@ -94,7 +96,8 @@ impl Default for LaunchOptions {
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_auto: true,
+            subrender_workers: 6,
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
