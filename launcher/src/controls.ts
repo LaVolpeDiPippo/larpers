@@ -256,9 +256,15 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'subrenderAuto',
+    label: 'Automatic rendering threads',
+    description: 'Choose a CPU-aware worker count. On a 6-core / 12-thread CPU this uses 6 rendering threads.',
+    control: 'toggle',
+  },
+  {
     key: 'subrenderWorkers',
-    label: 'Rendering threads',
-    description: 'CPU threads used for rendering. Choose 5 to 8.',
+    label: 'Manual rendering threads',
+    description: 'Used only when Automatic rendering threads is off. Choose 5 to 8.',
     control: 'select',
     choices: pairChoices('5', '6', '7', '8'),
   },
