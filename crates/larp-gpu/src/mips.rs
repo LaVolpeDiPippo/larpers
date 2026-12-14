@@ -765,10 +765,6 @@ fn ahead(hosted: &std::sync::Arc<Hosted>) {
 }
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    let ops: Vec<Op> = ops.into_iter().collect();
-    if ops.is_empty() {
-        return;
-    }
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     let from = queued.len();
     queued.extend(ops);
