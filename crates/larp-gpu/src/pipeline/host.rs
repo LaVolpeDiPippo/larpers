@@ -1284,10 +1284,10 @@ fn hoist_user_data(
 }
 
 /// Only use the root-constant ordering change on a positively identified,
-/// native-Windows RDNA4 adapter. Keep the original root signature on all
+/// native-Windows RX 9060 adapter. Keep the original root signature on all
 /// other GPUs; LARP_ROOT_CONSTANTS_FIRST=0 is an A/B rollback.
-fn rdna4_root_constants_first_for(is_rdna4: bool, override_value: Option<&str>) -> bool {
-    if !is_rdna4 {
+fn rdna4_root_constants_first_for(is_rx9060: bool, override_value: Option<&str>) -> bool {
+    if !is_rx9060 {
         return false;
     }
     !matches!(
@@ -1300,7 +1300,7 @@ fn rdna4_root_constants_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let value = std::env::var("LARP_ROOT_CONSTANTS_FIRST").ok();
-        rdna4_root_constants_first_for(crate::perf_flags::is_rdna4(), value.as_deref())
+        rdna4_root_constants_first_for(crate::perf_flags::is_rx9060(), value.as_deref())
     })
 }
 
@@ -1310,7 +1310,7 @@ mod rdna4_root_constants_tests {
     use windows::Win32::Graphics::Direct3D12::*;
 
     #[test]
-    fn root_constants_reordering_is_limited_to_rdna4_and_can_be_disabled() {
+    fn root_constants_reordering_is_limited_to_rx9060_and_can_be_disabled() {
         assert!(rdna4_root_constants_first_for(true, None));
         assert!(rdna4_root_constants_first_for(true, Some("1")));
         assert!(!rdna4_root_constants_first_for(true, Some(" 0 ")));
