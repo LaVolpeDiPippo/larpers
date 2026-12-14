@@ -135,6 +135,19 @@ pub(crate) fn is_rx9060() -> bool {
     RX9060.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Keep recently emptied 4 MiB ray-tracing heaps alive on the RX 9060 XT.
+/// This avoids destroying/reusing a placed heap immediately after its last
+/// sparse-tile unmap. The policy is deliberately limited to the exact RX 9060
+/// PCI ID and can be disabled for A/B testing.
+pub(crate) fn fixed_tile_quarantine() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    is_rx9060() && env_bool(
+        &ON,
+        "LARP_AMD_FIXED_TILE_QUARANTINE",
+        "RX 9060 fixed ray-tracing tile heap quarantine",
+    )
+}
+
 pub(crate) fn is_rx9060_adapter(is_amd: bool, device_id: u32) -> bool {
     is_amd && device_id == 0x7590
 }
