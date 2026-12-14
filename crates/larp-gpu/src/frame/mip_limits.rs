@@ -159,15 +159,23 @@ mod tests {
     fn transformed_counts_match_scaled_limits_at_each_boundary() {
         for q in 4..=16 {
             for limit in [0u32, 1, 3, 127, 128, 512, 1536, 16_383, 1 << 16, 1 << 20, u32::MAX] {
-                let expected = if limit >= 1 << 16 { limit } else { limit * q / 4 };
+                let expected = if limit >= 1 << 16 {
+                    u64::from(limit)
+                } else {
+                    u64::from(limit) * u64::from(q) / 4
+                };
                 for n in [
-                    0,
-                    expected.saturating_sub(1),
-                    expected,
-                    expected.saturating_add(1),
+                    0u32,
+                    u32::try_from(expected.saturating_sub(1)).unwrap_or(u32::MAX),
+                    u32::try_from(expected).unwrap_or(u32::MAX),
+                    u32::try_from(expected.saturating_add(1)).unwrap_or(u32::MAX),
                     u32::MAX,
                 ] {
-                    assert_eq!(Scale(q).count(n) >= limit, n >= expected, "{q} {limit} {n}");
+                    assert_eq!(
+                        Scale(q).count(n) >= limit,
+                        u64::from(n) >= expected,
+                        "{q} {limit} {n}"
+                    );
                 }
             }
         }
