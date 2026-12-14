@@ -7020,6 +7020,31 @@ impl State {
     }
 }
 
+/// Copies a recorded piece into a reusable per-thread snapshot while its
+/// allocation identity is locked, then lets the caller consume the stable
+/// bytes without holding the pieces table lock.
+fn with_piece_snapshot<T>(
+    piece: crate::pieces::PieceRead,
+    from: usize,
+    len: usize,
+    use_snapshot: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    thread_local! {
+        static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SNAPSHOT.with_borrow_mut(|src| {
+        if src.len() < len {
+            // A stale or padded range must not grow the snapshot.
+            piece.with_source(from, len, || Some(()))?;
+            src.resize(len, 0);
+        }
+        piece.with_source(from, len, || {
+            crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len).then_some(())
+        })?;
+        Some(use_snapshot(&src[..len]))
+    })
+}
+
 /// Records the expansion of a checked range of whole rectangles.
 /// Returns false for a piece address with no live piece at recording time.
 ///
@@ -7051,19 +7076,9 @@ unsafe fn defer_rect_read(
             thread_local! {
                 static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
             }
-            let copied = SNAPSHOT.with_borrow_mut(|src| {
-                if src.len() < len {
-                    // A stale or padded range must not grow the snapshot.
-                    piece.with_source(from, len, || Some(()))?;
-                    src.resize(len, 0);
-                }
-                piece.with_source(from, len, || {
-                    crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len)
-                        .then_some(())
-                })?;
+            let copied = with_piece_snapshot(piece, from, len, |src| {
                 // Expansion only needs the snapshot, so release can proceed now.
-                crate::primitive::expand_rects(&src[..len], dst, stride, &elements);
-                Some(())
+                crate::primitive::expand_rects(src, dst, stride, &elements);
             });
             if copied.is_none() {
                 dst.fill(0);
@@ -7916,3 +7931,36 @@ mod watch_slots_tests {
         assert!(out.is_empty());
     }
 }
+
+#[cfg(test)]
+mod deferred_piece_snapshot_tests {
+    use super::with_piece_snapshot;
+    use crate::pieces::{Reader, readable_piece, released};
+    use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+    #[test]
+    fn deferred_snapshot_rejects_released_and_reused_piece_owners() {
+        let original = [0x11u8; 64];
+        let replacement = [0x55u8; 64];
+        let range = PieceRange::new();
+        range.place(&original);
+
+        let (system, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
+        let piece = piece.expect("the first owner is live");
+        let from = system as usize;
+        let snapshot = with_piece_snapshot(piece, from, 48, |bytes| bytes.to_vec())
+            .expect("the first owner can be read");
+        assert_eq!(snapshot, [0x11; 48]);
+
+        // A release invalidates the identity before the address can be
+        // assigned to a different piece. A stale list must not see its bytes.
+        released(original.as_ptr() as usize, original.len());
+        assert!(with_piece_snapshot(piece, from, 48, |_| ())
+            .is_none(), "a released piece must not be copied");
+
+        range.place(&replacement);
+        assert!(with_piece_snapshot(piece, from, 48, |_| ())
+            .is_none(), "reuse of the same piece address must not revive an old read");
+    }
+}
+
