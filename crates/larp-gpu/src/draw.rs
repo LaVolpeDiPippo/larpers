@@ -7071,11 +7071,6 @@ unsafe fn defer_rect_read(
         // SAFETY: the caller checked the doubled size and owns the scratch through submission.
         let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, len * 2) };
         if let Some(piece) = piece {
-            // Deferred reads execute serially on the submitting thread. Grow its
-            // snapshot outside STATE, then recheck ownership under the copy lock.
-            thread_local! {
-                static SNAPSHOT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-            }
             let copied = with_piece_snapshot(piece, from, len, |src| {
                 // Expansion only needs the snapshot, so release can proceed now.
                 crate::primitive::expand_rects(src, dst, stride, &elements);
