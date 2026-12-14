@@ -2328,6 +2328,7 @@ extern "system" fn mip_eligible(
     // SAFETY: the function as it was (`mip_counts`), at the matching title build.
     let original: extern "system" fn(u32, u16, *const u32, u8, u8) -> u8 =
         unsafe { mip_original(0) };
+    #[cfg(feature = "diagnostics")]
     let original_job = job;
     let local;
     let job = if force == 0 && !job.is_null()
