@@ -2304,6 +2304,8 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Draw, dispatch and drop counts local to this list; flushed at close.
+    pub(crate) draw_counts: crate::draw::ListDrawCounts,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -6653,6 +6655,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                draw_counts: crate::draw::ListDrawCounts::new(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -10639,6 +10642,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // Aggregate the list-local counters once, after all commands are recorded.
+        self.draw_counts.flush();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
