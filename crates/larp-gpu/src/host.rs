@@ -1922,10 +1922,14 @@ pub(crate) fn host() -> Option<&'static Host> {
             // RDNA4-only shader lowering is enabled only for exact, verified AMD
             // adapter IDs on native Windows. Unknown IDs and Wine use the generic path.
             let (vendor_id, device_id) = host.adapter_ids().unwrap_or_default();
-            let rdna4 = crate::perf_flags::is_rdna4_adapter(vendor_id == 0x1002, device_id) && !on_wine();
+            let native_windows = !on_wine();
+            let rdna4 = crate::perf_flags::is_rdna4_adapter(vendor_id == 0x1002, device_id) && native_windows;
+            let rx9060 = crate::perf_flags::is_rx9060_adapter(vendor_id == 0x1002, device_id) && native_windows;
             crate::perf_flags::set_rdna4(rdna4);
+            crate::perf_flags::set_rx9060(rx9060);
             larp_shader::emit::set_host_rdna4(rdna4);
-            tracing::info!(rdna4, vendor_id, device_id, "host adapter architecture");
+            larp_shader::emit::set_host_rx9060(rx9060);
+            tracing::info!(rdna4, rx9060, vendor_id, device_id, "host adapter architecture");
             Some(host)
         }
         Err(e) => {
