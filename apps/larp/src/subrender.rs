@@ -1,5 +1,6 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: up to eight, with the
+//! default kept near the host's physical-core budget. `LARP_SUBRENDER_WORKERS`
+//! can request 5 to 8 (5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -740,11 +741,21 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Keep the recording pool close to the physical-core count. Windows reports
+/// logical processors here; halving that count is the conservative SMT-aware
+/// default (e.g. 12 logical processors -> 6 recording threads).
+fn default_recording_threads(most: usize, logical: usize) -> usize {
+    most.min((logical / 2).max(BUILT))
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else the CPU-aware default.
 fn asked(most: usize) -> Option<usize> {
+    let logical = std::thread::available_parallelism().map_or(most * 2, |n| n.get());
+    let default = default_recording_threads(most, logical);
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        tracing::info!(logical, threads = default, "recording threads: physical-core-aware default");
+        return (default > BUILT).then_some(default);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -915,4 +926,18 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod recording_thread_tests {
+    use super::{default_recording_threads, BUILT};
+
+    #[test]
+    fn default_recording_pool_tracks_physical_core_budget() {
+        assert_eq!(default_recording_threads(8, 12), 6);
+        assert_eq!(default_recording_threads(8, 16), 8);
+        assert_eq!(default_recording_threads(8, 8), BUILT);
+        assert_eq!(default_recording_threads(8, 6), BUILT);
+        assert_eq!(default_recording_threads(6, 12), 6);
+    }
 }
