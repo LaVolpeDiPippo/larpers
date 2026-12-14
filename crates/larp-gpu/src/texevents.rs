@@ -509,6 +509,12 @@ static PRECREATED_PEAK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRECREATED_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRECREATED_PEAK_PENDING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Bytes of host textures pre-created but not yet consumed by a drain.
+pub(crate) fn precreated_pending_bytes() -> u64 {
+    PRECREATED_PENDING[1].load(Relaxed)
+}
+
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
