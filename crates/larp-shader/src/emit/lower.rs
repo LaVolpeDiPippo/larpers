@@ -2080,8 +2080,9 @@ fn parse_rdna4_float_mask(value: Option<&str>) -> u32 {
     let parsed = value
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
-        .map(|hex| u32::from_str_radix(hex, 16).ok())
-        .unwrap_or_else(|| value.parse::<u32>().ok());
+        .map(|hex| u32::from_str_radix(hex, 16))
+        .unwrap_or_else(|| value.parse::<u32>())
+        .ok();
     parsed.map_or(RDNA4_FLOAT_ALL, |bits| bits & RDNA4_FLOAT_ALL)
 }
 
