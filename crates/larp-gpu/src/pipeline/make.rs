@@ -1191,7 +1191,6 @@ static WORLD_LOAD_KEPT: AtomicU64 = AtomicU64::new(0);
 static WORLD_LOAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static WORLD_LOAD_COMMIT_CHECKS: AtomicU64 = AtomicU64::new(0);
 static WORLD_LOAD_MAKE_CHECKS: AtomicU64 = AtomicU64::new(0);
-static WORLD_LOAD_MARK_LOCK: Mutex<()> = Mutex::new(());
 
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 const WORLD_LOAD_FLOOR: usize = 256;
@@ -1266,10 +1265,6 @@ fn in_world_load() -> bool {
 }
 
 fn world_load_admits(p: &Pending) -> bool {
-    if p.world.load(Ordering::Relaxed) {
-        return true;
-    }
-    let _mark = WORLD_LOAD_MARK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if p.world.load(Ordering::Relaxed) || !in_world_load() {
         return p.world.load(Ordering::Relaxed);
     }
