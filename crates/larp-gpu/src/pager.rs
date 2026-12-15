@@ -905,6 +905,7 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
+    REFUSAL_DURING_MAP.set(false);
     let handed = {
         let t = Locked::take();
         let mut g = state();
@@ -919,9 +920,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // yielding: a freeing thread must be able to make progress while this
     // caller retries a full/fragmented pool.
     if handed {
+        take_map_refusal();
         reset_refusal_streak();
-    } else {
+    } else if take_map_refusal() {
         backoff_refusal();
+    } else {
+        // Invalid maps and pre-init calls are not memory-pressure retries.
+        reset_refusal_streak();
     }
     handed
 }
@@ -1191,12 +1196,21 @@ fn add(i: usize, n: u64) {
 }
 
 /// Counts one rejected allocation and the bytes it requested.
+thread_local! {
+    static REFUSAL_DURING_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn refuse(kind: usize, bytes: u64) {
+    REFUSAL_DURING_MAP.set(true);
     add(kind, 1);
     add(
         if kind == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES },
         bytes,
     );
+}
+
+fn take_map_refusal() -> bool {
+    REFUSAL_DURING_MAP.replace(false)
 }
 
 const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
