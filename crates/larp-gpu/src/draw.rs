@@ -1648,7 +1648,11 @@ mod list_draw_counts_tests {
         list.dispatched();
         list.dropped();
         list.flush_into([&totals[0], &totals[1], &totals[2]]);
-        let snapshot = || std::array::from_fn::<_, 3, _>(|i| totals[i].load(Ordering::Relaxed));
+        let snapshot = || [
+            totals[0].load(Ordering::Relaxed),
+            totals[1].load(Ordering::Relaxed),
+            totals[2].load(Ordering::Relaxed),
+        ];
         assert_eq!(snapshot(), [2, 1, 1]);
         list.flush_into([&totals[0], &totals[1], &totals[2]]);
         assert_eq!(snapshot(), [2, 1, 1]);
