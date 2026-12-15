@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -481,9 +481,45 @@ impl Pool {
         self.bytes += cap;
         true
     }
+
+    /// Frees every idle block. Active readers own separate Arc references and are untouched.
+    fn clear(&mut self) -> usize {
+        let released = self.bytes;
+        for (class, blocks) in self.free.iter_mut().enumerate() {
+            let cap = 1usize << (POOL_MIN_SHIFT + class as u32);
+            let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN)
+                .expect("a mip read-pool class layout");
+            for address in blocks.drain(..) {
+                // SAFETY: every address was allocated with this class's exact layout
+                // and is in the idle pool, so no live Memory refers to it.
+                unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+            }
+        }
+        self.bytes = 0;
+        released
+    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
+static POOL_ALLOWED: AtomicBool = AtomicBool::new(true);
+
+/// Called by the host's once-per-second sweep. Blocks still in use are never reclaimed.
+pub(crate) fn sweep_host_memory(ram_ok: bool) {
+    let was_allowed = POOL_ALLOWED.swap(ram_ok, Relaxed);
+    if ram_ok {
+        if !was_allowed {
+            tracing::info!("mip read-buffer pool: RAM recovered; bounded reuse resumed");
+        }
+        return;
+    }
+    let released = POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if released > 0 {
+        tracing::warn!(
+            released_mb = released >> 20,
+            "mip read-buffer pool: returned idle buffers to the system under host RAM pressure"
+        );
+    }
+}
 
 fn read_pool() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -493,6 +529,7 @@ fn read_pool() -> bool {
 impl Memory {
     fn for_read(len: usize) -> Arc<Memory> {
         if read_pool()
+            && POOL_ALLOWED.load(Relaxed)
             && let Some((class, cap)) = class_of(len)
         {
             let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
@@ -538,6 +575,7 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         if self.pooled
+            && POOL_ALLOWED.load(Relaxed)
             && let Some((class, cap)) = class_of(self.len)
             && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
@@ -2047,7 +2085,12 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = (f.used + f.reserve()).saturating_sub(f.target());
+        let target = if crate::host::host_ram_pressure() {
+            f.target_under_host_pressure()
+        } else {
+            f.target()
+        };
+        let asked = (f.used + f.reserve()).saturating_sub(target);
         if asked == 0 {
             return;
         }
@@ -3283,6 +3326,21 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x200000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+
+    #[test]
+    fn clearing_the_pool_releases_every_idle_block() {
+        let mut pool = Pool::new();
+        let layout = std::alloc::Layout::from_size_align(32 << 10, super::MEMORY_ALIGN).unwrap();
+        let a = unsafe { std::alloc::alloc_zeroed(layout) };
+        let b = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!a.is_null() && !b.is_null());
+        assert!(pool.give(3, 32 << 10, a as usize));
+        assert!(pool.give(3, 32 << 10, b as usize));
+        assert_eq!(pool.clear(), 64 << 10);
+        assert_eq!(pool.bytes, 0);
+        assert!(pool.free.iter().all(Vec::is_empty));
     }
 
     #[test]

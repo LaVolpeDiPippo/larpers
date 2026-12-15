@@ -36,6 +36,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+mod memory_pressure;
 mod prefetch;
 mod stats;
 mod store;

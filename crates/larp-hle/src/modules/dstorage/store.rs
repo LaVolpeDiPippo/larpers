@@ -170,6 +170,17 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// Discards queued (not currently written) persistent-cache payloads under memory pressure.
+pub(super) fn trim_pending() -> (usize, u64) {
+    let Some(store) = STORE.get() else { return (0, 0) };
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = queue.len();
+    let bytes = queue.iter().map(|entry| entry.bytes.0.len() as u64).sum();
+    queue.clear(); // Kept::drop updates PENDING for every discarded payload.
+    DROPPED.fetch_add(entries as u64, Relaxed);
+    (entries, bytes)
+}
+
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_CAP_GB)
@@ -737,6 +748,10 @@ impl Wanted<'_> {
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+        if super::memory_pressure::active() {
+            DROPPED.fetch_add(1, Relaxed);
+            return None;
+        }
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
@@ -763,7 +778,7 @@ impl Wanted<'_> {
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !WRITING.load(Acquire) {
+        if super::memory_pressure::active() || !WRITING.load(Acquire) {
             return;
         }
         queue.push_back(entry);

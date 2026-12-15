@@ -34,6 +34,15 @@ struct Shard {
 }
 
 impl Shard {
+    fn clear(&mut self) -> (usize, usize) {
+        let entries = self.data.len();
+        let bytes = self.used;
+        self.data.clear();
+        self.order.clear();
+        self.used = 0;
+        (entries, bytes)
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
         *used = true;
@@ -89,9 +98,25 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+fn shards() -> &'static [Mutex<Shard>; SHARDS] {
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+pub(super) fn trim_cache() -> (usize, usize) {
+    let Some(shards) = CACHE.get() else { return (0, 0) };
+    let (mut entries, mut bytes) = (0usize, 0usize);
+    for bucket in shards {
+        let (count, released) = bucket.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        entries += count;
+        bytes += released;
+    }
+    (entries, bytes)
+}
+
 fn shard(key: &Key) -> &'static Mutex<Shard> {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+    let shards = shards();
     let seed = match key.source {
         Source::File {
             generation, offset, ..
@@ -133,6 +158,9 @@ fn count(hit: bool, size: usize, memory: bool) {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+    if super::memory_pressure::active() {
+        return None;
+    }
     serve_with_limit(request, budget())
 }
 
@@ -203,6 +231,19 @@ mod tests {
             size: 8,
         }
     }
+
+    #[test]
+    fn clear_releases_cache_ownership_without_invalidating_live_results() {
+        let mut cache = Shard::default();
+        cache.insert(key(1), Arc::new(vec![7; 8]), 16);
+        let live = cache.get(&key(1)).unwrap();
+        assert_eq!(cache.clear(), (1, 8));
+        assert_eq!(cache.used, 0);
+        assert!(cache.order.is_empty());
+        assert!(cache.get(&key(1)).is_none());
+        assert_eq!(live.as_slice(), &[7; 8]);
+    }
+
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();

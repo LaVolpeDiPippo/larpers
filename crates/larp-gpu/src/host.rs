@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -750,6 +750,13 @@ fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
 /// run's floor and the RAM available at this moment. Consulted only
 /// where a copy is *optional* (a card-side shadow copy): paths that
 /// return host memory (uploads) are never gated on it.
+static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Whether host RAM is below the retention floor, sampled by the once-per-second sweep.
+pub(crate) fn host_ram_pressure() -> bool {
+    HOST_RAM_PRESSURE.load(Ordering::Relaxed)
+}
+
 pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
@@ -814,6 +821,20 @@ fn sweep() {
             .is_err()
     {
         return;
+    }
+    let available = available_physical_ram();
+    let ram_ok = host_ram_ok_for(available, host_ram_floor_mb());
+    let pressure = !ram_ok;
+    let was_pressure = HOST_RAM_PRESSURE.swap(pressure, Ordering::Relaxed);
+    crate::mips::sweep_host_memory(ram_ok);
+    if pressure && !was_pressure {
+        tracing::warn!(
+            available_mb = available.map(|bytes| bytes >> 20),
+            floor_mb = host_ram_floor_mb(),
+            "host RAM pressure: optional mip-read and GPU texture caches are being released"
+        );
+    } else if !pressure && was_pressure {
+        tracing::info!("host RAM headroom recovered: normal mip-read and GPU cache retention resumed");
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();

@@ -120,6 +120,12 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
+    /// A more conservative target while system RAM is scarce: evict only cached,
+    /// zero-user mip textures sooner, leaving more VRAM headroom for the driver.
+    pub(crate) fn target_under_host_pressure(&self) -> u64 {
+        self.budget.saturating_sub((self.budget / 8).max(1 << 30))
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
