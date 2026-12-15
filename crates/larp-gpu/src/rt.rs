@@ -3279,7 +3279,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // its destination. This second check is required even without sparse tiles:
             // an update can cease to be compatible between the call and recording, becoming
             // a full build larger than a compacted structure's range.
-            let writes = build_writes(
+            let required_bytes = build_writes(
                 updating,
                 m.get(&job.dest).map(|s| s.size),
                 info.ResultDataMaxSizeInBytes,
@@ -3294,13 +3294,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.span.as_ref().map(|(_, spanned)| *spanned),
                 range,
             );
-            if writes > room {
+            if required_bytes > room {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
                     tracing::warn!(
                         at = format_args!("{:#x}", job.dest),
-                        writes,
+                        writes = required_bytes,
                         room,
                         update_asked = job.flags & 0x20 != 0,
                         updating,
