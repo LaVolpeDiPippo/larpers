@@ -715,7 +715,10 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
-const AHEAD_QUEUE_PLACES: usize = 1024;
+/// Match the upstream streaming burst capacity: queued Weak references are
+/// cheap, and a 512 MiB admission budget bounds successful speculative GPU
+/// allocations independently of the number of pending targets.
+const AHEAD_QUEUE_PLACES: usize = 16_384;
 /// Soft admission target for successful speculative placements awaiting a drain.
 /// It is checked before each worker allocation; concurrent/in-flight or oversized
 /// textures can temporarily take the pending total above this target.
