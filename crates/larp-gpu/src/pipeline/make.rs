@@ -1206,6 +1206,12 @@ fn world_load_cap(headroom: Option<u64>) -> usize {
         .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
 }
 
+/// Both Windows commit headroom (including pagefile) and free physical RAM
+/// must support a retention tier. Unknown readings fall back to the floor.
+fn world_load_cap_for(commit_headroom: Option<u64>, physical_available: Option<u64>) -> usize {
+    world_load_cap(commit_headroom).min(world_load_cap(physical_available))
+}
+
 fn under_world_load_cap(marked: u64, cap: usize) -> bool {
     usize::try_from(marked).is_ok_and(|marked| marked < cap)
 }
@@ -1223,9 +1229,9 @@ fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
 }
 
 fn refresh_world_load_commit_guard() {
-    if let Some(left) = left_to_commit() {
-        WORLD_LOAD_COMMIT_LOW.store(left < COMMIT_LOW, Ordering::Relaxed);
-    }
+    let commit_low = left_to_commit().is_some_and(|left| left < COMMIT_LOW);
+    let physical_low = available_physical_ram().is_some_and(|available| available < COMMIT_LOW);
+    WORLD_LOAD_COMMIT_LOW.store(commit_low || physical_low, Ordering::Relaxed);
 }
 
 fn note_world_load_hold_ended() {
@@ -1233,12 +1239,18 @@ fn note_world_load_hold_ended() {
         return;
     }
     let headroom = left_to_commit();
-    let cap = world_load_cap(headroom);
+    let physical = available_physical_ram();
+    let cap = world_load_cap_for(headroom, physical);
     WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
-    WORLD_LOAD_COMMIT_LOW.store(headroom.is_some_and(|bytes| bytes < COMMIT_LOW), Ordering::Relaxed);
+    WORLD_LOAD_COMMIT_LOW.store(
+        headroom.is_some_and(|bytes| bytes < COMMIT_LOW)
+            || physical.is_some_and(|bytes| bytes < COMMIT_LOW),
+        Ordering::Relaxed,
+    );
     WORLD_LOAD_HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Release);
     tracing::info!(
         commit_headroom_mb = headroom.map(|bytes| bytes >> 20),
+        physical_available_mb = physical.map(|bytes| bytes >> 20),
         world_load_cap = cap,
         "pipelines: world-load retention window opened"
     );
@@ -3229,7 +3241,7 @@ mod commit_headroom_tests {
 #[cfg(test)]
 mod world_load_tests {
     use super::{WORLD_LOAD_FLOOR, WORLD_LOAD_TIERS, under_world_load_cap,
-        take_world_load_place, world_load_cap, world_load_may_mark};
+        take_world_load_place, world_load_cap, world_load_cap_for, world_load_may_mark};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -3243,6 +3255,13 @@ mod world_load_tests {
         assert_eq!(world_load_cap(Some(8 * GIB)), 512);
         assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
         assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+
+        // A large pagefile does not make up for scarce physical RAM.
+        assert_eq!(world_load_cap_for(Some(32 * GIB), Some(4 * GIB)), 256);
+        assert_eq!(world_load_cap_for(Some(16 * GIB), Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap_for(Some(32 * GIB), Some(32 * GIB)), 1024);
+        assert_eq!(world_load_cap_for(None, Some(32 * GIB)), 256);
+        assert_eq!(world_load_cap_for(Some(32 * GIB), None), 256);
     }
 
     #[test]
