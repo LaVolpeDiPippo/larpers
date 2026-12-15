@@ -473,7 +473,9 @@ impl Pool {
     }
 
     fn give(&mut self, class: usize, cap: usize, at: usize) -> bool {
-        if self.bytes + cap > POOL_BYTES {
+        // Checked under the pool mutex, so a concurrent pressure sweep cannot
+        // clear the pool and then have a waiting Drop repopulate it.
+        if !POOL_ALLOWED.load(Relaxed) || self.bytes + cap > POOL_BYTES {
             return false;
         }
         let Some(free) = self.free.get_mut(class) else { return false };
@@ -575,7 +577,6 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         if self.pooled
-            && POOL_ALLOWED.load(Relaxed)
             && let Some((class, cap)) = class_of(self.len)
             && POOL.lock().unwrap_or_else(|e| e.into_inner()).give(class, cap, self.at as usize)
         {
