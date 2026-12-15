@@ -771,6 +771,11 @@ impl Wanted<'_> {
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
+        // Check before taking the queue lock: entering pressure can clear that
+        // same queue from the pressure notifier.
+        if super::memory_pressure::active() {
+            return;
+        }
         let Some(store) = STORE.get() else { return };
         let entry = Entry {
             key: self.key,
@@ -778,7 +783,7 @@ impl Wanted<'_> {
             bytes,
         };
         let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if super::memory_pressure::active() || !WRITING.load(Acquire) {
+        if !WRITING.load(Acquire) {
             return;
         }
         queue.push_back(entry);
