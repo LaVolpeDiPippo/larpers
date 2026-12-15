@@ -9513,10 +9513,16 @@ impl Host {
 
     /// Keep a group-wise submission atomic: all groups share the same
     /// submitted snapshot and no other queue can interleave between them.
-    fn send_late(&self, _queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) -> usize {
+    fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) -> usize {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let count = send(&mut submitted);
         drop(submitted);
+        // Frame generation tracks how many graphics lists were submitted.
+        // For group-wise submission this must be reported once, after all
+        // groups have been sent and the shared submission lock is released.
+        if queue == crate::queues::GRAPHICS && count != 0 {
+            crate::dlssfg::graphics_submitted(self, count);
+        }
         count
     }
 
