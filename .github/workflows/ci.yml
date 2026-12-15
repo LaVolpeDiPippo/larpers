@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test, larp, vodka]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability]
   pull_request:
-    branches: [main, amd-test, linux-test, larp, vodka]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

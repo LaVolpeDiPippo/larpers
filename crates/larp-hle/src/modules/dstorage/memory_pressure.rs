@@ -15,6 +15,12 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// A fast snapshot for callers that already hold a store lock. This must not
+/// refresh the pressure state, because the refresh path may acquire that lock.
+pub(super) fn is_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
 /// Whether RAM/commit pressure is active. The Windows query is amortized over
 /// DStorage requests; the fast path is one relaxed atomic read.
 pub(super) fn active() -> bool {
