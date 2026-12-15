@@ -832,6 +832,60 @@ impl State {
     }
 }
 
+/// Consecutive streamed-map refusals on one title thread. The title retries
+/// some allocations while the native pool is full; after a short burst we
+/// yield the core to threads that can release memory instead of burning a
+/// full Windows timer tick or spinning continuously.
+const REFUSAL_YIELD_THRESHOLD: u32 = 8;
+
+thread_local! {
+    static REFUSAL_STREAK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn next_refusal_streak(streak: u32) -> (u32, bool) {
+    let next = streak.saturating_add(1);
+    (next, next > REFUSAL_YIELD_THRESHOLD)
+}
+
+fn backoff_refusal() {
+    let yield_core = REFUSAL_STREAK.with(|streak| {
+        let (next, yield_core) = next_refusal_streak(streak.get());
+        streak.set(next);
+        yield_core
+    });
+    if yield_core {
+        std::thread::yield_now();
+    }
+}
+
+fn reset_refusal_streak() {
+    REFUSAL_STREAK.with(|streak| streak.set(0));
+}
+
+#[cfg(test)]
+mod refusal_yield_tests {
+    use super::{REFUSAL_YIELD_THRESHOLD, next_refusal_streak};
+
+    #[test]
+    fn yields_only_after_a_short_consecutive_refusal_burst() {
+        let mut streak = 0;
+        for _ in 0..REFUSAL_YIELD_THRESHOLD {
+            let (next, should_yield) = next_refusal_streak(streak);
+            streak = next;
+            assert!(!should_yield);
+        }
+        let (next, should_yield) = next_refusal_streak(streak);
+        assert!(should_yield);
+        assert_eq!(next, REFUSAL_YIELD_THRESHOLD + 1);
+        assert_eq!(next_refusal_streak(0), (1, false));
+    }
+
+    #[test]
+    fn refusal_streak_saturates_instead_of_wrapping() {
+        assert_eq!(next_refusal_streak(u32::MAX), (u32::MAX, true));
+    }
+}
+
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
 /// size}`; the virtual chunks first.
 ///
@@ -851,14 +905,25 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
-        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
-        return false;
+    let handed = {
+        let t = Locked::take();
+        let mut g = state();
+        let Some(st) = g.as_mut() else {
+            breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
+            return false;
+        };
+        // SAFETY: the caller's live resource map, with the title lock and allocator state held.
+        unsafe { alloc_map_locked(&t, st, map) }
     };
-    // SAFETY: the caller's live resource map, with the title lock and allocator state held.
-    unsafe { alloc_map_locked(&t, st, map) }
+    // Both the title's pager lock and our allocator lock are released before
+    // yielding: a freeing thread must be able to make progress while this
+    // caller retries a full/fragmented pool.
+    if handed {
+        reset_refusal_streak();
+    } else {
+        backoff_refusal();
+    }
+    handed
 }
 
 /// Allocates one resource map with the title lock and allocator state already held.
