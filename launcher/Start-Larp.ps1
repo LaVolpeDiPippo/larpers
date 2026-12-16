@@ -12,6 +12,7 @@ $script:ProgressFile = $null
 $script:LogDirectory = ''
 $script:RuntimeLog = ''
 $script:ConsoleLog = ''
+$script:LogModeValues = @('off','normal','ultimate')
 $gameExeName = 'game_scarlett_master.exe'
 
 function Test-GameFolder([string]$Path) {
@@ -212,6 +213,23 @@ $descriptorStripes.Size=New-Object System.Drawing.Size(340,26)
 $form.Controls.Add($descriptorStripes)
 $descriptorStripesTip = New-Object System.Windows.Forms.ToolTip
 $descriptorStripesTip.SetToolTip($descriptorStripes, 'Sceglie quante stripe di lock proteggono gli slot dei descrittori. Il runtime legge la scelta quando crea gli heap; la modifica richiede un nuovo avvio di LARP.')
+$logsGroup = New-Object System.Windows.Forms.GroupBox
+$logsGroup.Text = 'Logs'
+$logsGroup.Location = New-Object System.Drawing.Point(675,596)
+$logsGroup.Size = New-Object System.Drawing.Size(227,50)
+$logsGroup.Anchor = 'Top,Right'
+$logsGroup.ForeColor = [System.Drawing.Color]::FromArgb(220,226,236)
+$logsGroup.BackColor = $form.BackColor
+$logMode = New-Object System.Windows.Forms.ComboBox
+$logMode.DropDownStyle = 'DropDownList'
+[void]$logMode.Items.AddRange(@('Disattivati','Normali','Ultimate'))
+$logMode.SelectedIndex = 1
+$logMode.Location = New-Object System.Drawing.Point(10,19)
+$logMode.Size = New-Object System.Drawing.Size(205,24)
+$logsGroup.Controls.Add($logMode)
+$form.Controls.Add($logsGroup)
+$logsTip = New-Object System.Windows.Forms.ToolTip
+$logsTip.SetToolTip($logMode, 'Disattivati: tracing spento, restano i rapporti di crash. Normali: eventi standard in log-*.log. Ultimate: tutti gli eventi TRACE in ulog-*.log; aumenta il carico CPU e la dimensione dei file.')
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
 $hint.Location=New-Object System.Drawing.Point(22,649); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
@@ -251,11 +269,12 @@ function Read-OptionsValue([string]$Name) {
 }
 
 function Read-Settings {
+    $selectedLogMode = $script:LogModeValues[[Math]::Max(0,[Math]::Min(2,$logMode.SelectedIndex))]
     return @{ LarpExecutable=$script:Boxes.LarpExecutable.Text.Trim(); GameDirectory=$script:Boxes.GameDirectory.Text.Trim();
         CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
-        Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem;
+        Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem; LogMode=$selectedLogMode;
         FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
         DescriptorStripes=[int]$descriptorStripes.SelectedIndex }
@@ -471,8 +490,29 @@ function Start-Larp([bool]$Preload) {
         Remove-Item Env:\LARP_AGILITY -ErrorAction SilentlyContinue
         $log.AppendText("D3D12 diagnostics: DRED breadcrumbs and page-fault data enabled." + [Environment]::NewLine)
 
-        # Release builds cap logging at INFO; diagnostic builds also emit DEBUG counters.
-        $env:LARP_LOG='debug'
+        # Apply the selected runtime tracing mode before either the game or offline preloader starts.
+        # The release build is capped at INFO; diagnostic builds can expose DEBUG and TRACE.
+        switch ([string]$settings.LogMode) {
+            'off' {
+                $env:LARP_LOG_MODE = 'off'
+                $env:LARP_LOG = 'off'
+                $logModeLabel = 'Disattivati'
+            }
+            'ultimate' {
+                $env:LARP_LOG_MODE = 'ultimate'
+                $env:LARP_LOG = 'trace'
+                $logModeLabel = 'Ultimate (TRACE completo)'
+            }
+            default {
+                $env:LARP_LOG_MODE = 'normal'
+                $env:LARP_LOG = 'debug'
+                $logModeLabel = 'Normali'
+            }
+        }
+        # Standard streams are redirected by Start-Process below. Do not let an
+        # inherited LARP_LOG_FILE create a second writer to the same runtime log.
+        Remove-Item Env:\LARP_LOG_FILE -ErrorAction SilentlyContinue
+        $log.AppendText("Modalità log: $logModeLabel.`r`n")
 
         $optionalPaths=@{ LARP_SHADER_REPLACE=$settings.ShaderReplaceDirectory; LARP_DLSS_PATH=$settings.DlssDirectory; LARP_FSR_PATH=$settings.FsrDirectory }
         foreach ($key in $optionalPaths.Keys) {
@@ -549,8 +589,9 @@ function Start-Larp([bool]$Preload) {
         }
         $script:LogDirectory = Get-LarpLogDirectory
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $runtimePrefix = if ($settings.LogMode -eq 'ultimate') { 'ulog' } else { 'log' }
         $script:ConsoleLog = Join-Path $script:LogDirectory "larp-console-$stamp.log"
-        $script:RuntimeLog = Join-Path $script:LogDirectory "larp-runtime-$stamp.log"
+        $script:RuntimeLog = Join-Path $script:LogDirectory "$runtimePrefix-$stamp.log"
         $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -RedirectStandardOutput $script:ConsoleLog -RedirectStandardError $script:RuntimeLog -PassThru
         $timer.Start()
         $preload.Enabled=$false
@@ -670,7 +711,21 @@ if ($null -ne $config) {
         if ($mode -lt 0 -or $mode -gt 2) { $mode = 0 }
         $descriptorStripes.SelectedIndex = $mode
     }
+    if ($config.PSObject.Properties['LogMode']) {
+        $savedLogMode = [string]$config.LogMode
+        if ($savedLogMode -eq 'all') { $savedLogMode = 'ultimate' }
+        $savedLogIndex = [array]::IndexOf($script:LogModeValues, $savedLogMode)
+        $logMode.SelectedIndex = if ($savedLogIndex -ge 0) { $savedLogIndex } else { 1 }
+    }
 }
+$logMode.Add_SelectedIndexChanged({
+    try {
+        Save-Settings
+        $status.Text = 'Modalità log salvata: sarà applicata al prossimo avvio.'
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null
+    }
+})
 if (-not $defaultExe) { $status.Text='larp.exe non trovato. Compila con cargo build --release -p larp oppure seleziona il binario.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
 elseif (-not $defaultGame) { $status.Text='Gioco non trovato: seleziona la cartella con game_scarlett_master.exe.'; $status.ForeColor=[System.Drawing.Color]::FromArgb(238,184,112) }
 [void]$form.ShowDialog()

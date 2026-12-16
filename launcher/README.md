@@ -85,12 +85,13 @@ The offline preloader still uses RAM for shader containers, translations and sim
 
 ## Runtime logs and diagnostic ZIP
 
-When you start the game or the offline preloader from the launcher, it now captures both process streams automatically. Files are created beside the selected `larp.exe`:
+When you start the game or the offline preloader from the launcher, it captures both process streams automatically. Choose the **Logs** mode in the launcher:
 
-- `logs\larp-runtime-<timestamp>.log`: tracing output, including FSR/Frame Generation provider selection, context creation and runtime errors.
-- `logs\larp-console-<timestamp>.log`: normal console output from LARP.
+- **Disattivati** sets `LARP_LOG_MODE=off` and disables runtime tracing. Crash reports and captured process output remain available.
+- **Normali** sets `LARP_LOG_MODE=normal` and writes runtime output to `logs\log-<timestamp>.log`.
+- **Ultimate** sets `LARP_LOG_MODE=ultimate`, enables every instrumented TRACE event without intentional queue drops, and writes runtime output to `logs\ulog-<timestamp>.log` (the leading `u` distinguishes it from normal logs).
 
-The launcher sets `LARP_LOG=debug`. A regular release build is intentionally capped at INFO, so it records startup, selected providers, Frame Generation activation and errors. For periodic DEBUG counters (including generated/presented frame statistics), build the diagnostic profile:
+Console output is captured separately in `logs\larp-console-<timestamp>.log`. Ultimate can generate much larger files and increase CPU/disk activity, so use it for diagnostic sessions and return to Normali for ordinary gameplay. The release build is capped at INFO in Normali; diagnostic builds can also show DEBUG counters. For periodic DEBUG counters (including generated/presented frame statistics), build the diagnostic profile:
 
 ```powershell
 cargo build --profile diag -p larp --features diagnostics
