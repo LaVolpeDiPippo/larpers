@@ -98,6 +98,8 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    // Drain queued trace events before the exit path starts terminating threads.
+    larp_core::logging::shutdown();
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
@@ -127,7 +129,8 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    let logger = larp_core::logging::worker_thread_id().unwrap_or(0);
+    end_other_threads(&[watchdog, logger]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.
@@ -144,6 +147,7 @@ extern "C" fn detach_all() {
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
+    larp_core::logging::shutdown();
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(

@@ -135,6 +135,13 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['automatic', 'Automatic'], ['low', 'Low'], ['medium', 'Medium']],
   },
   {
+    key: 'logMode',
+    label: 'Runtime Logging',
+    description: 'Normal records standard events. All (TRACE) records every instrumented event to a ulog file. Disabled turns off core tracing but keeps crash reports.',
+    control: 'select',
+    choices: [['normal', 'Normal'], ['all', 'All (TRACE)'], ['off', 'Disabled']],
+  },
+  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Press F9 to show FPS, frame time and video memory use.',
@@ -529,6 +536,7 @@ export const advancedEngineFields: string[] = [
   'pipelineHoldDrawn',
   'descriptorStripes',
   'preloadThreads',
+  'logMode',
   'scaling_mode',
   'taa',
   'motion_blur_limit',

@@ -20,12 +20,27 @@
 //!   prefix is still executing on the GPU).
 
 use crate::object::This;
+use std::sync::OnceLock;
 
-/// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
-const PARTS: usize = 2;
-/// Minimum total submission weight before splitting is worthwhile.
-const MIN_WEIGHT: u64 = 96;
+/// Three target groups overlap one quarter, one quarter and one half of the
+/// preparation weight, reducing head-of-line stalls on CPU-limited frames.
+const PARTS: usize = 3;
+
+/// Keep small submissions intact: on <=16 logical threads, lower thresholds
+/// over-split frames into many queue submissions and add CPU/driver overhead.
+fn min_weight() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&v| v != 0)
+            .unwrap_or_else(|| {
+                let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
+                if logical <= 16 { 512 } else { 256 }
+            })
+    })
+}
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -226,15 +241,19 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
 
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
 fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+    plan_bounds_at(sums, min_weight())
+}
+
+fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
     let n = sums.len();
     if n < 2 {
         return vec![0, n];
     }
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < threshold {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
+    let targets: [u64; PARTS - 1] = [total >> 2, total >> 1];
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -263,22 +282,23 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 }
 
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
+/// reaches the CPU-aware threshold, stopping as soon as it is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
 fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+    let threshold = min_weight();
     let mut weight = 0u64;
     for group in hosts {
         for h in group {
             let d = h.deferred();
             weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
+            if weight >= threshold {
                 return true;
             }
             for step in &d.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
                         weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
+                        if weight >= threshold {
                             return true;
                         }
                     }
@@ -324,15 +344,15 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds_at};
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
         let sums: Vec<Summary> = (0..8)
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
-        let bounds = plan_bounds(&sums);
-        assert_eq!(bounds, vec![0, 4, 8]);
+        let bounds = plan_bounds_at(&sums, 96);
+        assert_eq!(bounds, vec![0, 2, 4, 8]);
     }
 
     #[test]
@@ -342,7 +362,7 @@ mod tests {
             .map(|_| Summary { weight: 20, ..Default::default() })
             .collect();
         sums[7].run = true;
-        assert_eq!(plan_bounds(&sums), vec![0, 8]);
+        assert_eq!(plan_bounds_at(&sums, 96), vec![0, 8]);
 
         // Suffix title write overlapping prefix read (even on different bytes
         // within the same 64 KiB watch::PAGE) blocks the cut.
@@ -353,7 +373,7 @@ mod tests {
         let (wa, wb) = page_align(0x10_8000, 0x10_8100);
         sums2[0].reads.push((0, ra, rb, K_COPY));
         sums2[3].title_writes.push((wa, wb));
-        assert_eq!(plan_bounds(&sums2), vec![0, 4]);
+        assert_eq!(plan_bounds_at(&sums2, 96), vec![0, 4]);
 
         // Suffix refresh of another copy overlapping prefix GPU write blocks cut,
         // while same-copy refresh (carded) allows cut.
@@ -362,10 +382,10 @@ mod tests {
             .collect();
         sums3[0].writes.push((0xAAA, 0x40000, 0x50000));
         sums3[3].reads.push((0xBBB, 0x40000, 0x50000, K_REFRESH));
-        assert_eq!(plan_bounds(&sums3), vec![0, 4]);
+        assert_eq!(plan_bounds_at(&sums3, 96), vec![0, 4]);
 
         sums3[3].reads[0].0 = 0xAAA;
-        assert!(plan_bounds(&sums3).len() > 2);
+        assert!(plan_bounds_at(&sums3, 96).len() > 2);
 
         // Non-carded shadow refreshed in both prefix and suffix blocks the cut
         // (prevents WAR into host-readable shadow memory while prefix runs on GPU).
@@ -374,7 +394,7 @@ mod tests {
             .collect();
         sums4[0].non_carded_refreshes.push(0xCCC);
         sums4[3].non_carded_refreshes.push(0xCCC);
-        assert_eq!(plan_bounds(&sums4), vec![0, 4]);
+        assert_eq!(plan_bounds_at(&sums4, 96), vec![0, 4]);
     }
 
     #[test]
@@ -400,7 +420,7 @@ mod tests {
 
         p1.take(&sums[1]);
         assert!(!super::is_cut_safe(&p1, &sums[2..]));
-        assert_eq!(plan_bounds(&sums), vec![0, 3]);
+        assert_eq!(plan_bounds_at(&sums, 96), vec![0, 3]);
 
         // Cross-copy envelope case: S_a written in prefix at [0x40000..0x50000),
         // S_b refreshed in suffix at [0x30000..0x31000) and [0x60000..0x61000).
@@ -410,6 +430,6 @@ mod tests {
         cross[0].writes.push((0xAAA, 0x40000, 0x50000));
         cross[1].reads.push((0xBBB, 0x30000, 0x31000, K_REFRESH));
         cross[1].reads.push((0xBBB, 0x60000, 0x61000, K_REFRESH));
-        assert_eq!(plan_bounds(&cross), vec![0, 2]);
+        assert_eq!(plan_bounds_at(&cross, 96), vec![0, 2]);
     }
 }

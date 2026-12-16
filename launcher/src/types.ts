@@ -72,6 +72,7 @@ export interface LaunchOptions {
   antiLag2: boolean
   descriptorStripes: number
   preloadThreads: string
+  logMode: string
 }
 
 export interface Theme {

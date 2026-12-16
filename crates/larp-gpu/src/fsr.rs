@@ -188,7 +188,27 @@ struct Runtime {
     /// The runtime that made it.
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
-    context: Mutex<ffx::Context>,
+    context: Mutex<Upscaler>,
+}
+
+// A failed dispatch leaves a gap in FSR temporal history. The next accepted
+// dispatch must reset the context even when the title did not request it.
+struct Upscaler {
+    handle: ffx::Context,
+    gap: bool,
+}
+
+impl Upscaler {
+    fn record(
+        &mut self,
+        requested: bool,
+        dispatch: impl FnOnce(&mut ffx::Context, bool) -> u32,
+    ) -> (u32, bool) {
+        let reset = requested || self.gap;
+        let result = dispatch(&mut self.handle, reset);
+        self.gap = result != ffx::OK;
+        (result, reset)
+    }
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -201,7 +221,7 @@ impl Drop for Runtime {
         let Some(api) = ffx::api(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        let result = unsafe { (api.destroy)(&mut context.handle, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -356,7 +376,15 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                context: Mutex::new(Upscaler { handle: context, gap: false }),
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -381,7 +409,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    Some(unsafe { (api.query)(&mut context.handle, copy.as_mut_ptr().cast()) })
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -450,6 +478,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        static INPUTS_REPORTED: AtomicBool = AtomicBool::new(false);
+        if !INPUTS_REPORTED.swap(true, Relaxed) {
+            tracing::debug!(
+                render = format_args!("{}x{}", title.render[0], title.render[1]),
+                upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
+                motion_vector_scale = ?title.vectors_scale,
+                jitter = ?title.jitter,
+                vectors_jittered = ctx_flags & MV_JITTERED != 0,
+                vectors_at_display_resolution = ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                exposure = !named[3].is_null(),
+                reactive_mask = !named[4].is_null(),
+                transparency_composition_mask = !named[5].is_null(),
+                "FSR: first dispatch input contract"
+            );
+        }
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -471,9 +514,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(context.record(title.reset != 0, |handle, reset| {
+                d.reset = u8::from(reset);
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                unsafe { (api.dispatch)(handle, &d.header) }
+            }).0);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

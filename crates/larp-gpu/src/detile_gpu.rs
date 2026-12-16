@@ -45,7 +45,7 @@ struct Pass {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
-const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+const SCRATCH_BYTES: u64 = 16 * 1024 * 1024;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
@@ -54,7 +54,7 @@ struct Scratch<T> {
 // default-heap buffers on storage workers, then release them on the next
 // burst. Driver work there can block command recording for hundreds of ms.
 // Keep a small reusable pool. Overflow is detiled on the requesting CPU
-// worker, which already has the complete source data.
+// worker, which already has the complete source data. A 16 MiB arena covers a 4096x4096 BC7 mip payload without an immediate CPU fallback.
 const SCRATCH_ARENAS: usize = 2;
 
 struct ScratchPool<T> {

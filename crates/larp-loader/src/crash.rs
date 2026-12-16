@@ -40,6 +40,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            larp_core::logging::flush();
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
@@ -54,6 +55,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
+    larp_core::logging::flush();
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -545,6 +547,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         }
     }
     if to_file {
+        larp_core::logging::wait_drained_lockfree(150);
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);

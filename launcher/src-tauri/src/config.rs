@@ -79,6 +79,8 @@ pub struct LaunchOptions {
     pub anti_lag2: bool,
     pub descriptor_stripes: u8,
     pub preload_threads: String,
+    /// Runtime tracing: normal, every trace event, or off.
+    pub log_mode: String,
 }
 
 impl Default for LaunchOptions {
@@ -120,6 +122,7 @@ impl Default for LaunchOptions {
             anti_lag2: false,
             descriptor_stripes: 0,
             preload_threads: "automatic".into(),
+            log_mode: "normal".into(),
         }
     }
 }
@@ -367,6 +370,7 @@ impl Config {
         );
         ensure!(options.descriptor_stripes <= 2, "Choose descriptor stripe mode 0, 1 or 2");
         ensure!(matches!(options.preload_threads.as_str(), "automatic" | "low" | "medium"), "Choose automatic, low or medium preload threads");
+        ensure!(matches!(options.log_mode.as_str(), "normal" | "all" | "off"), "Choose Normal, All logs or Disabled logging");
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
@@ -560,6 +564,18 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn runtime_log_mode_defaults_to_normal_and_validates_all_modes() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.log_mode, "normal");
+        for mode in ["normal", "all", "off"] {
+            config.launch.log_mode = mode.into();
+            config.validate().unwrap();
+        }
+        config.launch.log_mode = "verbose-ish".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose Normal, All logs or Disabled logging");
     }
 
     #[test]

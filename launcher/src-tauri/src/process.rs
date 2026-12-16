@@ -236,6 +236,8 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    "LARP_LOG_MODE",
+    "LARP_LOG_FILE",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_PIPELINE_CACHE_DIR",
@@ -313,7 +315,7 @@ fn read_option_ini(root: &Path, key: &str) -> Option<String> {
     None
 }
 
-fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+fn prepare_command(config: &Config, root: &Path, kind: Kind, log_file: Option<&Path>) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
@@ -334,7 +336,19 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             child.env_remove(key);
         }
     }
-    child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    let log_level = match config.launch.log_mode.as_str() {
+        "all" => "trace",
+        "off" => "off",
+        _ => "info",
+    };
+    child
+        .env("LARP_LOG", log_level)
+        .env("LARP_LOG_MODE", &config.launch.log_mode)
+        .env("NO_COLOR", "1");
+    if let Some(path) = log_file {
+        ensure!(path.is_absolute(), "Runtime log path must be absolute");
+        child.env("LARP_LOG_FILE", path);
+    }
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -696,6 +710,8 @@ struct RunReport {
 struct Output {
     app: AppHandle,
     log: File,
+    /// Combined runtime trace and captured process output (`ulog-*.log`).
+    full_log: Option<File>,
     status: Status,
     progress_file: Option<PathBuf>,
 }
@@ -709,6 +725,9 @@ impl Output {
     fn lines(&mut self, lines: &[Line]) {
         for line in lines {
             let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+            if let Some(log) = self.full_log.as_mut() {
+                let _ = writeln!(log, "[process:{}] {}", line.source, line.text);
+            }
         }
         let _ = self.app.emit("process-log", lines);
     }
@@ -719,6 +738,51 @@ impl Output {
             text: text.into(),
         }]);
     }
+}
+
+fn utc_log_stamp() -> String {
+    // UTC keeps filenames deterministic across Windows locale settings.
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    let within_day = seconds % 86_400;
+    // Gregorian civil date from days since 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += if month <= 2 { 1 } else { 0 };
+    let hour = within_day / 3_600;
+    let minute = (within_day / 60) % 60;
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}")
+}
+
+fn create_ulog(logs: &Path, mode: &str) -> Result<(Option<PathBuf>, Option<File>)> {
+    if mode == "off" {
+        return Ok((None, None));
+    }
+    let stamp = utc_log_stamp();
+    for suffix in 0..1_000u32 {
+        let name = if suffix == 0 {
+            format!("ulog-{stamp}.log")
+        } else {
+            format!("ulog-{stamp}-{suffix:02}.log")
+        };
+        let path = logs.join(name);
+        match OpenOptions::new().create_new(true).append(true).open(&path) {
+            Ok(file) => return Ok((Some(path), Some(file))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("Creating the full runtime log"),
+        }
+    }
+    anyhow::bail!("Could not allocate a unique ulog filename for this minute")
 }
 
 impl Runner {
@@ -751,12 +815,13 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let first = prepare_command(&config, &root, kind)?;
+        let logs = base.join("logs");
+        fs::create_dir_all(&logs)?;
+        let (log_file, full_log) = create_ulog(&logs, &config.launch.log_mode)?;
+        let first = prepare_command(&config, &root, kind, log_file.as_deref())?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
         }
-        let logs = base.join("logs");
-        fs::create_dir_all(&logs)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -764,6 +829,7 @@ impl Runner {
         let mut output = Output {
             app,
             log,
+            full_log,
             status: Status {
                 kind,
                 active: true,
@@ -789,7 +855,10 @@ impl Runner {
                 kind.label(),
                 config.paths.larp_exe.display()
             ));
-            let result = runner.run(first, &config, &root, &mut output);
+            if let Some(path) = log_file.as_deref() {
+                output.note(format!("Full runtime log: {}", path.display()));
+            }
+            let result = runner.run(first, &config, &root, log_file.as_deref(), &mut output);
             if kind == Kind::Play && config.launch.auto_minimize {
                 if let Some(window) = output.app.get_webview_window("main") {
                     let _ = window.unminimize();
@@ -839,6 +908,7 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        log_file: Option<&Path>,
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
@@ -876,7 +946,7 @@ impl Runner {
         {
             output.message("Applying NVIDIA shader profile (UAC prompt)…");
             if run_nvprofile_elevated(&config.paths.larp_exe, root) {
-                let mut recheck = prepare_command(config, root, kind)?;
+                let mut recheck = prepare_command(config, root, kind, log_file)?;
                 recheck.arg("nvprofile");
                 return self.execute(recheck, output, false);
             }
@@ -890,7 +960,7 @@ impl Runner {
             output.status.total = None;
             output.message("Translating shaders in compatibility mode");
             output.note("This LARP build uses translate --pipelines. Compatibility mode reports shader and pipeline results, and may leave the gameplay cache unchanged.");
-            let mut fallback = prepare_command(config, root, kind)?;
+            let mut fallback = prepare_command(config, root, kind, log_file)?;
             fallback
                 .arg("translate")
                 .arg(&config.paths.game_dir)
@@ -1392,7 +1462,7 @@ mod tests {
             ..Default::default()
         };
         let selected = |cfg: &Config| {
-            let child = prepare_command(cfg, root, Kind::Play).unwrap();
+            let child = prepare_command(cfg, root, Kind::Play, None).unwrap();
             child
                 .get_envs()
                 .find(|(k, _)| *k == "LARP_MNK_BINDINGS")
@@ -1409,7 +1479,7 @@ mod tests {
         fs::write(&config.paths.bindings, b"custom").unwrap();
         assert_eq!(selected(&config), config.paths.bindings);
         config.paths.bindings = game.join(GAME_EXE);
-        let err = prepare_command(&config, root, Kind::Play).unwrap_err();
+        let err = prepare_command(&config, root, Kind::Play, None).unwrap_err();
         assert!(format!("{err:#}").contains("Key bindings file"));
     }
 
@@ -1433,13 +1503,13 @@ mod tests {
             ..Default::default()
         };
 
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play, None).unwrap();
         assert!(child.get_envs().all(|(key, value)| {
             !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
         }));
 
         config.launch.dlss_int8 = "m-int8".into();
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play, None).unwrap();
         let env: std::collections::HashMap<_, _> = child.get_envs().collect();
         assert_eq!(
             env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
@@ -1568,7 +1638,7 @@ mod tests {
         launch.mip_bias = Some(-0.5);
         launch.kept_mips_mb = Some(1024);
         launch.dstorage_cache_gb = Some(4);
-        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let child = prepare_command(&config, &root, Kind::Play, None).unwrap();
         let set: Vec<String> = child
             .get_envs()
             .filter(|(_, value)| value.is_some())
