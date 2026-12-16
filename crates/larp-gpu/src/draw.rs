@@ -3486,6 +3486,18 @@ impl State {
                         &mut stack_values[..dwords]
                     }
                 };
+                // Table offsets are small and hot in common title shaders.
+                // Cache the first 16 directly instead of linearly searching
+                // the per-draw list for every user-data dword.
+                let mut made_offsets = [0u32; 16];
+                let mut made_mask = 0u16;
+                for &(slot, offset) in &made {
+                    let slot = usize::from(slot);
+                    if slot < made_offsets.len() {
+                        made_offsets[slot] = offset;
+                        made_mask |= 1u16 << slot;
+                    }
+                }
                 for u in &stage.user_data_ops {
                     let value = if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
@@ -3494,14 +3506,17 @@ impl State {
                         })
                     } else if let RootType::Other(kind) = u.root {
                         self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                    } else {
-                        let listed = made
-                            .iter()
-                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                        match listed {
-                            Some(&(_, offset)) => offset,
-                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                    } else if u.root == RootType::Table {
+                        let slot = usize::from(u.slot);
+                        if slot < made_offsets.len() && (made_mask & (1u16 << slot)) != 0 {
+                            made_offsets[slot]
+                        } else if let Some(&(_, offset)) = made.iter().find(|m| m.0 == u.slot) {
+                            offset
+                        } else {
+                            self.user_value(compute, u.slot, u.root, u.dword)
                         }
+                    } else {
+                        self.user_value(compute, u.slot, u.root, u.dword)
                     };
                     values[u.index as usize].write(value);
                 }
