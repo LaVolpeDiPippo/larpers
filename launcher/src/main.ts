@@ -20,6 +20,7 @@ import {
   isBinarySwitchDef,
   keybindGroups,
   launchFields,
+  logFields,
   pathFields,
   postfxFields,
   worldFields,
@@ -2227,6 +2228,26 @@ function drawSettingsTabContent(): void {
     return
   }
 
+  if (settingsTab === 'logs') {
+    host.innerHTML = `
+      <div class="adv-section">
+        <h3 class="adv-section-title">${tx('Runtime logging')}</h3>
+        <div class="flat-rows">
+          ${logFields.map(renderFieldByKey).join('')}
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row"><span class="setting-label">${tx('Log files')}</span></div>
+              <p class="setting-desc">${tx('Open the folder containing normal logs, Ultimate logs and crash reports.')}</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
+            </div>
+          </div>
+        </div>
+      </div>`
+    return
+  }
+
   if (settingsTab === 'game') {
     host.innerHTML = `
       ${renderAppearanceSection()}
@@ -3317,6 +3338,9 @@ async function resetActiveSettingsTab(): Promise<void> {
       ...[...definitions.values()].filter(d => d.advanced).map(d => d.key),
     ]
     launchChanged = resetKeys(allAdv)
+  } else if (settingsTab === 'logs') {
+    tabLabel = 'Logs'
+    launchChanged = resetKeys(logFields)
   }
 
   drawSettingsTabContent()

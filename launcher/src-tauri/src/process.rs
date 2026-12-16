@@ -337,7 +337,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind, log_file: Option<&P
         }
     }
     let log_level = match config.launch.log_mode.as_str() {
-        "all" => "trace",
+        "ultimate" | "all" => "trace",
         "off" => "off",
         _ => "info",
     };
@@ -710,7 +710,7 @@ struct RunReport {
 struct Output {
     app: AppHandle,
     log: File,
-    /// Combined runtime trace and captured process output (`ulog-*.log`).
+    /// Combined runtime trace and captured process output (`log-*.log` or `ulog-*.log`).
     full_log: Option<File>,
     status: Status,
     progress_file: Option<PathBuf>,
@@ -768,25 +768,33 @@ fn utc_log_stamp_at(seconds: u64) -> String {
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}")
 }
 
-fn create_ulog(logs: &Path, mode: &str) -> Result<(Option<PathBuf>, Option<File>)> {
-    if mode == "off" {
-        return Ok((None, None));
+fn runtime_log_prefix(mode: &str) -> Option<&'static str> {
+    match mode {
+        "off" => None,
+        "ultimate" | "all" => Some("ulog"),
+        _ => Some("log"),
     }
+}
+
+fn create_runtime_log(logs: &Path, mode: &str) -> Result<(Option<PathBuf>, Option<File>)> {
+    let Some(prefix) = runtime_log_prefix(mode) else {
+        return Ok((None, None));
+    };
     let stamp = utc_log_stamp();
     for suffix in 0..1_000u32 {
         let name = if suffix == 0 {
-            format!("ulog-{stamp}.log")
+            format!("{prefix}-{stamp}.log")
         } else {
-            format!("ulog-{stamp}-{suffix:02}.log")
+            format!("{prefix}-{stamp}-{suffix:02}.log")
         };
         let path = logs.join(name);
         match OpenOptions::new().create_new(true).append(true).open(&path) {
             Ok(file) => return Ok((Some(path), Some(file))),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("Creating the full runtime log"),
+            Err(error) => return Err(error).context("Creating the runtime log"),
         }
     }
-    anyhow::bail!("Could not allocate a unique ulog filename for this minute")
+    anyhow::bail!("Could not allocate a unique runtime log filename for this minute")
 }
 
 impl Runner {
@@ -821,7 +829,7 @@ impl Runner {
         let root = runtime_dir(&config.paths.larp_exe)?;
         let logs = config::writable_dir(&base.join("logs"))?;
         fs::create_dir_all(&logs)?;
-        let (log_file, full_log) = create_ulog(&logs, &config.launch.log_mode)?;
+        let (log_file, full_log) = create_runtime_log(&logs, &config.launch.log_mode)?;
         let first = prepare_command(&config, &root, kind, log_file.as_deref())?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
@@ -1321,6 +1329,15 @@ mod tests {
         assert_eq!(utc_log_stamp_at(0), "19700101-0000");
         assert_eq!(utc_log_stamp_at(86_400), "19700102-0000");
         assert_eq!(utc_log_stamp_at(43_200), "19700101-1200");
+    }
+
+    #[test]
+    fn runtime_log_prefix_matches_selected_mode() {
+        assert_eq!(runtime_log_prefix("off"), None);
+        assert_eq!(runtime_log_prefix("normal"), Some("log"));
+        assert_eq!(runtime_log_prefix("ultimate"), Some("ulog"));
+        // Keep compatibility with configs created before the Ultimate label.
+        assert_eq!(runtime_log_prefix("all"), Some("ulog"));
     }
 
     #[test]

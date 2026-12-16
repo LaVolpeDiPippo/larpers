@@ -136,10 +136,10 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'logMode',
-    label: 'Runtime Logging',
-    description: 'Normal records standard events. All (TRACE) records every instrumented event to a ulog file. Disabled turns off core tracing but keeps crash reports.',
+    label: 'Logging Mode',
+    description: 'Disabled turns off runtime tracing but keeps crash reports and launcher output. Normal writes standard events to log-*.log. Ultimate writes every instrumented TRACE event without intentional queue drops to ulog-*.log; it can add CPU and disk overhead.',
     control: 'select',
-    choices: [['normal', 'Normal'], ['all', 'All (TRACE)'], ['off', 'Disabled']],
+    choices: [['off', 'Disabled'], ['normal', 'Normal'], ['ultimate', 'Ultimate (all TRACE)']],
   },
   {
     key: 'perfOverlay',
@@ -366,6 +366,7 @@ export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'keybinds', label: 'Controls' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
+  { id: 'logs', label: 'Logs' },
 ]
 
 export interface KeybindActionMeta {
@@ -536,7 +537,6 @@ export const advancedEngineFields: string[] = [
   'pipelineHoldDrawn',
   'descriptorStripes',
   'preloadThreads',
-  'logMode',
   'scaling_mode',
   'taa',
   'motion_blur_limit',
@@ -545,6 +545,9 @@ export const advancedEngineFields: string[] = [
 ]
 
 export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+
+/** Dedicated log controls, separate from performance tuning. */
+export const logFields: string[] = ['logMode']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {

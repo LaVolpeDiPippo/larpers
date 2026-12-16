@@ -76,9 +76,9 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 
 pub fn init() {
     let mode = std::env::var("LARP_LOG_MODE").unwrap_or_default();
-    let all = mode.eq_ignore_ascii_case("all");
+    let ultimate = mode.eq_ignore_ascii_case("ultimate") || mode.eq_ignore_ascii_case("all");
     let disabled = mode.eq_ignore_ascii_case("off");
-    let cap = if all {
+    let cap = if ultimate {
         LevelFilter::TRACE
     } else if disabled {
         LevelFilter::OFF
@@ -87,9 +87,9 @@ pub fn init() {
     };
     let filter = if disabled {
         EnvFilter::new("off")
-    } else if all {
-        // Explicit "All" intentionally enables every instrumented event,
-        // including trace-level events in an ordinary release build.
+    } else if ultimate {
+        // Explicit "Ultimate" enables every instrumented event, including
+        // trace-level events in an ordinary release build.
         EnvFilter::new("trace")
     } else {
         std::env::var("LARP_LOG")
@@ -231,7 +231,7 @@ impl Queue {
     }
 
     fn enqueue_line(&self, buf: Vec<u8>) {
-        // "All" is an explicit diagnostic session: preserve every accepted
+        // "Ultimate" is an explicit diagnostic session: preserve every accepted
         // event, even if a burst fills the queue. Normal mode stays non-blocking.
         let failed = if self.lossless {
             self.tx.send(LogMsg::Line(buf)).is_err()
@@ -309,7 +309,7 @@ impl AsyncMakeWriter {
         let sync = std::env::var("LARP_SYNC_LOG")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
         let lossless = std::env::var("LARP_LOG_MODE")
-            .is_ok_and(|v| v.eq_ignore_ascii_case("all"));
+            .is_ok_and(|v| v.eq_ignore_ascii_case("ultimate") || v.eq_ignore_ascii_case("all"));
         let queue = if sync {
             None
         } else {

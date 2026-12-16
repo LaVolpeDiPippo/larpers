@@ -79,8 +79,17 @@ pub struct LaunchOptions {
     pub anti_lag2: bool,
     pub descriptor_stripes: u8,
     pub preload_threads: String,
-    /// Runtime tracing: normal, every trace event, or off.
+    /// Runtime tracing: normal, every instrumented trace event, or off.
     pub log_mode: String,
+}
+
+fn migrate_log_mode(mode: &mut String) -> bool {
+    if mode.eq_ignore_ascii_case("all") {
+        *mode = "ultimate".into();
+        true
+    } else {
+        false
+    }
 }
 
 impl Default for LaunchOptions {
@@ -269,6 +278,7 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                dirty |= migrate_log_mode(&mut config.launch.log_mode);
                 if config.paths.pipeline_cache_dir.as_os_str().is_empty() {
                     config.paths.pipeline_cache_dir = if config.paths.cache_dir.as_os_str().is_empty() {
                         base.join("cache").join("pipelines")
@@ -370,7 +380,7 @@ impl Config {
         );
         ensure!(options.descriptor_stripes <= 2, "Choose descriptor stripe mode 0, 1 or 2");
         ensure!(matches!(options.preload_threads.as_str(), "automatic" | "low" | "medium"), "Choose automatic, low or medium preload threads");
-        ensure!(matches!(options.log_mode.as_str(), "normal" | "all" | "off"), "Choose Normal, All logs or Disabled logging");
+        ensure!(matches!(options.log_mode.as_str(), "normal" | "ultimate" | "off"), "Choose Disabled, Normal or Ultimate logging");
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
@@ -570,12 +580,20 @@ mod tests {
     fn runtime_log_mode_defaults_to_normal_and_validates_all_modes() {
         let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
         assert_eq!(config.launch.log_mode, "normal");
-        for mode in ["normal", "all", "off"] {
+        for mode in ["off", "normal", "ultimate"] {
             config.launch.log_mode = mode.into();
             config.validate().unwrap();
         }
         config.launch.log_mode = "verbose-ish".into();
-        assert_eq!(config.validate().unwrap_err().to_string(), "Choose Normal, All logs or Disabled logging");
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose Disabled, Normal or Ultimate logging");
+    }
+
+    #[test]
+    fn legacy_all_log_mode_migrates_to_ultimate() {
+        let mut mode = "all".to_owned();
+        assert!(migrate_log_mode(&mut mode));
+        assert_eq!(mode, "ultimate");
+        assert!(!migrate_log_mode(&mut mode));
     }
 
     #[test]
