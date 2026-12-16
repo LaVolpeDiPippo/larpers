@@ -668,8 +668,42 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Whether DirectStorage workers should yield to title simulation, rendering
+/// and command-list recording. Background I/O and zlib/BCPack decoding are
+/// below normal priority by default; set LARP_DSTORAGE_PRIORITY=normal (or 0)
+/// to restore the previous normal-priority behavior.
+#[cfg(any(windows, test))]
+fn dstorage_worker_below_normal(asked: Option<&str>) -> bool {
+    !asked.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "normal" | "0" | "off" | "false"
+        )
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        let requested = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
+        let priority = if dstorage_worker_below_normal(requested.as_deref()) {
+            THREAD_PRIORITY_BELOW_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
+        // SAFETY: GetCurrentThread returns the pseudo-handle for this worker.
+        if unsafe { SetThreadPriority(GetCurrentThread(), priority) } == 0 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(priority, %error, "dstorage: could not set worker priority");
+        } else {
+            tracing::debug!(priority, "dstorage: worker priority set");
+        }
+    }
     let prefetch = !std::env::var("LARP_DSTORAGE_PREFETCH")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
     let mut lanes = scheduler.lock();
@@ -1589,6 +1623,16 @@ mod staging_budget_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn dstorage_workers_default_below_normal_and_allow_normal_override() {
+        for asked in [None, Some(""), Some("below"), Some("1"), Some("unknown")] {
+            assert!(dstorage_worker_below_normal(asked));
+        }
+        for asked in [Some("normal"), Some(" NORMAL "), Some("0"), Some("off"), Some("false")] {
+            assert!(!dstorage_worker_below_normal(asked));
+        }
+    }
 
     /// Unknown methods on newer queue interfaces must land in a logging
     /// stub instead of jumping beyond our vtable.
