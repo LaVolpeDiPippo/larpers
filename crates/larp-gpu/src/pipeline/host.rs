@@ -329,11 +329,50 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// Determine whether the user-data vector writes every dword in its
+/// output. Dense vectors can be filled directly into uninitialized stack
+/// storage; sparse vectors must be zero-initialized first.
+fn user_data_is_dense(dwords: u32, indices: impl IntoIterator<Item = usize>) -> bool {
+    if dwords == 0 || dwords > 64 {
+        return false;
+    }
+    let mut covered = 0u64;
+    for index in indices {
+        if index < 64 {
+            covered |= 1u64 << index;
+        }
+    }
+    let wanted = if dwords == 64 { u64::MAX } else { (1u64 << dwords) - 1 };
+    covered == wanted
+}
+
+#[cfg(test)]
+mod user_data_density_tests {
+    use super::user_data_is_dense;
+
+    #[test]
+    fn recognizes_dense_and_sparse_user_data() {
+        assert!(user_data_is_dense(1, [0]));
+        assert!(user_data_is_dense(4, [0, 1, 2, 3]));
+        assert!(user_data_is_dense(64, 0..64));
+        assert!(!user_data_is_dense(4, [0, 1, 3]));
+        assert!(!user_data_is_dense(65, 0..65));
+        assert!(!user_data_is_dense(0, []));
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// True when user_data_ops writes every dword in the 1..=64 range.
+    /// This lets the per-draw bind skip stack-buffer zero initialization.
+    pub(crate) user_data_dense: bool,
+    /// Cached copy of the translated user-data operations. Keeping these
+    /// directly on Stage avoids traversing Shader -> Translated -> Host Vec
+    /// for each draw in dense scenes.
+    pub(crate) user_data_ops: Box<[larp_shader::emit::UserData]>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -635,9 +674,13 @@ impl HostPipeline {
         for (stage_index, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
+            let dwords = t.user_data_dwords();
+            let user_data_dense = user_data_is_dense(dwords, t.user_data.iter().map(|u| u.index as usize));
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: hoisted_user_data[stage_index],
+                user_data_dense,
+                user_data_ops: t.user_data.as_slice().into(),
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -647,7 +690,6 @@ impl HostPipeline {
                 quad,
                 plan: Plan::of(translated),
             };
-            let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
                 stage.user_data = Some((params.len() as u32, dwords));
                 params.push(user_data_param(dwords, visibility));

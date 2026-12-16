@@ -3462,33 +3462,58 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
-                for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                let dwords = dwords as usize;
+                let mut stack_values = [std::mem::MaybeUninit::<u32>::uninit(); 64];
+                let mut heap_values = if dwords > stack_values.len() {
+                    let mut values = std::mem::take(&mut self.scratch.values);
+                    values.clear();
+                    values.resize(dwords, 0);
+                    Some(values)
+                } else {
+                    None
+                };
+                let values: &mut [std::mem::MaybeUninit<u32>] = match heap_values.as_mut() {
+                    Some(values) => {
+                        // SAFETY: MaybeUninit<u32> has the same layout as u32;
+                        // resize initialized every element before this borrow.
+                        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), dwords) }
+                    }
+                    None => {
+                        if !stage.user_data_dense {
+                            // SAFETY: sparse vectors need zero values for unmentioned dwords.
+                            unsafe { std::ptr::write_bytes(stack_values.as_mut_ptr(), 0, dwords) };
+                        }
+                        &mut stack_values[..dwords]
+                    }
+                };
+                for u in &stage.user_data_ops {
+                    let value = if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                        view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
-                        });
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        })
+                    } else if let RootType::Other(kind) = u.root {
+                        self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                    } else {
+                        let listed = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        match listed {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        }
                     };
+                    values[u.index as usize].write(value);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
+                // SAFETY: dense vectors write every dword; sparse vectors were
+                // zero-initialized; heap vectors were initialized by resize.
+                let ready_values =
+                    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u32>(), dwords) };
+                // SAFETY: an open list; ready_values covers the parameter.
+                unsafe { self.sent.constants(list, compute, param, ready_values) };
+                if let Some(values) = heap_values {
+                    self.scratch.values = values;
+                }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
