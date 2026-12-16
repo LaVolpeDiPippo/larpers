@@ -215,8 +215,8 @@ $descriptorStripesTip = New-Object System.Windows.Forms.ToolTip
 $descriptorStripesTip.SetToolTip($descriptorStripes, 'Sceglie quante stripe di lock proteggono gli slot dei descrittori. Il runtime legge la scelta quando crea gli heap; la modifica richiede un nuovo avvio di LARP.')
 $logsGroup = New-Object System.Windows.Forms.GroupBox
 $logsGroup.Text = 'Logs'
-$logsGroup.Location = New-Object System.Drawing.Point(675,596)
-$logsGroup.Size = New-Object System.Drawing.Size(227,50)
+$logsGroup.Location = New-Object System.Drawing.Point(642,457)
+$logsGroup.Size = New-Object System.Drawing.Size(260,48)
 $logsGroup.Anchor = 'Top,Right'
 $logsGroup.ForeColor = [System.Drawing.Color]::FromArgb(220,226,236)
 $logsGroup.BackColor = $form.BackColor
@@ -224,8 +224,8 @@ $logMode = New-Object System.Windows.Forms.ComboBox
 $logMode.DropDownStyle = 'DropDownList'
 [void]$logMode.Items.AddRange(@('Disattivati','Normali','Ultimate'))
 $logMode.SelectedIndex = 1
-$logMode.Location = New-Object System.Drawing.Point(10,19)
-$logMode.Size = New-Object System.Drawing.Size(205,24)
+$logMode.Location = New-Object System.Drawing.Point(10,18)
+$logMode.Size = New-Object System.Drawing.Size(238,24)
 $logsGroup.Controls.Add($logMode)
 $form.Controls.Add($logsGroup)
 $logsTip = New-Object System.Windows.Forms.ToolTip
