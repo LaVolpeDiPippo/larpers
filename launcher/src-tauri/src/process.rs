@@ -746,18 +746,22 @@ fn utc_log_stamp() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    utc_log_stamp_at(seconds)
+}
+
+fn utc_log_stamp_at(seconds: u64) -> String {
     let days = (seconds / 86_400) as i64;
     let within_day = seconds % 86_400;
     // Gregorian civil date from days since 1970-01-01.
     let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
     let mut year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
+    let month = mp + (if mp < 10 { 3 } else { -9 });
     year += if month <= 2 { 1 } else { 0 };
     let hour = within_day / 3_600;
     let minute = (within_day / 60) % 60;
@@ -815,7 +819,7 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         config.validate()?;
         let root = runtime_dir(&config.paths.larp_exe)?;
-        let logs = base.join("logs");
+        let logs = config::writable_dir(&base.join("logs"))?;
         fs::create_dir_all(&logs)?;
         let (log_file, full_log) = create_ulog(&logs, &config.launch.log_mode)?;
         let first = prepare_command(&config, &root, kind, log_file.as_deref())?;
@@ -1311,6 +1315,13 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ulog_timestamp_is_utc_and_minute_granular() {
+        assert_eq!(utc_log_stamp_at(0), "19700101-0000");
+        assert_eq!(utc_log_stamp_at(86_400), "19700102-0000");
+        assert_eq!(utc_log_stamp_at(43_200), "19700101-1200");
+    }
 
     #[test]
     fn breakpoint_hints_require_the_actual_game_fault_site() {
