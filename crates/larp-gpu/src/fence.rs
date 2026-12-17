@@ -75,6 +75,12 @@ extern "system" fn release(this: This) -> u32 {
 /// The title may release its own reference before the queue reaches the call.
 pub(crate) struct FenceRef(usize);
 
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        Self::retain(self.as_this())
+    }
+}
+
 impl FenceRef {
     pub(crate) fn retain(this: This) -> Self {
         object::add_ref(this);

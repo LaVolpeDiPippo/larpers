@@ -472,7 +472,7 @@ fn drain_held_with_value(
                         }
                     }
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if !crate::host::late_signal(&fence, value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -879,9 +879,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
-    if crate::host::late_signal(fence as usize, value) {
+    let retained = crate::fence::FenceRef::retain(fence);
+    if crate::host::late_signal(&retained, value) {
         return S_OK;
     }
+    drop(retained);
     let _ = this;
     crate::fence::signal(fence, value)
 }
@@ -1329,9 +1331,13 @@ mod present_wait_tests {
         let _tests = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gate = make_fence();
         let retained = crate::fence::FenceRef::retain(gate.0);
-        drop(gate);
-        assert_eq!(crate::fence::value(retained.as_this()), 0);
+        // Model the extra owner transferred from a held title queue into the
+        // host's late line; dropping the held item must not free the fence.
+        let in_line = retained.clone();
         drop(retained);
+        drop(gate);
+        assert_eq!(crate::fence::value(in_line.as_this()), 0);
+        drop(in_line);
     }
 
     #[test]
