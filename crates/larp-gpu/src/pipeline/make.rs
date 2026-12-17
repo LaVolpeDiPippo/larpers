@@ -1779,7 +1779,11 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8, first: bool) -> Option<(bool, bool)> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         let first_new = first && !p.first.swap(true, Ordering::Relaxed);
-        if prev >= priority {
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
+            // A background catalog request may have passed start()'s fast
+            // check just before a worker warmed and released this pipeline.
+            // Recheck under QUEUE's lock so it cannot enqueue a duplicate;
+            // REQUESTED first-draw work must still be allowed through.
             // If a queued item is newly promoted, leave its old normal-lane
             // entry stale and add a first-lane entry; pop() rejects the old
             // one by queue_state after the first-lane copy is claimed.
@@ -3068,6 +3072,24 @@ mod tests {
         queue.push(&b, QUEUED, false);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn released_pipeline_skips_late_warmup_but_accepts_a_draw_request() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "already-warmed");
+
+        // A producer passed start()'s fast check before the pipeline was
+        // warmed. Queue::push rechecks while holding the queue lock.
+        p.warmed.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, QUEUED, false), None);
+        assert!(queue.pop().is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // A real first-draw request remains admissible even for a warmed PSO.
+        assert_eq!(queue.push(&p, REQUESTED, false), Some((true, false)));
+        assert!(Arc::ptr_eq(&queue.pop().unwrap(), &p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
 

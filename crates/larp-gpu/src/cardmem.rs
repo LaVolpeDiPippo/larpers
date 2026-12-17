@@ -144,25 +144,38 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
-/// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// The last look at the system: sampled usage, texture-heap size and
+/// copies admitted since that sample.
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Card-memory copies admitted since this sample. Kept under LOOK's
+    /// mutex so a refresh cannot reset the counter during a placement.
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed: 0,
+});
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
+/// Keep the usage sample, heap size and admitted-copy bytes together.
+/// Refresh on the first call each frame or after [`HELD`] during a load.
+fn look() -> (Option<Figures>, u64, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    (l.figures, l.heaps, l.placed)
+}
+
+fn refresh_look(l: &mut Look) {
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -171,13 +184,12 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -230,28 +242,35 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// Whether the streamed textures' heaps may grow by `bytes`: count
+/// texture-heap growth and copies already admitted since the last usage
+/// sample. With no figures, allow growth.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(f), at_look, placed) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    growth_fits(f, placed, grown, bytes)
+}
+
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    u128::from(f.used) + u128::from(placed) + u128::from(grown) + u128::from(bytes)
+        <= u128::from(f.target())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// memory instead of the PC's (`crate::shadow`). Admission and accounting
+/// share LOOK's lock, so a concurrent refresh cannot erase a placement
+/// between the budget check and its increment.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(figures) = look.figures else { return true };
+    let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
+    let limit = u128::from(figures.budget / 10 * 8);
+    if used > limit {
+        return false;
     }
-    may
+    look.placed = look.placed.saturating_add(bytes);
+    true
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -280,9 +299,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -357,4 +373,33 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+
+#[cfg(test)]
+mod growth_accounting_tests {
+    use super::*;
+
+    fn figures(budget: u64, used: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn texture_growth_counts_admitted_copies_between_usage_samples() {
+        let f = figures(16 << 30, 0);
+        let target = f.target();
+        let used = target - (128 << 20);
+        assert!(growth_fits(f, 32 << 20, 32 << 20, 64 << 20));
+        assert!(!growth_fits(f, 64 << 20, 32 << 20, 64 << 20));
+        assert!(growth_fits(f, 0, 0, target));
+        assert!(!growth_fits(f, 0, 0, target + 1));
+        assert!(growth_fits(figures(16 << 30, used), 32 << 20, 32 << 20, 64 << 20));
+        assert!(!growth_fits(figures(16 << 30, used), 32 << 20, 32 << 20, (64 << 20) + 1));
+    }
+
+    #[test]
+    fn texture_growth_accounting_cannot_overflow_u64() {
+        let f = figures(u64::MAX, u64::MAX - (1 << 20));
+        assert!(!growth_fits(f, u64::MAX, u64::MAX, u64::MAX));
+    }
 }
