@@ -89,6 +89,36 @@ impl Shard {
     }
 }
 
+fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
+    let _zone = larp_tracy::zone!("dstorage: inflate");
+    super::stats::timed(super::Phase::Inflate, || {
+        debug_assert!(data.is_empty());
+        if super::use_libdeflate()
+            && let Some(result) = super::DECOMP.with_borrow_mut(|slot| {
+                let decoder = slot.as_mut()?;
+                Some(decoder.zlib_uninit(source, &mut data.spare_capacity_mut()[..size]))
+            })
+        {
+            let written = result.map_err(|_| super::INVALID_DATA)?;
+            if written > size {
+                return Err(super::INVALID_DATA);
+            }
+            // SAFETY: libdeflate returns success only after verifying the
+            // stream and initializing exactly this prefix. The unused tail
+            // remains outside Vec's length and is never read.
+            unsafe { data.set_len(written) };
+            return Ok(());
+        }
+
+        // zlib-rs requires initialized storage. Use it when explicitly
+        // selected or when this thread could not allocate a libdeflate decoder.
+        data.resize(size, 0);
+        let result = super::inflate_zlib(source, data);
+        data.truncate(result.unwrap_or(0));
+        result.map(|_| ()).map_err(|_| super::INVALID_DATA)
+    })
+}
+
 fn budget_mb(ram: Option<u64>) -> usize {
     match ram {
         Some(48..) => 768,
@@ -181,7 +211,9 @@ fn allocate_output(
             super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
         })?;
     }
-    data.resize(size, 0);
+    // Keep the allocation uninitialized. libdeflate writes and verifies
+    // the prefix before its length is published; zlib-rs initializes its
+    // required output slice in the fallback below.
     Ok(data)
 }
 
@@ -276,8 +308,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
         // through the ordinary decoder, which reports the final error once.
         let compressed = super::read_source(request)?;
         let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
-        let n = super::inflate(&compressed, &mut data)?;
-        data.truncate(n);
+        inflate_uninit(&compressed, &mut data, size as usize)?;
 
         let decoded = Arc::new(data);
         insert_and_collect(bucket, key, &decoded, limit);
@@ -390,6 +421,32 @@ mod tests {
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
         req.options |= super::super::BCPACK;
         assert!(serve_with_limit(&req, MIB).is_none());
+    }
+
+    #[test]
+    fn uninitialized_decode_publishes_only_the_verified_prefix() {
+        const HELLO: [u8; 19] = [
+            0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
+            0xb1, 0x00, 0x00, 0x00,
+        ];
+        let expected = b"hello hello hello hello";
+
+        let mut data = Vec::new();
+        data.try_reserve_exact(32).unwrap();
+        inflate_uninit(&HELLO, &mut data, 32).unwrap();
+        assert_eq!(data, expected);
+
+        let mut bad = HELLO;
+        bad[15] ^= 1;
+        let mut failed = Vec::new();
+        failed.try_reserve_exact(32).unwrap();
+        assert_eq!(inflate_uninit(&bad, &mut failed, 32), Err(super::super::INVALID_DATA));
+        assert!(failed.is_empty(), "partially written output must not become a Vec prefix");
+
+        let mut short = Vec::new();
+        short.try_reserve_exact(22).unwrap();
+        assert_eq!(inflate_uninit(&HELLO, &mut short, 22), Err(super::super::INVALID_DATA));
+        assert!(short.is_empty());
     }
 
     #[test]
