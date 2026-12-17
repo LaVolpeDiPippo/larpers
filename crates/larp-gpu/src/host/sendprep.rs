@@ -22,9 +22,24 @@
 use crate::object::This;
 use std::sync::OnceLock;
 
-/// Three target groups overlap one quarter, one quarter and one half of the
-/// preparation weight, reducing head-of-line stalls on CPU-limited frames.
-const PARTS: usize = 3;
+/// Choose two groups on CPUs with at most 12 logical threads: that keeps
+/// overlap useful without multiplying queue submissions on the 6C/12T class.
+/// Larger CPUs retain three groups. The setting is runtime-only.
+fn parts() -> usize {
+    static PARTS: OnceLock<usize> = OnceLock::new();
+    *PARTS.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(16, |n| n.get());
+        let asked = std::env::var("LARP_SEND_AS_PREPARED_PARTS").ok();
+        parts_for(logical, asked.as_deref())
+    })
+}
+
+fn parts_for(logical: usize, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(if logical <= 12 { 2 } else { 3 })
+        .clamp(2, 3)
+}
 
 /// Keep small submissions intact: on <=16 logical threads, lower thresholds
 /// over-split frames into many queue submissions and add CPU/driver overhead.
@@ -241,10 +256,15 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
 
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
 fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
-    plan_bounds_at(sums, min_weight())
+    plan_bounds_for_parts(sums, min_weight(), parts())
 }
 
+/// Deterministic three-part planner used by the safety regression tests.
 fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
+    plan_bounds_for_parts(sums, threshold, 3)
+}
+
+fn plan_bounds_for_parts(sums: &[Summary], threshold: u64, parts: usize) -> Vec<usize> {
     let n = sums.len();
     if n < 2 {
         return vec![0, n];
@@ -253,7 +273,9 @@ fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
     if total < threshold {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 2, total >> 1];
+    let parts = parts.clamp(2, 3);
+    let targets = [if parts == 2 { total >> 1 } else { total >> 2 }, total >> 1];
+    let target_count = parts - 1;
     let mut bounds = vec![0];
     let mut t = 0;
     let mut weight = 0u64;
@@ -262,12 +284,12 @@ fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
     for j in 1..n {
         weight += sums[j - 1].weight;
         prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
+        if t >= target_count || weight < targets[t] {
             continue;
         }
         if is_cut_safe(&prefix, &sums[j..]) {
             bounds.push(j);
-            while t < targets.len() && weight >= targets[t] {
+            while t < target_count && weight >= targets[t] {
                 t += 1;
             }
         } else {
@@ -281,23 +303,22 @@ fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
     bounds
 }
 
-/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches the CPU-aware threshold, stopping as soon as it is crossed so small
-/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
-    let threshold = min_weight();
+/// Estimates submission weight directly from title lists before allocating
+/// the nested host-list vectors and per-list summaries. Small submissions
+/// therefore take the unchanged one-shot path with less CPU and allocator work.
+fn quick_weight(lists: &[This], threshold: u64) -> bool {
     let mut weight = 0u64;
-    for group in hosts {
-        for h in group {
-            let d = h.deferred();
-            weight += 1 + d.copies.len() as u64;
+    for &list in lists {
+        for host in crate::list::host_lists_of(list) {
+            let deferred = host.deferred();
+            weight = weight.saturating_add(1 + deferred.copies.len() as u64);
             if weight >= threshold {
                 return true;
             }
-            for step in &d.copies {
+            for step in &deferred.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
-                        weight += (len >> 16) as u64;
+                        weight = weight.saturating_add((len >> 16) as u64);
                         if weight >= threshold {
                             return true;
                         }
@@ -322,18 +343,18 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
-        drop(hosts);
+    let threshold = min_weight();
+    if !quick_weight(lists, threshold) {
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
+    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
+    let bounds = plan_bounds_for_parts(&sums, threshold, parts());
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
@@ -344,7 +365,7 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds_at};
+    use super::{K_COPY, K_REFRESH, Summary, page_align, parts_for, plan_bounds_at, plan_bounds_for_parts};
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
@@ -353,6 +374,23 @@ mod tests {
             .collect();
         let bounds = plan_bounds_at(&sums, 96);
         assert_eq!(bounds, vec![0, 2, 4, 8]);
+    }
+
+    #[test]
+    fn two_part_planner_keeps_one_safe_midpoint() {
+        let sums: Vec<Summary> = (0..8)
+            .map(|_| Summary { weight: 20, ..Default::default() })
+            .collect();
+        assert_eq!(plan_bounds_for_parts(&sums, 96, 2), vec![0, 4, 8]);
+    }
+
+    #[test]
+    fn part_count_defaults_to_two_on_twelve_threads_and_can_be_overridden() {
+        assert_eq!(parts_for(12, None), 2);
+        assert_eq!(parts_for(16, None), 3);
+        assert_eq!(parts_for(12, Some("3")), 3);
+        assert_eq!(parts_for(16, Some("2")), 2);
+        assert_eq!(parts_for(12, Some("invalid")), 2);
     }
 
     #[test]
