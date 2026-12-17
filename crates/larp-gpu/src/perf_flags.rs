@@ -82,6 +82,21 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "retain a bounded upload heap reserve under RAM pressure")
 }
 
+/// Release cold GPU-backed command-list scratch chunks when card memory is
+/// at its working target. Defaults on; set LARP_TRIM_LIST_BUFFERS=0 to retain
+/// the old always-pool behavior for A/B testing.
+pub(crate) fn trim_list_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TRIM_LIST_BUFFERS", "trim idle GPU-backed list buffers under card-memory pressure")
+}
+
+/// Count copies already admitted since the last card-memory sample when
+/// deciding whether streamed texture heaps may grow.
+pub(crate) fn grow_counts_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_GROW_COUNTS_COPIES", "include admitted card copies in the texture-growth budget")
+}
+
 pub(crate) fn async_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")

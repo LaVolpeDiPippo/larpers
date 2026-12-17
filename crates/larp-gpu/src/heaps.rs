@@ -272,7 +272,7 @@ fn second() {
         retire_uploads(retired);
     }
     trim_idle_card_spare();
-    if fixed_tile_pressure {
+    if fixed_tile_pressure && crate::perf_flags::trim_list_buffers() {
         // Keep recently returned chunks warm, but release cold GPU-backed
         // scratch allocations once the card approaches its working target.
         crate::host::trim_idle_list_buffers(now, SPARE_IDLE_MS);
