@@ -1419,7 +1419,56 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+/// Whether `libdeflate` is used for whole-buffer zlib decompression (default ON;
+/// set `LARP_INFLATE=zlib` to fall back to `zlib-rs`).
+fn use_libdeflate() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_INFLATE").as_deref().map(str::trim),
+            Ok("zlib") | Ok("zlib-rs") | Ok("0")
+        );
+        if on {
+            tracing::info!("dstorage: zlib streams inflated with libdeflate 1.27 (set LARP_INFLATE=zlib for zlib-rs)");
+        }
+        on
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate() {
+        return inflate_libdeflate(source, out);
+    }
+    inflate_zlib(source, out).map_err(|_| INVALID_DATA)
+}
+
+thread_local! {
+    static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+        std::cell::RefCell::new(larp_deflate::Decompressor::new());
+}
+
+fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    DECOMP.with_borrow_mut(|slot| {
+        let Some(decompressor) = slot.as_mut() else {
+            // The C decoder could not allocate its per-thread state. Keep the
+            // request working with the original Rust decoder.
+            return inflate_zlib(source, out).map_err(|_| INVALID_DATA);
+        };
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        match decompressor.zlib(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            other => {
+                tracing::debug!(?other, "dstorage: libdeflate zlib stream");
+                Err(INVALID_DATA)
+            }
+        }
+    })
+}
+
+/// The original streaming decoder remains available as a conservative fallback.
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -1456,13 +1505,49 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         match status {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
+                tracing::debug!(?other, "dstorage: zlib-rs stream");
+                Err("invalid or incomplete zlib stream")
             }
         }
     })
 }
 
+#[cfg(test)]
+mod inflate_compatibility_tests {
+    use super::{INVALID_DATA, inflate_libdeflate, inflate_zlib};
+
+    /// zlib-compressed `hello hello hello hello` followed by three padding bytes.
+    const HELLO: [u8; 19] = [
+        0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0xc8, 0x40, 0x27, 0x01, 0x68, 0x03, 0x08,
+        0xb1, 0x00, 0x00, 0x00,
+    ];
+    const EXPECTED: &[u8] = b"hello hello hello hello";
+
+    #[test]
+    fn both_decoders_accept_the_same_padded_stream() {
+        let mut fast = [0u8; 32];
+        let mut fallback = [0u8; 32];
+        let fast_len = inflate_libdeflate(&HELLO, &mut fast).unwrap();
+        let fallback_len = inflate_zlib(&HELLO, &mut fallback).unwrap();
+        assert_eq!(fast_len, EXPECTED.len());
+        assert_eq!(fallback_len, EXPECTED.len());
+        assert_eq!(&fast[..fast_len], EXPECTED);
+        assert_eq!(&fallback[..fallback_len], EXPECTED);
+    }
+
+    #[test]
+    fn both_decoders_reject_bad_checksum_and_short_output() {
+        let mut bad = HELLO;
+        bad[15] ^= 1;
+        let mut out = [0u8; 32];
+        assert_eq!(inflate_libdeflate(&bad, &mut out), Err(INVALID_DATA));
+        assert!(inflate_zlib(&bad, &mut out).is_err());
+        let mut short_fast = [0u8; 22];
+        let mut short_fallback = [0u8; 22];
+        assert_eq!(inflate_libdeflate(&HELLO, &mut short_fast), Err(INVALID_DATA));
+        assert!(inflate_zlib(&HELLO, &mut short_fallback).is_err());
+    }
+}
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
