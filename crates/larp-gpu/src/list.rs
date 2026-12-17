@@ -226,6 +226,30 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
+/** Visits a closed title list's host parts in order without allocating.
+ * Returns false when the visitor stopped early.
+ */
+pub(crate) fn visit_host_lists<'a>(
+    this: This,
+    mut visit: impl FnMut(&'a crate::host::HostList) -> bool,
+) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: as in host_lists_of, the title passes a closed list.
+    let list: &'a List = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        if !visit(&part.host) {
+            return false;
+        }
+    }
+    if let Some(host) = list.host.as_ref() {
+        visit(host)
+    } else {
+        true
+    }
+}
+
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
 /// ours (its function table is ours) and has a host list: for work of the layer's that a
 /// hooked call of the title records in the middle of the list (`crate::rt`).
@@ -2802,3 +2826,18 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod visit_host_lists_tests {
+    use super::visit_host_lists;
+
+    #[test]
+    fn null_list_visits_nothing_without_allocating() {
+        let mut visited = 0;
+        assert!(visit_host_lists(std::ptr::null_mut(), |_| {
+            visited += 1;
+            true
+        }));
+        assert_eq!(visited, 0);
+    }
+}
