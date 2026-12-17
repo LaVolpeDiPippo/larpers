@@ -195,7 +195,8 @@ impl Pending {
         // sample is rechecked under QUEUE's lock and is still made normally.
         // World-load retention has its own cap and compute pipelines keep
         // their existing policy.
-        let startup_graphics = self.asked.load(Ordering::Relaxed) == u64::MAX
+        let startup_graphics = HOLD.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX
             && !self.computes()
             && !world;
         if startup_graphics && !preload_allowed_for(drawn) {
