@@ -391,10 +391,10 @@ mod growth_accounting_tests {
         let target = f.target();
         let used = target - (128 << 20);
         assert!(growth_fits(f, 32 << 20, 32 << 20, 64 << 20));
-        assert!(!growth_fits(f, 64 << 20, 32 << 20, 64 << 20));
+        assert!(growth_fits(figures(16 << 30, used), 32 << 20, 32 << 20, 64 << 20));
+        assert!(!growth_fits(figures(16 << 30, used), 64 << 20, 32 << 20, 64 << 20));
         assert!(growth_fits(f, 0, 0, target));
         assert!(!growth_fits(f, 0, 0, target + 1));
-        assert!(growth_fits(figures(16 << 30, used), 32 << 20, 32 << 20, 64 << 20));
         assert!(!growth_fits(figures(16 << 30, used), 32 << 20, 32 << 20, (64 << 20) + 1));
     }
 
