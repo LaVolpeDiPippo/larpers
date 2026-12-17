@@ -191,6 +191,32 @@ impl Pending {
         if world_candidate && !world {
             self.world.store(false, Ordering::Relaxed);
         }
+        // Only the startup catalog enters this guard. A draw racing the
+        // sample is rechecked under QUEUE's lock and is still made normally.
+        // World-load retention has its own cap and compute pipelines keep
+        // their existing policy.
+        let startup_graphics = self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.computes()
+            && !world;
+        if startup_graphics && !preload_allowed_for(drawn) {
+            let released = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                if !asked {
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                !asked
+            };
+            if released {
+                // The first actual draw uses REQUESTED priority and is not
+                // blocked by the warmed marker. It compiles this PSO on demand.
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
+        }
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && !world
             && if self.computes() {
@@ -450,6 +476,109 @@ fn drawn_list() -> &'static HashSet<String> {
 /// Whether a previous run drew with this exact graphics pipeline key.
 fn drawn_before(key: &str) -> bool {
     drawn_list().contains(key)
+}
+
+/// Previously drawn pipelines are worth warming for as long as 2 GiB of
+/// physical/commit headroom remains. Never-used pipelines are bulk warm-up
+/// work and stop earlier, at 4 GiB, so they cannot consume the game's reserve.
+const PRELOAD_DRAWN_FLOOR: u64 = 2 << 30;
+const PRELOAD_UNSEEN_FLOOR: u64 = 4 << 30;
+const PRELOAD_CARD_TENTHS: u64 = 6;
+const PRELOAD_SAMPLE_STRIDE: u64 = 32;
+
+struct PreloadGroup {
+    checks: AtomicU64,
+    exhausted: AtomicBool,
+}
+
+impl PreloadGroup {
+    const fn new() -> Self {
+        Self { checks: AtomicU64::new(0), exhausted: AtomicBool::new(false) }
+    }
+}
+
+struct PreloadChecks {
+    drawn: PreloadGroup,
+    unseen: PreloadGroup,
+    card_stopped: AtomicBool,
+}
+
+impl PreloadChecks {
+    const fn new() -> Self {
+        Self {
+            drawn: PreloadGroup::new(),
+            unseen: PreloadGroup::new(),
+            card_stopped: AtomicBool::new(false),
+        }
+    }
+
+    fn allows(
+        &self,
+        drawn: bool,
+        floor: u64,
+        memory: impl FnOnce() -> Option<(u64, u64)>,
+        card_memory: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
+        let group = if drawn { &self.drawn } else { &self.unseen };
+        if self.card_stopped.load(Ordering::Relaxed) || group.exhausted.load(Ordering::Relaxed) {
+            return false;
+        }
+        if group.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRELOAD_SAMPLE_STRIDE) {
+            let headroom = memory();
+            if !preload_headroom_allows(headroom, floor) {
+                if !group.exhausted.swap(true, Ordering::Relaxed) {
+                    let (commit_mb, physical_mb) = headroom.map_or((0, 0), |(commit, physical)| {
+                        (commit >> 20, physical >> 20)
+                    });
+                    tracing::info!(
+                        drawn,
+                        floor_mb = floor >> 20,
+                        commit_headroom_mb = commit_mb,
+                        physical_available_mb = physical_mb,
+                        "pipelines: RAM headroom reached preload floor; remaining pipelines in this group will compile on demand"
+                    );
+                }
+                return false;
+            }
+            let card = card_memory();
+            if !preload_card_allows(card) {
+                if !self.card_stopped.swap(true, Ordering::Relaxed) {
+                    let (budget_mb, used_mb) = card.map_or((0, 0), |(budget, used)| {
+                        (budget >> 20, used >> 20)
+                    });
+                    tracing::info!(
+                        drawn,
+                        card_budget_mb = budget_mb,
+                        card_used_mb = used_mb,
+                        ceiling_mb = (budget_mb / 10) * PRELOAD_CARD_TENTHS,
+                        "pipelines: card memory reached the preload ceiling; remaining pipelines will compile on demand"
+                    );
+                }
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn preload_headroom_allows(headroom: Option<(u64, u64)>, floor: u64) -> bool {
+    headroom.is_none_or(|(commit, physical)| commit >= floor && physical >= floor)
+}
+
+fn preload_card_allows(card: Option<(u64, u64)>) -> bool {
+    card.is_none_or(|(budget, used)| used <= budget / 10 * PRELOAD_CARD_TENTHS)
+}
+
+static PRELOAD: PreloadChecks = PreloadChecks::new();
+
+fn preload_allowed_for(drawn: bool) -> bool {
+    let floor = if drawn { PRELOAD_DRAWN_FLOOR } else { PRELOAD_UNSEEN_FLOOR };
+    PRELOAD.allows(
+        drawn,
+        floor,
+        || Some((left_to_commit()?, available_physical_ram()?)),
+        || crate::cardmem::figures().map(|figures| (figures.budget, figures.used)),
+    )
 }
 
 /// The compute pipeline keys dispatched by earlier runs, read once.
@@ -3139,6 +3268,32 @@ mod tests {
         assert!(!raised_now(false, true));
         assert!(!raised_now(true, false));
         assert!(!raised_now(false, false));
+    }
+
+    #[test]
+    fn preload_ram_floors_stop_drawn_and_unseen_groups_independently() {
+        let checks = PreloadChecks::new();
+        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((1 << 30, 8 << 30)), || None));
+        assert!(checks.allows(false, PRELOAD_UNSEEN_FLOOR, || Some((8 << 30, 8 << 30)), || None));
+        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((8 << 30, 8 << 30)), || None));
+    }
+
+    #[test]
+    fn preload_card_ceiling_stops_both_groups() {
+        let checks = PreloadChecks::new();
+        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || None, || Some((100, 61))));
+        assert!(!checks.allows(false, PRELOAD_UNSEEN_FLOOR, || None, || None));
+        assert!(preload_card_allows(None));
+        assert!(preload_card_allows(Some((100, 60))));
+        assert!(!preload_card_allows(Some((100, 61))));
+    }
+
+    #[test]
+    fn preload_headroom_requires_both_physical_ram_and_commit() {
+        assert!(preload_headroom_allows(Some((8 << 30, 8 << 30)), PRELOAD_UNSEEN_FLOOR));
+        assert!(!preload_headroom_allows(Some((3 << 30, 8 << 30)), PRELOAD_UNSEEN_FLOOR));
+        assert!(!preload_headroom_allows(Some((8 << 30, 3 << 30)), PRELOAD_UNSEEN_FLOOR));
+        assert!(preload_headroom_allows(None, PRELOAD_UNSEEN_FLOOR));
     }
 }
 
