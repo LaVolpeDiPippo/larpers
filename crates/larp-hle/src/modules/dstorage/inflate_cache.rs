@@ -34,6 +34,7 @@ struct Shard {
 }
 
 impl Shard {
+    #[cfg(test)]
     fn clear(&mut self) -> (usize, usize) {
         let entries = self.data.len();
         let bytes = self.used;
@@ -355,7 +356,8 @@ mod tests {
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut retired);
+            retired.clear();
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);

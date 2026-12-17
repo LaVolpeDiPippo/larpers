@@ -233,6 +233,7 @@ fn second() {
     let fixed_tile_quarantine = crate::perf_flags::fixed_tile_quarantine();
     if !crate::perf_flags::upload_heap_retain()
         && !crate::perf_flags::heap_grow_one()
+        && !crate::perf_flags::trim_list_buffers()
         && !fixed_tile_quarantine
     {
         return;
