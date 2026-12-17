@@ -51,7 +51,14 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    // Retired values are collected for dropping after the shard lock is released.
+    fn insert(
+        &mut self,
+        key: Key,
+        value: Arc<Vec<u8>>,
+        budget: usize,
+        retired: &mut Vec<Arc<Vec<u8>>>,
+    ) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -68,6 +75,12 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                // If reserving the retirement list failed, fall back to
+                // dropping the evicted Arc here rather than allocating under
+                // the shard lock.
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
             }
         }
         self.order.push_back(key);
@@ -108,11 +121,68 @@ pub(super) fn trim_cache() -> (usize, usize) {
     let Some(shards) = CACHE.get() else { return (0, 0) };
     let (mut entries, mut bytes) = (0usize, 0usize);
     for bucket in shards {
-        let (count, released) = bucket.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        entries += count;
-        bytes += released;
+        let old = {
+            let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        entries += old.data.len();
+        bytes += old.used;
+        // Drop the decoded buffers after the shard lock is released.
+        drop(old);
     }
     (entries, bytes)
+}
+
+/// Release disposable decoded blocks after an output allocation fails. In-flight
+/// requests own their Arcs and remain valid while the cache gives up its copies.
+#[cold]
+pub(super) fn release_decoded() {
+    let Some(shards) = CACHE.get() else { return };
+    for bucket in shards {
+        let old = {
+            let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        drop(old);
+    }
+}
+
+thread_local! {
+    static RETIRED: std::cell::RefCell<Vec<Arc<Vec<u8>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reserve retirement storage before taking the shard lock. A thread reuses
+/// this bounded Vec, and releases evicted decoded buffers immediately after
+/// the lock is dropped.
+fn insert_and_collect(bucket: &Mutex<Shard>, key: Key, decoded: &Arc<Vec<u8>>, limit: usize) {
+    RETIRED.with_borrow_mut(|retired| {
+        debug_assert!(retired.is_empty());
+        let _ = retired.try_reserve_exact(MAX_ENTRIES);
+        {
+            let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, decoded.clone(), limit, retired);
+        }
+        retired.clear();
+    });
+}
+
+fn allocate_output(
+    request: &Request,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<Vec<u8>, HRESULT> {
+    let size = request.destination_size as usize;
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        // The working set is disposable; give it up before reporting OOM.
+        release();
+        reserve(&mut data, size).map_err(|_| {
+            super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+        })?;
+    }
+    data.resize(size, 0);
+    Ok(data)
 }
 
 fn shard(key: &Key) -> &'static Mutex<Shard> {
@@ -205,15 +275,12 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
         // Keep this speculative path quiet on failure: execute() retries
         // through the ordinary decoder, which reports the final error once.
         let compressed = super::read_source(request)?;
-        let mut data = vec![0; size as usize];
+        let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
         let n = super::inflate(&compressed, &mut data)?;
         data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        insert_and_collect(bucket, key, &decoded, limit);
         Ok(decoded)
     })())
 }
@@ -235,7 +302,8 @@ mod tests {
     #[test]
     fn clear_releases_cache_ownership_without_invalidating_live_results() {
         let mut cache = Shard::default();
-        cache.insert(key(1), Arc::new(vec![7; 8]), 16);
+        let mut retired = Vec::new();
+        cache.insert(key(1), Arc::new(vec![7; 8]), 16, &mut retired);
         let live = cache.get(&key(1)).unwrap();
         assert_eq!(cache.clear(), (1, 8));
         assert_eq!(cache.used, 0);
@@ -247,11 +315,12 @@ mod tests {
     #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
+        let mut retired = Vec::new();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut retired);
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, &mut retired);
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
@@ -275,13 +344,14 @@ mod tests {
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
+        let mut retired = Vec::new();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut retired);
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut retired);
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
     }
