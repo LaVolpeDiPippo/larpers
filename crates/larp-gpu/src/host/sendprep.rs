@@ -260,6 +260,7 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 }
 
 /// Deterministic three-part planner used by the safety regression tests.
+#[cfg(test)]
 fn plan_bounds_at(sums: &[Summary], threshold: u64) -> Vec<usize> {
     plan_bounds_for_parts(sums, threshold, 3)
 }
@@ -309,23 +310,29 @@ fn plan_bounds_for_parts(sums: &[Summary], threshold: u64, parts: usize) -> Vec<
 fn quick_weight(lists: &[This], threshold: u64) -> bool {
     let mut weight = 0u64;
     for &list in lists {
-        for host in crate::list::host_lists_of(list) {
+        // Visit the closed list's host parts in place: the pre-check must not
+        // allocate the Vec that the old path used before deciding to split.
+        let complete = crate::list::visit_host_lists(list, |host| {
             let deferred = host.deferred();
             weight = weight.saturating_add(1 + deferred.copies.len() as u64);
             if weight >= threshold {
-                return true;
+                return false;
             }
             for step in &deferred.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
                         weight = weight.saturating_add((len >> 16) as u64);
                         if weight >= threshold {
-                            return true;
+                            return false;
                         }
                     }
                     _ => {}
                 }
             }
+            true
+        });
+        if !complete {
+            return true;
         }
     }
     false
@@ -354,7 +361,7 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds_for_parts(&sums, threshold, parts());
+    let bounds = plan_bounds(&sums);
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
