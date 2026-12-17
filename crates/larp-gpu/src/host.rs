@@ -3214,7 +3214,8 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    /// Object, size and the time it returned to the pool.
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -3225,20 +3226,44 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, kept_size, _)| *kept_size == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
+    /// `most`: then it comes back. A reused object starts a new idle period.
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
+        if self.bytes.saturating_add(size) > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
+    }
+
+    /// Retires a bounded number of cold objects satisfying `keepable`.
+    /// The caller drops the returned objects after releasing the pool lock.
+    fn trim_idle(
+        &mut self,
+        now: u64,
+        idle_ms: u64,
+        mut keepable: impl FnMut(&T) -> bool,
+    ) -> Vec<T> {
+        const TRIM_BATCH: usize = 16;
+        let mut retired = Vec::new();
+        let mut index = 0;
+        while index < self.kept.len() && retired.len() < TRIM_BATCH {
+            let (item, size, returned_at) = &self.kept[index];
+            if now.saturating_sub(*returned_at) >= idle_ms && keepable(item) {
+                let (item, size, _) = self.kept.remove(index);
+                self.bytes -= size;
+                retired.push(item);
+            } else {
+                index += 1;
+            }
+        }
+        retired
     }
 }
 
@@ -3277,9 +3302,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     let mut freed = Vec::new();
     {
+        let now = now_ms();
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, SPARE_MOST, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -3294,6 +3320,71 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     }
     // Freed outside the lock.
     drop(freed);
+}
+
+/// Releases cold GPU-backed command-list scratch buffers under VRAM
+/// pressure. Only chunks returned by a completed/reset list enter SPARE;
+/// system-memory upload buffers remain available for reuse.
+pub(crate) fn trim_idle_list_buffers(now: u64, idle_ms: u64) {
+    let (chunks, bytes) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = spare.bytes;
+        let chunks = spare.trim_idle(now, idle_ms, |chunk| chunk.card);
+        (chunks, before - spare.bytes)
+    };
+    if chunks.is_empty() {
+        return;
+    }
+    let count = chunks.len() as u64;
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    // Drop COM resources after the spare-pool mutex has been released.
+    drop(chunks);
+}
+
+#[cfg(test)]
+mod spare_buffer_tests {
+    use super::Spare;
+
+    #[test]
+    fn cold_card_buffers_are_trimmed_but_system_and_recent_buffers_remain() {
+        let mut pool = Spare::new();
+        assert_eq!(pool.give("card", 4, 16, 0), None);
+        assert_eq!(pool.give("system", 4, 16, 0), None);
+        assert_eq!(pool.give("recent", 4, 16, 1), None);
+
+        assert_eq!(pool.trim_idle(5, 5, |buffer| *buffer != "system"), ["card"]);
+        assert_eq!(pool.bytes, 8);
+        assert_eq!(pool.take(4), Some("recent"));
+        assert_eq!(pool.take(4), Some("system"));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn reuse_restarts_the_idle_period() {
+        let mut pool = Spare::new();
+        pool.give(1, 4, 4, 0);
+        let buffer = pool.take(4).unwrap();
+        assert!(pool.trim_idle(10, 5, |_| true).is_empty());
+        pool.give(buffer, 4, 4, 10);
+        assert!(pool.trim_idle(14, 5, |_| true).is_empty());
+        assert_eq!(pool.trim_idle(15, 5, |_| true), [1]);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn large_idle_pools_are_trimmed_in_bounded_batches() {
+        let mut pool = Spare::new();
+        for i in 0..17 {
+            assert_eq!(pool.give(i, 1, 17, 0), None);
+        }
+        assert_eq!(pool.trim_idle(10, 5, |_| true).len(), 16);
+        assert_eq!(pool.bytes, 1);
+        assert_eq!(pool.trim_idle(11, 5, |_| true), [16]);
+        assert_eq!(pool.bytes, 0);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
