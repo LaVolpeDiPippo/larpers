@@ -13513,6 +13513,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::submitahead::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
