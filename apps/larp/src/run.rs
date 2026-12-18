@@ -249,6 +249,17 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Null-vtable child entity guard for the verified retail image.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // Guard the title's 16-bit record-set capacity before it can wrap.
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // SAFETY: mapped image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        crate::hair::install(image.base(), size);
+    }
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
