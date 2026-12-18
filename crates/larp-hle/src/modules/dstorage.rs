@@ -1988,11 +1988,11 @@ mod streaming_worker_tests {
 
     #[test]
     fn small_cpu_streaming_yields_to_render_threads() {
-        assert_eq!(streaming_workers(12, 12), 2);
-        assert_eq!(streaming_workers(4, 8), 2);
-        assert_eq!(streaming_workers(1, 1), 1);
-        assert_eq!(streaming_workers(2, 2), 2);
-        assert_eq!(streaming_workers(12, 16), 12);
+        assert_eq!(streaming_workers(12, 12, false), 2);
+        assert_eq!(streaming_workers(4, 8, false), 2);
+        assert_eq!(streaming_workers(1, 1, false), 1);
+        assert_eq!(streaming_workers(2, 2, false), 2);
+        assert_eq!(streaming_workers(12, 16, false), 12);
     }
 }
 
