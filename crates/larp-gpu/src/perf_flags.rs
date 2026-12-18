@@ -107,6 +107,16 @@ pub(crate) fn async_resident() -> bool {
 /// RDNA4 VODKA build reported device removal with asynchronous compute on an
 /// RX 9070 XT, so the 9060 XT should use the synchronous path until verified
 /// on that exact adapter/driver. Set LARP_FSR_FG_ASYNC=1 to A/B test it.
+/// Whether to install the title's native fence wait detour on supported builds.
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = flag_explicit_on(std::env::var_os("LARP_OPT_FENCE_WAIT").as_deref());
+        tracing::info!(on, "perf: title fence wait (LARP_OPT_FENCE_WAIT; explicit opt-in)");
+        on
+    })
+}
+
 pub(crate) fn fsr_fg_async() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
