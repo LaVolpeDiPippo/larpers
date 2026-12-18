@@ -141,6 +141,12 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+
+/// Whether the active host D3D12 adapter is an AMD GPU.
+/// Returns false until the host device has been initialized.
+pub fn is_amd_adapter() -> bool {
+    host::host().is_some_and(|host| host.is_amd())
+}
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;

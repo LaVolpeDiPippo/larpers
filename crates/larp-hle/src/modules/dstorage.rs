@@ -586,11 +586,12 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-/// On CPUs up to 12 logical processors, cap background texture-streaming
-/// work at two workers by default. This leaves room for title recording,
-/// render-list translation and the main thread during camera/asset bursts.
-fn streaming_workers(base: usize, parallelism: usize) -> usize {
-    if parallelism <= 12 { base.min(2) } else { base }
+/// On CPUs up to 12 logical processors, keep background texture streaming
+/// bounded so title recording and render-list translation retain CPU time.
+/// AMD gets one additional below-normal-priority worker to reduce decompression
+/// backlog during fast asset streaming; explicit worker overrides still win.
+fn streaming_workers(base: usize, parallelism: usize, amd: bool) -> usize {
+    if parallelism <= 12 { base.min(if amd { 3 } else { 2 }) } else { base }
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -620,13 +621,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let amd = larp_gpu::is_amd_adapter();
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or_else(|| {
-                streaming_workers(dstorage_workers_for(total_ram_gib(), parallelism), parallelism)
+                streaming_workers(dstorage_workers_for(total_ram_gib(), parallelism), parallelism, amd)
             });
         let started = (0..workers)
             .filter(|i| {
@@ -719,7 +721,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref(), next.as_ref());
+        let result = catch_request_panic(|| execute(&job.request, job.into.as_ref(), next.as_ref()));
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -1230,6 +1232,46 @@ fn cached_inflate<T>(cached: Option<Result<T, HRESULT>>) -> Option<T> {
             None
         }
         None => None,
+    }
+}
+
+/// A panic in one DirectStorage decode must not silently kill a worker:
+/// that would strand its queue status forever. Convert Rust unwinds into a
+/// failed request so the normal completion path releases the request and
+/// advances the queue. This does not catch aborts or memory-safety faults.
+const REQUEST_PANIC: HRESULT = 0x8000_4005_u32 as i32; // E_FAIL
+
+fn catch_request_panic<T>(run: impl FnOnce() -> Result<T, HRESULT>) -> Result<T, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(panic = %message, "dstorage: request panicked; reporting E_FAIL and keeping the worker alive");
+            Err(REQUEST_PANIC)
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_panic_tests {
+    use super::{catch_request_panic, streaming_workers, REQUEST_PANIC};
+
+    #[test]
+    fn request_panics_become_failed_results() {
+        let result = catch_request_panic(|| -> Result<(), i32> { panic!("injected DirectStorage panic") });
+        assert_eq!(result, Err(REQUEST_PANIC));
+    }
+
+    #[test]
+    fn amd_gets_one_extra_streaming_worker_on_12_thread_cpus() {
+        assert_eq!(streaming_workers(12, 12, true), 3);
+        assert_eq!(streaming_workers(12, 12, false), 2);
+        assert_eq!(streaming_workers(2, 12, true), 2);
+        assert_eq!(streaming_workers(8, 16, true), 8);
     }
 }
 
