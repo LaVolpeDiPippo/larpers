@@ -169,6 +169,7 @@ fn asked_for() -> u64 {
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    crate::sampler::render_scale_changed();
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -189,6 +190,7 @@ pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
 
 pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
+    crate::sampler::render_scale_changed();
 }
 
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
@@ -276,6 +278,14 @@ pub fn render_frame_begins() {
     }
 }
 
+/// The effective upscaler scale, used to adjust the marked secondary sampler bias.
+pub(crate) fn render_scale() -> f32 {
+    match TAKEN.load(Relaxed) {
+        NOT_TAKEN => f32::from_bits(ASKED_SCALE.load(Relaxed)),
+        taken => f32::from_bits(taken as u32),
+    }
+}
+
 /// The upscaler that answers as the title was last told, or as asked
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
@@ -305,6 +315,7 @@ pub fn resetting() {
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        crate::sampler::render_scale_changed();
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
             scale = f32::from_bits(asked as u32),
