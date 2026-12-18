@@ -223,7 +223,7 @@ impl<'a> Lower<'a> {
     ) -> (V, V) {
         let c = self.cur;
         let non_negative = if clamp_tmin {
-            let zero = self.s.m.f32(0.0);
+            let zero = self.s.m.f32(0.0_f32.to_bits());
             let above_zero = self.s.m.cmp(c, pred::OGT, tmin, zero);
             self.s.m.select(c, above_zero, tmin, zero)
         } else {
