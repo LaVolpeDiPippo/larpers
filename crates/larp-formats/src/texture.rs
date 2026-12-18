@@ -761,28 +761,25 @@ impl Layout {
             let height = m.height as usize;
             let row_at = |row: usize| (row / height) * depth_pitch + (row % height) * row_pitch;
             let per_band = row_count.div_ceil(workers);
-            std::thread::scope(|scope| {
-                let mut rest = &mut dst[..need];
-                let mut at = 0usize;
-                let mut row0 = 0usize;
-                while row0 < row_count {
-                    let row1 = (row0 + per_band).min(row_count);
-                    let band_end = if row1 < row_count { row_at(row1) } else { need };
-                    let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
-                    rest = tail;
-                    let band_start = at;
-                    at = band_end;
-                    let mut run = move || {
-                        for row in row0..row1 {
-                            copy_row(band, band_start, row);
-                        }
-                    };
-                    if row1 < row_count {
-                        scope.spawn(run);
-                    } else {
-                        run();
+            let mut parts = Vec::with_capacity(workers);
+            let mut rest = &mut dst[..need];
+            let mut at = 0usize;
+            let mut row0 = 0usize;
+            while row0 < row_count {
+                let row1 = (row0 + per_band).min(row_count);
+                let band_end = if row1 < row_count { row_at(row1) } else { need };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                parts.push(std::sync::Mutex::new(Some((band, at, row0, row1))));
+                at = band_end;
+                row0 = row1;
+            }
+            bands::run(parts.len(), &|i| {
+                let taken = parts[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some((band, band_start, row0, row1)) = taken {
+                    for row in row0..row1 {
+                        copy_row(band, band_start, row);
                     }
-                    row0 = row1;
                 }
             });
         }
@@ -793,7 +790,7 @@ impl Layout {
 
 /// Parallelize large texture detiles without letting simultaneous texture
 /// streams oversubscribe the CPU. The calling thread is always one worker.
-const PARALLEL_DETILE_MIN_BYTES: usize = 16 << 20;
+const PARALLEL_DETILE_MIN_BYTES: usize = 8 << 20;
 const DETILE_HELPERS: usize = 3;
 static DETILE_HELPERS_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -1029,5 +1026,188 @@ mod parallel_detile_tests {
         let mut decoded = vec![0u8; source.len()];
         layout.detile(&tiled, 0, 0, &mut decoded, row_pitch, depth_pitch).unwrap();
         assert_eq!(decoded, source);
+    }
+}
+
+
+/// A small persistent pool for disjoint detile bands. The calling thread
+/// participates in each job, while up to three below-normal workers are
+/// reused across texture uploads instead of being created for every mip.
+mod bands {
+    use std::any::Any;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+    use std::thread::Thread;
+
+    const HELPERS: usize = super::DETILE_HELPERS;
+    type Work<'a> = dyn Fn(usize) + Sync + 'a;
+
+    struct Job {
+        next: AtomicUsize,
+        count: usize,
+        done: AtomicUsize,
+        panics: Mutex<Vec<Box<dyn Any + Send>>>,
+        caller: Thread,
+        work: *const Work<'static>,
+    }
+
+    // SAFETY: the work reference is only used while the owning run() is waiting
+    // for all claimed bands to finish, and each band index is claimed once.
+    unsafe impl Send for Job {}
+    // SAFETY: Job's mutable coordination is atomic or protected by a mutex.
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        fn claim(&self) -> Option<usize> {
+            self.next
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                    (next < self.count).then_some(next + 1)
+                })
+                .ok()
+        }
+
+        fn run_claimed(&self) {
+            while let Some(index) = self.claim() {
+                // SAFETY: run() does not return until every claimed band has completed.
+                let work = unsafe { &*self.work };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(index)));
+                if let Err(payload) = result {
+                    self.panics.lock().unwrap_or_else(PoisonError::into_inner).push(payload);
+                }
+                self.done.fetch_add(1, Ordering::Release);
+                self.caller.unpark();
+            }
+        }
+    }
+
+    struct Queue {
+        jobs: Mutex<VecDeque<Arc<Job>>>,
+        ready: Condvar,
+    }
+
+    fn queue() -> Option<&'static Queue> {
+        static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
+        *QUEUE.get_or_init(|| {
+            let queue: &'static Queue = Box::leak(Box::new(Queue {
+                jobs: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+            }));
+            let started = (0..HELPERS)
+                .filter(|index| {
+                    std::thread::Builder::new()
+                        .name(format!("larp-detile-band-{index}"))
+                        .spawn(move || serve(queue))
+                        .is_ok()
+                })
+                .count();
+            (started > 0).then_some(queue)
+        })
+    }
+
+    fn serve(queue: &'static Queue) {
+        below_normal();
+        loop {
+            let job = {
+                let mut jobs = queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if let Some(job) = jobs.pop_front() {
+                        break job;
+                    }
+                    jobs = queue.ready.wait(jobs).unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            job.run_claimed();
+        }
+    }
+
+    #[cfg(windows)]
+    fn below_normal() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        // THREAD_PRIORITY_BELOW_NORMAL, keeping detile helpers behind render work.
+        // SAFETY: the current thread pseudo-handle and a valid Windows priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), -1) };
+    }
+
+    #[cfg(not(windows))]
+    fn below_normal() {}
+
+    pub(super) fn run(count: usize, work: &Work<'_>) {
+        if count <= 1 {
+            (0..count).for_each(work);
+            return;
+        }
+
+        // SAFETY: run() joins the caller and every worker before returning; the
+        // erased lifetime is therefore bounded by this call, not stored in Queue.
+        let work: &'static Work<'static> =
+            unsafe { std::mem::transmute::<&Work<'_>, &'static Work<'static>>(work) };
+        let job = Arc::new(Job {
+            next: AtomicUsize::new(0),
+            count,
+            done: AtomicUsize::new(0),
+            panics: Mutex::new(Vec::new()),
+            caller: std::thread::current(),
+            work,
+        });
+
+        if let Some(queue) = queue() {
+            let mut jobs = queue.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            for _ in 1..count.min(HELPERS + 1) {
+                jobs.push_back(job.clone());
+            }
+            drop(jobs);
+            queue.ready.notify_all();
+        }
+
+        job.run_claimed();
+        while job.done.load(Ordering::Acquire) < count {
+            std::thread::park();
+        }
+
+        let mut panics = std::mem::take(&mut *job.panics.lock().unwrap_or_else(PoisonError::into_inner));
+        if !panics.is_empty() {
+            let first = panics.swap_remove(0);
+            panics.into_iter().for_each(std::mem::forget);
+            std::panic::resume_unwind(first);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::run;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[test]
+        fn every_band_runs_once_on_the_pool_or_the_caller() {
+            for count in [0, 1, 2, 3, 4, 9] {
+                let slots: Vec<_> = (0..count).map(|_| std::sync::Mutex::new(false)).collect();
+                run(count, &|index| {
+                    let mut done = slots[index].lock().unwrap();
+                    assert!(!*done, "band {index} ran twice");
+                    *done = true;
+                });
+                assert!(slots.iter().all(|slot| *slot.lock().unwrap()));
+            }
+        }
+
+        #[test]
+        fn a_panicking_band_is_joined_before_the_caller_resumes_unwind() {
+            let completed = AtomicUsize::new(0);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(4, &|index| {
+                    if index == 1 {
+                        panic!("detile band");
+                    }
+                    completed.fetch_add(1, Ordering::Relaxed);
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(completed.load(Ordering::Relaxed), 3);
+        }
     }
 }
