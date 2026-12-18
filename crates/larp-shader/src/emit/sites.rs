@@ -558,7 +558,9 @@ const MARK: u32 = 0x5254_4851;
 /// A site with a candidate body, among its spare registers: the proceed flag, then the
 /// candidate's field registers, then the committed hit's ([`Field::slot`] order).
 pub(crate) const PROCEED: u8 = 0;
-pub(crate) const CANDIDATE_FIELDS: u8 = 1;
+/// Candidate count carried through the synthetic Proceed loop.
+pub(crate) const PROCEED_COUNT: u8 = 1;
+pub(crate) const CANDIDATE_FIELDS: u8 = 2;
 pub(crate) const COMMITTED_FIELDS: u8 = CANDIDATE_FIELDS + FIELD_REGS;
 
 /// A synthetic instruction ([`Kind`]) of site `site` (ordinal), with the first of its spare
@@ -608,6 +610,11 @@ impl Synthetic {
         Reg::V(self.spare + PROCEED)
     }
 
+    /// Candidate count carried through the synthetic Proceed loop.
+    pub(crate) fn proceed_count(self) -> Reg {
+        Reg::V(self.spare + PROCEED_COUNT)
+    }
+
     /// The candidate's field registers.
     pub(crate) fn candidate_fields(self) -> Vec<Reg> {
         (0..FIELD_REGS).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
@@ -642,8 +649,12 @@ impl Synthetic {
             Kind::Query => (self.operand_reads(lanes).into_iter().chain(outputs.clone()).collect(), outputs),
             // (at the program's start, in every lane: nothing to keep)
             Kind::Init => (Vec::new(), spares),
-            Kind::Trace | Kind::Commit => (self.operand_reads(lanes), Vec::new()),
-            Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed()]),
+            Kind::Trace => (self.operand_reads(lanes), vec![self.proceed_count()]),
+            Kind::Commit => (self.operand_reads(lanes), Vec::new()),
+            Kind::Proceed => (
+                reads_and(&[self.proceed(), self.proceed_count()]),
+                vec![self.proceed(), self.proceed_count()],
+            ),
             Kind::Candidate => (reads_and(&candidates), candidates),
             Kind::Committed => (reads_and(&committed), committed),
         };
@@ -659,7 +670,8 @@ impl Synthetic {
             Kind::Query => dedup(site.inputs().into_iter().chain(exec).collect()),
             Kind::Init => Vec::new(),
             Kind::Trace => dedup(site.ray_inputs().into_iter().chain(exec).collect()),
-            Kind::Proceed | Kind::Candidate => exec.collect(),
+            Kind::Proceed => exec.chain([self.proceed_count()]).collect(),
+            Kind::Candidate => exec.collect(),
             Kind::Commit => {
                 let decision = site.body.as_ref().map(|b| Reg::V(b.decision));
                 dedup(decision.into_iter().chain(exec).collect())
@@ -3107,3 +3119,31 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
+
+
+#[cfg(test)]
+mod proceed_count_tests {
+    use super::*;
+
+    #[test]
+    fn proceed_count_uses_a_reserved_spare_and_survives_synthetic_liveness() {
+        let (ordinal, _) = table()
+            .iter()
+            .flat_map(|entry| entry.sites.iter())
+            .enumerate()
+            .find(|(_, site)| !site.opaque_query())
+            .expect("the ray-query table has a candidate site");
+        let trace = Synthetic {
+            kind: Kind::Trace,
+            site: ordinal as u32,
+            spare: 128,
+            fields: 160,
+        };
+        let proceed = Synthetic { kind: Kind::Proceed, ..trace };
+        assert_ne!(trace.proceed(), trace.proceed_count());
+        assert!(!trace.candidate_fields().contains(&trace.proceed_count()));
+        assert!(trace.effects(1).1.contains(&trace.proceed_count()));
+        assert!(proceed.operand_reads(1).contains(&proceed.proceed_count()));
+        assert!(proceed.effects(1).1.contains(&proceed.proceed_count()));
+    }
+}

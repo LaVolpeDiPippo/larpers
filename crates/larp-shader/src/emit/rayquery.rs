@@ -32,6 +32,10 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::native::RootType;
 
+// Bound pathological inline ray walks. A query that reaches the cap is aborted,
+// preserving its best committed hit instead of monopolizing a GPU wave.
+const RAY_QUERY_PROCEED_CAP: u32 = 4095;
+
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -47,6 +51,7 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    clamp_tmin: bool,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
 }
@@ -111,13 +116,13 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
         let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -132,8 +137,21 @@ impl<'a> Lower<'a> {
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
-        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
+        // Bound the loop so a pathological ray cannot keep a wave in Proceed indefinitely.
+        let (step, next, abort) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let count = self.s.m.phi(walk, i32t);
+        let cap = self.s.m.i32(RAY_QUERY_PROCEED_CAP);
+        let at_cap = self.s.m.cmp(walk, pred::IUGE, count, cap);
+        self.s.m.terminate(walk, Term::CondBr(at_cap, abort, step));
+        self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        self.s.m.terminate(abort, Term::Br(done));
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.s.m.terminate(step, Term::CondBr(more, next, done));
+        let one = self.s.m.i32(1);
+        let incremented = self.s.m.bin(next, Bin::Add, count, one);
+        self.s.m.terminate(next, Term::Br(walk));
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(count, vec![(zero, trace), (incremented, next)]);
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
@@ -185,18 +203,33 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp_tmin: !matches!(site.tmin, Tmin::Const(f) if !f.is_nan() && f >= 0.0 && !f.is_sign_negative()),
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    /// The range comparison is done on ordered endpoint bits, so it agrees with the range
-    /// the host traces even where the GPU flushes subnormal floats to zero
-    /// (VGLALALA/vodka-rdna 1.2.3; SousaTrashBin/larp 188da6b).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
+    /// Whether the ray is valid: every input ordered, max(t min, 0) <= t max (in
+    /// `self.cur`), and the returned TMin is non-negative. The range comparison is done on
+    /// ordered endpoint bits, so it agrees with the range the host traces even where the GPU
+    /// flushes subnormal floats to zero (VGLALALA/vodka-rdna 1.2.3; SousaTrashBin/larp 188da6b).
+    fn ray_valid(
+        &mut self,
+        tmin: V,
+        clamp_tmin: bool,
+        tmax: V,
+        origin: [V; 3],
+        direction: [V; 3],
+    ) -> (V, V) {
         let c = self.cur;
-        let lo = self.order_key(tmin);
+        let non_negative = if clamp_tmin {
+            let zero = self.s.m.f32(0.0);
+            let above_zero = self.s.m.cmp(c, pred::OGT, tmin, zero);
+            self.s.m.select(c, above_zero, tmin, zero)
+        } else {
+            tmin
+        };
+        let lo = self.order_key(non_negative);
         let hi = self.order_key(tmax);
         let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
         let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
@@ -205,7 +238,7 @@ impl<'a> Lower<'a> {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
-        valid
+        (valid, non_negative)
     }
 
     /// The bit representation of `v` ordered as a signed integer in the same order as floats
@@ -248,12 +281,13 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -272,6 +306,8 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(trace, Term::Br(join));
         self.cur = join;
+        let zero = self.s.m.i32(0);
+        self.write_placed(inst, s.proceed_count(), zero, None);
         self.ray_queries.insert(s.site, OpenQuery { rq, traced, ray });
         Ok(())
     }
@@ -287,26 +323,35 @@ impl<'a> Lower<'a> {
     /// that traced), else 0, in every lane; diagnostics builds count the candidates.
     fn ray_proceed(&mut self, inst: &Inst, s: Synthetic) -> Result<(), Why> {
         let (rq, traced, _) = self.open_query(s)?;
-        let (i1, i32t) = (self.s.t.i1, self.s.t.i32);
+        let (i1, i32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.void);
         let c = self.cur;
-        let (step, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(traced, step, join));
+        let count = inst.read(s.proceed_count()).ok_or("an unread ray-query candidate count")?;
+        let count = self.i32_of(count)?;
+        let (check, abort, step, candidate, join) = (
+            self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(),
+            self.s.m.new_block(), self.s.m.new_block(),
+        );
+        self.s.m.terminate(c, Term::CondBr(traced, check, join));
+        let cap = self.s.m.i32(RAY_QUERY_PROCEED_CAP);
+        let at_cap = self.s.m.cmp(check, pred::IUGE, count, cap);
+        self.s.m.terminate(check, Term::CondBr(at_cap, abort, step));
+        self.s.op(abort, "rayQuery_Abort", Attr::NoUnwind, void, 181, &[rq]);
+        self.s.m.terminate(abort, Term::Br(join));
         let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        let fls = self.s.m.bool(false);
-        let mut into = vec![(fls, c), (more, step)];
+        self.s.m.terminate(step, Term::CondBr(more, candidate, join));
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(candidate, Bin::Add, count, one);
         if sites::counted() {
-            let count = self.s.m.new_block();
-            self.s.m.terminate(step, Term::CondBr(more, count, join));
-            self.body_count(count, s, 1);
-            self.s.m.terminate(count, Term::Br(join));
-            into.push((more, count));
-        } else {
-            self.s.m.terminate(step, Term::Br(join));
+            self.body_count(candidate, s, 1);
         }
+        self.s.m.terminate(candidate, Term::Br(join));
         self.cur = join;
-        let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, into);
-        let flag = self.s.m.cast(join, Cast::ZExt, phi, i32t);
+        let count_phi = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(count_phi, vec![(count, c), (count, abort), (count, step), (next, candidate)]);
+        let flag = self.s.m.phi(join, i32t);
+        let zero = self.s.m.i32(0);
+        self.s.m.set_phi(flag, vec![(zero, c), (zero, abort), (zero, step), (one, candidate)]);
+        self.write_placed(inst, s.proceed_count(), count_phi, None);
         self.write_placed(inst, s.proceed(), flag, None);
         Ok(())
     }
@@ -551,5 +596,25 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+
+#[cfg(test)]
+mod tmin_clamp_tests {
+    use super::Tmin;
+
+    fn needs_clamp(tmin: Tmin) -> bool {
+        !matches!(tmin, Tmin::Const(value) if !value.is_nan() && value >= 0.0 && !value.is_sign_negative())
+    }
+
+    #[test]
+    fn negative_zero_negative_and_dynamic_tmin_are_clamped() {
+        assert!(!needs_clamp(Tmin::Const(0.0)));
+        assert!(!needs_clamp(Tmin::Const(0.125)));
+        assert!(needs_clamp(Tmin::Const(-0.0)));
+        assert!(needs_clamp(Tmin::Const(-0.125)));
+        assert!(needs_clamp(Tmin::Const(f32::NAN)));
+        assert!(needs_clamp(Tmin::Reg { reg: 12, test: 0x100 }));
     }
 }
