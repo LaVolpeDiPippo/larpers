@@ -3131,7 +3131,7 @@ mod proceed_count_tests {
             .iter()
             .flat_map(|entry| entry.sites.iter())
             .enumerate()
-            .find(|(_, site)| !site.opaque_query())
+            .find(|(_, site)| site.body.is_some())
             .expect("the ray-query table has a candidate site");
         let trace = Synthetic {
             kind: Kind::Trace,
