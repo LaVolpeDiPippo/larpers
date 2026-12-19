@@ -3268,6 +3268,8 @@ mod tests {
             hash: name.to_owned(),
             cull: false,
             container: Default::default(),
+            container_len: 0,
+            catalogued: std::sync::atomic::AtomicBool::new(true),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
