@@ -1,4 +1,8 @@
 @echo off
+rem Ignore inherited debug overrides; keep the AMD compiler crash guard enabled by default.
+set "LARP_COMPILER_GUARD="
+set "LARP_PRELOAD_CPU="
+
 setlocal
 title GTA VI - Larp Series X (PlayStation DualSense/DS4)
 set "LARP_ROOT=%~dp0"
