@@ -49,8 +49,8 @@ pub(crate) fn enabled() -> bool {
 
 /// Retention timeout for loose shadow windows. Preserve the existing emergency
 /// timeout (2 s below 2 GiB free RAM); otherwise use the short policy's 5/3 s.
-pub(crate) fn idle_ms(base_ms: u64, available_physical: Option<u64>) -> u64 {
-    if !enabled() {
+fn effective_idle_ms(base_ms: u64, available_physical: Option<u64>, saver_on: bool) -> u64 {
+    if !saver_on {
         return base_ms;
     }
     let short_ms = if available_physical.is_some_and(|bytes| bytes < FOUR_GIB) {
@@ -59,6 +59,10 @@ pub(crate) fn idle_ms(base_ms: u64, available_physical: Option<u64>) -> u64 {
         5_000
     };
     base_ms.min(short_ms)
+}
+
+pub(crate) fn idle_ms(base_ms: u64, available_physical: Option<u64>) -> u64 {
+    effective_idle_ms(base_ms, available_physical, enabled())
 }
 
 #[cfg(test)]
@@ -88,13 +92,11 @@ mod tests {
 
     #[test]
     fn short_retention_keeps_the_existing_emergency_floor() {
-        // The helper uses a fixed auto/on state in the production process. Test
-        // the pure policy directly by exercising the limits it must preserve.
-        let short = |base, free| base.min(if free.is_some_and(|n| n < FOUR_GIB) { 3_000 } else { 5_000 });
-        assert_eq!(short(10_000, Some(8 << 30)), 5_000);
-        assert_eq!(short(10_000, Some(3 << 30)), 3_000);
-        assert_eq!(short(2_000, Some(1 << 30)), 2_000);
-        assert_eq!(short(10_000, None), 5_000);
-        assert_eq!(idle_ms(10_000, Some(8 << 30)), 10_000);
+        use super::effective_idle_ms;
+        assert_eq!(effective_idle_ms(10_000, Some(8 << 30), true), 5_000);
+        assert_eq!(effective_idle_ms(10_000, Some(3 << 30), true), 3_000);
+        assert_eq!(effective_idle_ms(2_000, Some(1 << 30), true), 2_000);
+        assert_eq!(effective_idle_ms(10_000, None, true), 5_000);
+        assert_eq!(effective_idle_ms(10_000, Some(8 << 30), false), 10_000);
     }
 }
