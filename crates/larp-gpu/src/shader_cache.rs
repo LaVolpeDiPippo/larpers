@@ -224,7 +224,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
@@ -233,6 +233,25 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
 const KEYED: usize = 32 + 1 + 1 + 32 + 1;
+
+/// Builds the small portion of the shader-cache key that precedes the container.
+/// Keeping it separate lets the content-addressed cache hash both slices
+/// without allocating a second buffer proportional to the container size.
+fn cache_key_prefix(
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    learned: bool,
+) -> [u8; KEYED] {
+    let mut prefix = [0u8; KEYED];
+    prefix[..32].copy_from_slice(build);
+    prefix[32] = u8::from(wave32);
+    prefix[33] = u8::from(diagnostics);
+    prefix[34..66].copy_from_slice(rules);
+    prefix[66] = u8::from(learned);
+    prefix
+}
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -253,8 +272,7 @@ fn cached(
     // Only the learned shaders get a different cache key; learning one
     // crash must not invalidate translations for every other program.
     let learned = larp_shader::emit::learned_takes(container);
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let prefix = cache_key_prefix(build, wave32, diagnostics, rules, learned);
     let converter = Translate {
         id,
         translate,
@@ -262,7 +280,7 @@ fn cached(
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_with_prefix(&converter, &prefix, container)
             .map_err(|e| format!("{e:#}"))?;
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
@@ -544,3 +562,29 @@ fn page_boundary_shader_cache_replays_dispatch() {
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_preserves_the_legacy_shader_cache_key_bytes() {
+        let build = [0x5au8; 32];
+        let rules = [0xa5u8; 32];
+        let wave = [1u8];
+        let diagnostics = [0u8];
+        let learned = [1u8];
+        let expected = [
+            &build[..],
+            &wave[..],
+            &diagnostics[..],
+            &rules[..],
+            &learned[..],
+        ]
+        .concat();
+
+        let prefix = cache_key_prefix(&build, true, false, &rules, true);
+        assert_eq!(prefix.as_slice(), expected.as_slice());
+        assert_eq!(prefix.len(), KEYED);
+    }
+}
+

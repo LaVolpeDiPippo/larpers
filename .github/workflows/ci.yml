@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2]
   pull_request:
     branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability]
 

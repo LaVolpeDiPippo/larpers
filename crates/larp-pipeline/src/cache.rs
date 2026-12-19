@@ -13,10 +13,16 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::with_prefix(converter, &[], input)
+    }
+
+    /// Hashes a logically concatenated prefix and input without allocating it.
+    fn with_prefix(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
+        h.update(prefix);
         h.update(input);
         CacheKey(h.finalize())
     }
@@ -48,8 +54,20 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.get_or_convert_with_prefix(converter, &[], input)
+    }
+
+    /// Looks up a key formed from `prefix || input`, but passes only `input`
+    /// to the converter. This avoids copying large inputs merely to include
+    /// small build/configuration bytes in their content-addressed key.
+    pub fn get_or_convert_with_prefix(
+        &self,
+        converter: &dyn Converter,
+        prefix: &[u8],
+        input: &[u8],
+    ) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
-        let key = CacheKey::new(converter, input);
+        let key = CacheKey::with_prefix(converter, prefix, input);
         let path = self.path_for(&key);
         let found = path.is_file();
         drop(looking);
@@ -251,6 +269,30 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn prefixed_key_matches_concatenated_input_without_passing_prefix_to_converter() {
+        let dir = TestDir::new();
+        let prefix = b"translator-build-and-settings";
+        let input = b"shader-container-payload";
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|received: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(received, input, "the converter must receive only the payload");
+            Ok(received.to_vec())
+        });
+
+        let legacy_input = [prefix.as_slice(), input.as_slice()].concat();
+        let legacy_key = CacheKey::new(&converter, &legacy_input);
+        let expected_path = dir.0.path_for(&legacy_key);
+        let path = dir.0.get_or_convert_with_prefix(&converter, prefix, input).unwrap();
+
+        assert_eq!(path, expected_path, "the on-disk cache key must remain byte-for-byte compatible");
+        assert_eq!(std::fs::read(&path).unwrap(), input);
+        let hit = dir.0.get_or_convert_with_prefix(&converter, prefix, input).unwrap();
+        assert_eq!(hit, path);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the warm lookup must not reconvert");
     }
 
     #[test]
