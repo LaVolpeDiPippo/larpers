@@ -415,8 +415,9 @@ fn layout(bc: u8) -> (&'static [u8], usize) {
 }
 
 /// Blocks whose records are decoded before the blocks are made from them:
-/// the records stay in the first-level cache.
-const CHUNK: usize = 64;
+/// 256 blocks keep the largest record buffer at 8 KiB, fit comfortably in L1,
+/// and amortize per-strip lane setup without materializing a whole mip.
+const CHUNK: usize = 256;
 /// Lanes that can neither read nor deliver for a few rounds.
 const STUCK: Error = Error("the stream ends early or is corrupt");
 /// Room after the records for the vector path's whole-row stores.
