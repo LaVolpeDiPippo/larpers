@@ -430,6 +430,17 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     there == of
 }
 
+/// As [`committed`], but never calls back into `safecopy::read` for the
+/// one-byte fallback. This variant is used while the caller already holds
+/// `title_memory_reading_now`, so a nested mapping pin would be invalid.
+pub(crate) fn committed_for_copy(at: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let (there, of) = readable_with(at as usize, len, true, kernel_readable);
+    there == of
+}
+
 // The two questions above and below are not put to `VirtualQuery`, which
 // answers with the length of the run of pages in the same state, found by
 // walking the page tables to the run's end: 8.8 ms for one question in the
@@ -447,6 +458,21 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// A page that is committed and may not be read counts as not there, which
 /// is what the callers ask for: they read or write the memory next.
 fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
+    readable_with(at, len, all, |address| {
+        let mut byte = [0u8];
+        crate::host::read_into(address as *const u8, &mut byte)
+    })
+}
+
+/// Batched working-set query shared by the ordinary committed check and
+/// the in-place copy path, whose fallback must not recursively take a
+/// title-memory reading pin.
+fn readable_with(
+    at: usize,
+    len: usize,
+    all: bool,
+    mut fallback: impl FnMut(usize) -> bool,
+) -> (usize, usize) {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const KERNEL_PAGE: usize = 4096;
@@ -473,8 +499,8 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // Bit 0 of the answer: the page is in the working set.
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            let address = (page + i) * KERNEL_PAGE;
+            if valid || fallback(address) {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -483,6 +509,30 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
         page += n;
     }
     (there, of)
+}
+
+/// A one-byte kernel probe used while a mapping pin is already held.
+/// Calling `host::read_into` here would recursively try to take that pin.
+fn kernel_readable(address: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut byte = 0u8;
+    let mut read = 0usize;
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(address, 1);
+    crate::vmcalls::timed(
+        || unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                address as *const _,
+                (&mut byte as *mut u8).cast(),
+                1,
+                &mut read,
+            ) != 0 && read == 1
+        },
+        |_| crate::vmcalls::Vm::Read,
+    )
 }
 
 /// How many bytes of `[at, at + len)` are committed memory: all of a

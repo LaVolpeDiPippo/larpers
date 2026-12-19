@@ -9,16 +9,16 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied by one `rep movsb`, only where the source is
-//! known readable from our own notes, decided before the copy
-//! (`crate::watch::read_only_why`): every 64 KiB block of the range is
-//! view memory we made read-only ourselves and the runtime has not remapped
-//! since, and the copy runs while the runtime cannot remap it
-//! (`crate::watch::title_memory_reading_now`). Only into memory of ours
-//! (`crate::host::read_to`). Anything else (write-watched heaps, whose
-//! protection is the title's; blocks open for writing; memory that is no
-//! title memory, such as the thread stack beside title memory that one run
-//! read through its guard page) goes through the kernel, as before.
+//! Here the bytes are copied by one `rep movsb` when their readability is
+//! established before the copy and the runtime cannot remap them. Besides
+//! heaps committed for the run, views the runtime mapped and pages we made
+//! read-only, a range that is not in either index can take the same path
+//! after a batched working-set query and safe one-byte probes
+//! (`texture::committed_for_copy`). A short-lived reading pin prevents
+//! runtime remaps across both the question and the copy. A range that is
+//! changing, has an unreadable page, or is being changed under the guards'
+//! lock still goes through the kernel, as before. Only into memory of ours
+//! (`crate::host::read_to`).
 //!
 //! Two kinds of memory are read in place with the guards not asked:
 //! - a range that lies whole in one of the title's heaps committed at their
@@ -153,11 +153,22 @@ pub(crate) mod how {
     /// In place: the source lies whole in a heap of the title's committed
     /// at its reservation, for the run ([`super::read`]).
     pub(crate) const HEAPS: u8 = 7;
+    /// In place after checking every page with the working set and safe probes.
+    pub(crate) const COMMITTED: u8 = 8;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
-    pub(crate) const NONE: u8 = 8;
+    pub(crate) const NONE: u8 = 9;
     #[cfg(feature = "diagnostics")]
-    pub(crate) const N: usize = 9;
+    pub(crate) const N: usize = 10;
+}
+
+/// Enables the in-place fallback for pages not known by the title-view
+/// or guard indexes. Set `LARP_COPY_PLAIN=0` to restore the kernel read.
+fn plain_copies() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("LARP_COPY_PLAIN").is_some_and(|value| value == "0")
+    })
 }
 
 /// Outside a step.
@@ -243,13 +254,14 @@ pub(crate) fn steps_line(frames: f64) {
         };
         tracing::debug!(
             "  copy and fill steps per frame, {}: {steps:.0} steps, {mb:.2} MB; in place by the runtime's views {}, \
-             by the guards' rule {}, in a heap committed at its reservation {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
-             views not showing every byte {}, the runtime changing the mapping {}, the copy in place faulted {}; \
-             no read {}",
+             by the guards' rule {}, in a heap committed at its reservation {}, by checking committed pages {}; on the card {}; \
+             through the kernel {kernel:.0}: the destination title memory {}, views not showing every byte {}, \
+             the runtime changing the mapping {}, the copy in place faulted {}; no read {}",
             from.name(),
             f(how::VIEWS),
             f(how::GUARDS),
             f(how::HEAPS),
+            f(how::COMMITTED),
             f(how::CARD),
             f(how::TITLE_DST),
             f(how::NOT_SHOWN),
@@ -343,6 +355,18 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // Known readable, asked while the mapping holds still.
             let why = crate::watch::read_only_why(src as usize, len);
             if why != 0 {
+                // A busy guard lock may be changing page protections; do not
+                // probe or copy through it. For other unindexed memory, a
+                // working-set query plus one-byte kernel probes establishes
+                // that every page is readable while `_held` excludes remaps.
+                if why != 1 && plain_copies() && crate::texture::committed_for_copy(src, len) {
+                    let done = crate::vmcalls::timed(
+                        || unsafe { larp_read_in_place(dst, src, len) } == 0,
+                        |_| crate::vmcalls::Vm::ReadInPlace,
+                    );
+                    step_read(if done { how::COMMITTED } else { how::FAULTED });
+                    return done;
+                }
                 not_in_place(2 + usize::from(why), len);
                 step_read(how::NOT_SHOWN);
                 return false;
