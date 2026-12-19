@@ -527,6 +527,10 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
+    /// Sorted, disjoint union of ranges that already have a CPU snapshot.
+    /// The exact ranges remain in `list` for flight accounting; this index
+    /// makes overlapping UAV declarations cheap to subtract from.
+    covered: Vec<(usize, usize)>,
 }
 
 impl Pending {
@@ -540,6 +544,68 @@ impl Pending {
         }
     }
 
+    /// Adds an interval to the sorted, disjoint coverage union, coalescing
+    /// overlaps and touching intervals. Usually the large heap's many
+    /// overlapping views collapse to one interval.
+    fn cover(&mut self, (mut from, mut to): (usize, usize)) {
+        if from >= to {
+            return;
+        }
+        let first = self.covered.partition_point(|&(_, end)| end < from);
+        let mut last = first;
+        while last < self.covered.len() && self.covered[last].0 <= to {
+            from = from.min(self.covered[last].0);
+            to = to.max(self.covered[last].1);
+            last += 1;
+        }
+        if first == last {
+            self.covered.insert(first, (from, to));
+        } else {
+            self.covered[first] = (from, to);
+            self.covered.drain(first + 1..last);
+        }
+    }
+
+    /// The parts of `range` not covered by an earlier snapshot.
+    /// Lookup is logarithmic plus the number of intersecting intervals.
+    fn uncovered(&self, (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut at = from;
+        let first = self.covered.partition_point(|&(_, end)| end <= from);
+        for &(start, end) in &self.covered[first..] {
+            if start >= to {
+                break;
+            }
+            if start > at {
+                out.push((at, start.min(to)));
+            }
+            at = at.max(end);
+            if at >= to {
+                break;
+            }
+        }
+        if at < to {
+            out.push((at, to));
+        }
+        out
+    }
+
+    /// Rebuilds the union after a submission releases ranges. The exact
+    /// pending list is sorted in place; its order has no semantic meaning.
+    fn rebuild_covered(&mut self) {
+        self.list.sort_unstable();
+        self.covered.clear();
+        for index in 0..self.list.len() {
+            let range = self.list[index];
+            if !self.closed.contains(&range) {
+                self.cover(range);
+            }
+        }
+    }
+
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
         let (set, closed) = (&mut self.set, &mut self.closed);
         self.list.retain(|r| {
@@ -550,6 +616,7 @@ impl Pending {
             }
             kept
         });
+        self.rebuild_covered();
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
@@ -2347,30 +2414,17 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
+        // Subtract the union of ranges already snapshotted. The old
+        // implementation split a growing `parts` vector once per pending
+        // range; with thousands of overlapping descriptor views this could
+        // become quadratic and allocate a new vector for every overlap.
+        let parts: Vec<_> = pending
+            .uncovered(range)
+            .into_iter()
+            .map(|(from, to)| self.inside(from, to - from))
+            .collect();
         pending.push(range);
+        pending.cover(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
@@ -4965,6 +5019,44 @@ mod tests {
         ];
         assert_eq!(windows_held(windows.into_iter()), [4, 20 * MIB, 2, 8 * MIB, 2, 12 * MIB]);
         assert_eq!(windows_held(std::iter::empty()), [0; 6]);
+    }
+
+    #[test]
+    fn pending_coverage_subtracts_overlapping_and_adjacent_ranges() {
+        let mut pending = Pending::default();
+        for range in [(100, 200), (150, 260), (260, 300), (400, 450)] {
+            pending.push(range);
+            pending.cover(range);
+        }
+
+        assert_eq!(pending.covered, vec![(100, 300), (400, 450)]);
+        assert_eq!(pending.uncovered((90, 460)), vec![(90, 100), (300, 400), (450, 460)]);
+        assert_eq!(pending.uncovered((180, 240)), Vec::<(usize, usize)>::new());
+        assert_eq!(pending.uncovered((300, 400)), vec![(300, 400)]);
+    }
+
+    #[test]
+    fn pending_coverage_excludes_closed_ranges_and_rebuilds_after_release() {
+        let mut pending = Pending::default();
+        let first = (100, 200);
+        let second = (150, 250);
+        let closed = (300, 400);
+
+        pending.push(first);
+        pending.cover(first);
+        pending.push(second);
+        pending.cover(second);
+        pending.push(closed);
+        pending.closed.insert(closed);
+
+        assert_eq!(pending.covered, vec![(100, 250)]);
+        assert_eq!(pending.uncovered((300, 450)), vec![(300, 450)]);
+
+        pending.retain(|range| *range != first);
+        assert_eq!(pending.covered, vec![(150, 250)]);
+        assert_eq!(pending.uncovered((100, 250)), vec![(100, 150)]);
+        assert!(pending.contains(&second));
+        assert!(pending.closed(&closed));
     }
 
     #[test]
