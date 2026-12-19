@@ -306,6 +306,30 @@ fn share_pool_for_budget(budget: u64) -> bool {
     budget < ALIAS_SHARE_UNDER
 }
 
+/// Whether small GPU-owned buffer copies are packed into 256 KiB card heaps.
+/// Packing is enabled on AMD adapters below the 17 GiB WDDM budget threshold,
+/// which includes 16 GiB RDNA 4 cards. It saves allocation slack, not traffic;
+/// explicit `LARP_PACK_COPIES=0/1` overrides the automatic decision.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+        }),
+    })
+}
+
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < ALIAS_SHARE_UNDER
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -395,6 +419,21 @@ mod alias_share_tests {
         assert!(share_pool_for_budget(ALIAS_SHARE_UNDER - 1));
         assert!(!share_pool_for_budget(ALIAS_SHARE_UNDER));
         assert!(!share_pool_for_budget(ALIAS_SHARE_UNDER + 1));
+    }
+}
+
+#[cfg(test)]
+mod copy_pack_tests {
+    use super::{ALIAS_SHARE_UNDER, packs_on};
+
+    #[test]
+    fn only_amd_cards_under_the_budget_limit_pack_small_copies() {
+        const GIB: u64 = 1 << 30;
+        assert!(packs_on(true, 16 * GIB));
+        assert!(packs_on(true, ALIAS_SHARE_UNDER - 1));
+        assert!(!packs_on(true, ALIAS_SHARE_UNDER));
+        assert!(!packs_on(true, 20 * GIB));
+        assert!(!packs_on(false, 16 * GIB));
     }
 }
 
