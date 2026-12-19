@@ -355,11 +355,10 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             // Known readable, asked while the mapping holds still.
             let why = crate::watch::read_only_why(src as usize, len);
             if why != 0 {
-                // A busy guard lock may be changing page protections; do not
-                // probe or copy through it. For other unindexed memory, a
-                // working-set query plus one-byte kernel probes establishes
-                // that every page is readable while `_held` excludes remaps.
-                if why != 1 && plain_copies() && crate::texture::committed_for_copy(src, len) {
+                // Only known view blocks (open for writing, absent, or
+                // an alias) are eligible. A busy guard lock or an entirely
+                // unknown range may include unrelated guard pages.
+                if why == 2 && plain_copies() && crate::texture::committed_for_copy(src, len) {
                     let done = crate::vmcalls::timed(
                         || unsafe { larp_read_in_place(dst, src, len) } == 0,
                         |_| crate::vmcalls::Vm::ReadInPlace,
