@@ -3254,7 +3254,7 @@ impl<T> Spare<T> {
         let mut retired = Vec::new();
         let mut index = 0;
         while index < self.kept.len() && retired.len() < TRIM_BATCH {
-            let (item, size, returned_at) = &self.kept[index];
+            let (item, _, returned_at) = &self.kept[index];
             if now.saturating_sub(*returned_at) >= idle_ms && keepable(item) {
                 let (item, size, _) = self.kept.remove(index);
                 self.bytes -= size;

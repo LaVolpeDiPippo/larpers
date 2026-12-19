@@ -186,7 +186,7 @@ fn remake(offset: f32) {
     let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     let marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
     let mut made = 0u64;
-    for (&at, words) in marked.iter() {
+    for (&at, words) in marked.as_ref().into_iter().flat_map(|marked| marked.iter()) {
         if !heaps.iter().any(|(start, end, _)| (*start..*end).contains(&at)) {
             continue;
         }

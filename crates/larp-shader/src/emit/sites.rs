@@ -3127,7 +3127,7 @@ mod proceed_count_tests {
 
     #[test]
     fn proceed_count_uses_a_reserved_spare_and_survives_synthetic_liveness() {
-        let (ordinal, _) = table()
+        let (ordinal, _) = TABLE
             .iter()
             .flat_map(|entry| entry.sites.iter())
             .enumerate()

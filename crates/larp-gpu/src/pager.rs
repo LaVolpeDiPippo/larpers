@@ -1195,7 +1195,7 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
-/// Counts one rejected allocation and the bytes it requested.
+// Counts one rejected allocation and the bytes it requested.
 thread_local! {
     static REFUSAL_DURING_MAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
