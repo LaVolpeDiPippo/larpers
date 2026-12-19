@@ -63,7 +63,10 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     /// Whether this shader participates in the title's depth-pyramid/culling chain.
     cull: bool,
-    container: Arc<[u8]>,
+    /// Original console bytes, retained only while another translation may need them.
+    /// Pixel programs keep them until their optional quad-mask variant has been made.
+    container: Mutex<Option<Arc<[u8]>>>,
+    container_len: usize,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -113,7 +116,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                container: Arc::from(bytes),
+                container: Mutex::new(Some(Arc::from(bytes))),
+                container_len: bytes.len(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -132,13 +136,14 @@ pub(crate) fn shader_hashed_owned(stage: &'static str, bytes: Vec<u8>, full: bla
     }
 
     let cull = crate::cullfirst::on() && crate::cullfirst::of_container(stage, &bytes);
-    let len = bytes.len() as u64;
+    let len = bytes.len();
     let container: Arc<[u8]> = Arc::from(bytes);
     let shader = Arc::new(Shader {
         stage,
         hash: full.to_hex()[..16].to_owned(),
         cull,
-        container,
+        container: Mutex::new(Some(container)),
+        container_len: len,
         translated: OnceLock::new(),
         quad: OnceLock::new(),
     });
@@ -169,20 +174,42 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// A clone of the original title container while it is still needed.
+    fn source_container(&self) -> Option<Arc<[u8]>> {
+        self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Drop source bytes after translation no longer needs them.
+    fn release_source_container(&self) {
+        let released = self.container.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(container) = released {
+            KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            KEPT[1].fetch_sub(container.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
             || {
+                let Some(container) = self.source_container() else {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        "shader: source container is unavailable before translation"
+                    );
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&container, false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -199,7 +226,7 @@ impl Shader {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -263,7 +290,7 @@ impl Shader {
                 }
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() && self.stage == "pixel" {
-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+                    let kills = larp_shader::emit::live_quad_kills(&container);
                     if kills > 0 {
                         use std::sync::atomic::Ordering::Relaxed;
                         LIVE_QUADS[0].fetch_add(1, Relaxed);
@@ -274,12 +301,24 @@ impl Shader {
                 #[cfg(feature = "diagnostics")]
                 if done.is_ok() {
                     use std::sync::atomic::Ordering::Relaxed;
-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+                    for (k, n) in larp_shader::emit::lane_reads(&container).into_iter().enumerate() {
                         if n > 0 {
                             LANE_READS[2 * k].fetch_add(1, Relaxed);
                             LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
                         }
                     }
+                }
+                // Compute, vertex and mesh source containers have no later use once
+                // translation has been cached. Replaced or failed pixel shaders cannot
+                // produce a quad-mask variant either. Keep only the remaining pixel sources.
+                let release_source = self.stage != "pixel"
+                    || match &done {
+                        Ok(translated) => translated.replaced,
+                        Err(_) => true,
+                    };
+                drop(container);
+                if release_source {
+                    self.release_source_container();
                 }
                 done.ok()
             },
@@ -307,12 +346,19 @@ impl Shader {
                     }
                     return None;
                 }
+                let Some(container) = self.source_container() else {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: original shader container is unavailable"
+                    );
+                    return None;
+                };
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&container, true);
                 drop(zone);
-                match done {
+                let result = match done {
                     Ok(t) => {
-                        let first = depth_first(&self.container);
+                        let first = depth_first(&container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
@@ -332,7 +378,10 @@ impl Shader {
                         );
                         None
                     }
-                }
+                };
+                drop(container);
+                self.release_source_container();
+                result
             },
         )
     }
@@ -409,7 +458,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         cull: false,
-        container: Arc::from([]),
+        container: Mutex::new(None),
+        container_len: 0,
         translated,
         quad: OnceLock::new(),
     }))
@@ -495,7 +545,10 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let Some(container) = shader.source_container() else {
+        return false;
+    };
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -593,7 +646,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+        tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len, hash = %shader.hash, "pipeline: first bind");
     }
 }
 
@@ -1174,5 +1227,37 @@ mod stream_tests {
         assert_eq!(subobject_end(8, 336, 332, 340), Some(340));
         assert_eq!(subobject_end(usize::MAX, 8, 8, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+
+#[cfg(test)]
+mod source_container_tests {
+    use super::{KEPT, Shader};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[test]
+    fn source_container_can_be_released_once_without_losing_its_original_size() {
+        let bytes: Arc<[u8]> = Arc::from(&[1u8, 2, 3, 4, 5, 6][..]);
+        let len = bytes.len();
+        KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+        let shader = Shader {
+            stage: "compute",
+            hash: "test-source-release".to_owned(),
+            cull: false,
+            container: Mutex::new(Some(Arc::clone(&bytes))),
+            container_len: len,
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        };
+
+        assert_eq!(shader.source_container().unwrap().as_ref(), bytes.as_ref());
+        shader.release_source_container();
+        shader.release_source_container();
+
+        assert!(shader.source_container().is_none());
+        assert_eq!(shader.container_len, len);
+        assert_eq!(Arc::strong_count(&bytes), 1);
     }
 }
