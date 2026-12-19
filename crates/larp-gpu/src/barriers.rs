@@ -991,16 +991,23 @@ pub(crate) fn wait_buffers(
     buffers: &[&ID3D12Resource],
 ) {
     let global = wait.global();
-    let records: Vec<BufferRecord> = buffers
-        .iter()
-        .map(|resource| BufferRecord {
+    let mut records: Vec<BufferRecord> = Vec::with_capacity(buffers.len());
+    for resource in buffers {
+        let handle = resource.as_raw() as usize;
+        // A self-copy uses one resource as both source and destination; a
+        // single whole-resource barrier is sufficient and avoids duplicate
+        // entries for the same D3D12 resource in one group.
+        if records.iter().any(|record| record.resource == handle) {
+            continue;
+        }
+        records.push(BufferRecord {
             sync: global.sync,
             access: global.access,
-            resource: resource.as_raw() as usize,
+            resource: handle,
             offset: 0,
             size: u64::MAX,
-        })
-        .collect();
+        });
+    }
     if records.is_empty() {
         return;
     }
