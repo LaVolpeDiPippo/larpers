@@ -689,7 +689,18 @@ $timer.Add_Tick({
         $timer.Stop()
         if ($script:TaskIsPreload -and $exitCode -eq 0) {
             $progress.Value = 1000
-            $status.Text='Preload offline terminato. Le pipeline rinviate saranno compilate su richiesta; le esclusioni sono indicate nel riepilogo.'
+            $finalPhase = 'completed'
+            if ($script:ProgressFile -and (Test-Path -LiteralPath $script:ProgressFile)) {
+                foreach ($line in [System.IO.File]::ReadAllLines($script:ProgressFile)) {
+                    $parts = $line -split '=',2
+                    if ($parts.Count -eq 2 -and $parts[0] -eq 'phase') { $finalPhase = $parts[1]; break }
+                }
+            }
+            if ($finalPhase -eq 'completed_partial') {
+                $status.Text='Preload parzialmente completato: alcune pipeline saranno compilate su richiesta o escluse per sicurezza.'
+            } else {
+                $status.Text='Preload offline completato. Ora puoi avviare LARP.'
+            }
             # Keep the detailed counters written by Update-PreloadProgress visible.
             $log.AppendText("Pipeline offline elaborate e cache del driver salvate. Il gioco non e' stato caricato in questa fase." + [Environment]::NewLine)
         } elseif ($script:TaskIsPreload) {
