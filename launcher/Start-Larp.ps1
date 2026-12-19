@@ -565,7 +565,7 @@ function Start-Larp([bool]$Preload) {
 
         # This is now a separate CLI command. Do not trigger the legacy
         # in-game preload branch through an inherited environment variable.
-        Remove-Item Env:\LARP_PRELOAD -ErrorAction SilentlyContinue
+        Remove-Item Env:\LARP_PRELOAD,Env:\LARP_PRELOAD_CPU,Env:\LARP_COMPILER_GUARD -ErrorAction SilentlyContinue
         if ($settings.Threads -and $settings.Threads -ne 'Automatico') { $env:LARP_PRELOAD_THREADS=$settings.Threads }
         else { Remove-Item Env:\LARP_PRELOAD_THREADS -ErrorAction SilentlyContinue }
 
@@ -659,8 +659,14 @@ function Update-PreloadProgress {
             $created = [int64]$values['created']
             $loaded = [int64]$values['loaded']
             $cached = [int64]$values['cached']
+            $manifestCached = [int64]$values['manifest_cached']
+            $deferredRam = [int64]$values['deferred_ram']
+            $deferredGpu = [int64]$values['deferred_gpu']
+            $skippedPolicy = [int64]$values['skipped_policy']
             $failed = [int64]$values['failed']
-            $progressLabel.Text = ('Pipeline: {0:N0} / {1:N0} ({2:N1}%) | {3:N1}/s | ETA {4} | nuove {5:N0}, cache {6:N0}, errori {7:N0}' -f $processed,$total,$percent,$rate,$etaText,$created,($loaded+$cached),$failed)
+            $reused = $loaded + $cached + $manifestCached
+            $deferred = $deferredRam + $deferredGpu
+            $progressLabel.Text = ('Pipeline: {0:N0} / {1:N0} ({2:N1}%) | {3:N1}/s | ETA {4} | nuove {5:N0}, cache {6:N0}, rinviate {7:N0}, escluse {8:N0}, errori {9:N0}' -f $processed,$total,$percent,$rate,$etaText,$created,$reused,$deferred,$skippedPolicy,$failed)
         } else {
             $progressLabel.Text = "Preload: $phase..."
             $progress.Value = 0
@@ -669,7 +675,8 @@ function Update-PreloadProgress {
             'preparing' { $status.Text = 'Lettura del catalogo e preparazione degli shader...' }
             'compiling' { $status.Text = 'Compilazione / caricamento delle pipeline in corso...' }
             'saving' { $status.Text = 'Pipeline elaborate: scrittura delle cache del driver su disco...' }
-            'completed' { $status.Text = 'Preload offline completato. Ora puoi avviare LARP.' }
+            'completed' { $status.Text = 'Preload offline completato senza rinvii. Ora puoi avviare LARP.' }
+            'completed_partial' { $status.Text = 'Preload completato parzialmente: alcune pipeline saranno compilate su richiesta o sono state escluse per sicurezza.' }
             'failed' { $status.Text = 'Preload offline non riuscito: controlla il log.' }
             default { }
         }
@@ -682,9 +689,9 @@ $timer.Add_Tick({
         $timer.Stop()
         if ($script:TaskIsPreload -and $exitCode -eq 0) {
             $progress.Value = 1000
-            $status.Text='Preload offline completato. Ora puoi avviare LARP.'
-            $progressLabel.Text = 'Pipeline: completate e cache del driver salvate.'
-            $log.AppendText("Pipeline offline completate. Il gioco non e' stato caricato in questa fase." + [Environment]::NewLine)
+            $status.Text='Preload offline terminato. Le pipeline rinviate saranno compilate su richiesta; le esclusioni sono indicate nel riepilogo.'
+            # Keep the detailed counters written by Update-PreloadProgress visible.
+            $log.AppendText("Pipeline offline elaborate e cache del driver salvate. Il gioco non e' stato caricato in questa fase." + [Environment]::NewLine)
         } elseif ($script:TaskIsPreload) {
             $status.Text="Preload offline non riuscito (codice $exitCode)."
             $log.AppendText("Preload fallito. Se manca il catalogo, avvia prima il gioco normalmente una volta e chiudilo per salvare le pipeline." + [Environment]::NewLine)
