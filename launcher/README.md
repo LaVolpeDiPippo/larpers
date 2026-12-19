@@ -109,6 +109,19 @@ The supplied source ZIP does not contain a compiled Windows executable or the pa
 cargo build --release -p larp
 ```
 
+### CPU-specific release build
+
+The normal build remains portable and targets `x86-64-v3`. To compile for the CPU in this PC, run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\Build-LarpOptimized.ps1 -CpuTarget Auto
+```
+
+`Auto` selects `znver5` when Windows identifies a Ryzen 9000 desktop CPU (for example, Ryzen 5 9600X); otherwise it selects `x86-64-v3`. You may also pass `-CpuTarget znver5`, `znver4`, `znver3`, `znver2` or `x86-64-v3` explicitly. The output remains `target\\release\\larp.exe`, which the launcher detects. Add `-Profile Diag` for the diagnostic profile.
+
+A `znver5` binary is intended for Zen 5 CPUs only; do not copy it to older PCs. CPU-specific code generation can improve CPU-bound translation and runtime paths, but does not guarantee a fixed FPS gain. Compare it in the same game scene and with the same graphics settings. The ordinary portable build is unchanged.
+
+
 The launcher then detects `target\release\larp.exe`. For a ready-to-run package, it detects `bin\larp.exe` and the adjacent runtime folders.
 
 The launcher has not been runtime-tested on Windows in this environment.
