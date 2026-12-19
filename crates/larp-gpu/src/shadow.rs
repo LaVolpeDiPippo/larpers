@@ -2028,7 +2028,15 @@ impl Shadow {
                 });
                 match placed {
                     Some((buffer, placed)) => (buffer, Some(placed)),
-                    None => (host()?.owned_title_buffer(size, None)?, None),
+                    None => {
+                        let packed = crate::copyheaps::buffer(size, |heap, offset| {
+                            host()?.owned_title_buffer(size, Some((heap, offset)))
+                        });
+                        match packed {
+                            Some(buffer) => (buffer, None),
+                            None => (host()?.owned_title_buffer(size, None)?, None),
+                        }
+                    },
                 }
             }
         };
@@ -2207,7 +2215,15 @@ impl Shadow {
         });
         let (buffer, slab) = match placed {
             Some((buffer, placed)) => (buffer, Some(placed)),
-            None => (host()?.owned_title_buffer(size, None)?, None),
+            None => {
+                let packed = crate::copyheaps::buffer(size, |heap, offset| {
+                    host()?.owned_title_buffer(size, Some((heap, offset)))
+                });
+                match packed {
+                    Some(buffer) => (buffer, None),
+                    None => (host()?.owned_title_buffer(size, None)?, None),
+                }
+            },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
