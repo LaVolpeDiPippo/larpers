@@ -1182,10 +1182,10 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    // This path is strictly buffer-to-buffer: both resources and exact
-    // ranges are known, so avoid stalling unrelated textures and buffers.
-    let copy_ranges = [(&from.buffer, at, len), (&to.buffer, into, len)];
-    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &copy_ranges);
+    // This path is strictly buffer-to-buffer: the participating resources
+    // are known, so avoid stalling unrelated buffers and textures.
+    let copy_buffers = [&from.buffer, &to.buffer];
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &copy_buffers);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1209,7 +1209,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &copy_ranges);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &copy_buffers);
     true
 }
 

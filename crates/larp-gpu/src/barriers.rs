@@ -981,31 +981,31 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
-/// The same copy ordering as [`wait`], scoped to the named buffer ranges.
-/// Use only when every access ordered by the wait is known to be to these
-/// buffers; mixed texture/buffer copies keep the global wait.
+/// The same copy ordering as [`wait`], scoped to the named buffer
+/// resources. D3D12 buffer barriers cover the whole resource: Offset must
+/// be 0 and Size must be UINT64_MAX or the buffer's full byte size. Mixed
+/// texture/buffer copies keep the global wait.
 pub(crate) fn wait_buffers(
     list: &HostList,
     wait: Wait,
-    buffers: &[(&ID3D12Resource, u64, u64)],
+    buffers: &[&ID3D12Resource],
 ) {
     let global = wait.global();
     let records: Vec<BufferRecord> = buffers
         .iter()
-        .filter(|(_, _, size)| *size > 0)
-        .map(|(resource, offset, size)| BufferRecord {
+        .map(|resource| BufferRecord {
             sync: global.sync,
             access: global.access,
             resource: resource.as_raw() as usize,
-            offset: *offset,
-            size: *size,
+            offset: 0,
+            size: u64::MAX,
         })
         .collect();
     if records.is_empty() {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    note_wait(list, wait, "buffer ranges");
+    note_wait(list, wait, "whole buffer resources");
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record_all(&list.list7, &[], &records, &[]);
