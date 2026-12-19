@@ -635,7 +635,7 @@ fn read_preload_progress(path: &Path) -> Option<(Option<u64>, Option<u64>, Strin
         "compiling" => "Compiling and loading cached pipelines",
         "saving" => "Saving the graphics-driver pipeline cache",
         "completed" => "Offline pipeline preload completed",
-        "completed_partial" => "Offline pipeline preload completed with deferred or safety-excluded pipelines",
+        "completed_partial" => "Offline pipeline preload completed with deferred, safety-excluded, or failed pipelines",
         "failed" => "Offline pipeline preload failed",
         _ => "Offline pipeline preload",
     };
