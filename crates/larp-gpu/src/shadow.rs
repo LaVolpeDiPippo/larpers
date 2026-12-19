@@ -1567,7 +1567,11 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let available = crate::host::available_physical_ram();
+        let idle_ms = crate::memory_saver::idle_ms(
+            crate::host::ram_idle_ms(available),
+            available,
+        );
         // Keep the 4.5.1 grace period even when VRAM reaches its target.
         // Forcing card-backed windows out after two seconds caused a
         // use-after-free/device fault on an RX 6800 XT after loading a save.
