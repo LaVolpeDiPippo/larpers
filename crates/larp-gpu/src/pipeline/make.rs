@@ -139,6 +139,7 @@ impl Pending {
         // crashing in two runs with the same shader/driver fingerprint.
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+            PRELOAD_SKIPPED_POLICY.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders,
                 "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)");
             let _ = self.made.set(None);
@@ -148,6 +149,7 @@ impl Pending {
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
+            PRELOAD_SKIPPED_POLICY.fetch_add(1, Ordering::Relaxed);
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -199,23 +201,29 @@ impl Pending {
             && self.asked.load(Ordering::Relaxed) == u64::MAX
             && !self.computes()
             && !world;
-        if startup_graphics && !preload_allowed_for(drawn) {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        if startup_graphics {
+            if let Err(reason) = preload_allowed_for(drawn) {
+                let released = {
+                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                    if !asked {
+                        self.warmed.store(true, Ordering::Relaxed);
+                        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                    }
+                    !asked
+                };
+                if released {
+                    match reason {
+                        PreloadStop::SystemMemory => PRELOAD_DEFERRED_RAM.fetch_add(1, Ordering::Relaxed),
+                        PreloadStop::CardMemory => PRELOAD_DEFERRED_GPU.fetch_add(1, Ordering::Relaxed),
+                    };
+                    // The first actual draw uses REQUESTED priority and is not
+                    // blocked by the warmed marker. It compiles this PSO on demand.
+                    let (lock, done) = &DONE;
+                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.notify_all();
+                    return;
                 }
-                !asked
-            };
-            if released {
-                // The first actual draw uses REQUESTED priority and is not
-                // blocked by the warmed marker. It compiles this PSO on demand.
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
-                return;
             }
         }
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
@@ -248,6 +256,7 @@ impl Pending {
             };
             if released {
                 super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                PRELOAD_SKIPPED_POLICY.fetch_add(1, Ordering::Relaxed);
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -479,6 +488,14 @@ fn drawn_before(key: &str) -> bool {
     drawn_list().contains(key)
 }
 
+/// A preload may leave unasked graphics pipelines for first use when either
+/// system-memory or GPU-memory headroom reaches its safety floor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PreloadStop {
+    SystemMemory,
+    CardMemory,
+}
+
 /// Previously drawn pipelines are worth warming for as long as 2 GiB of
 /// physical/commit headroom remains. Never-used pipelines are bulk warm-up
 /// work and stop earlier, at 4 GiB, so they cannot consume the game's reserve.
@@ -519,10 +536,13 @@ impl PreloadChecks {
         floor: u64,
         memory: impl FnOnce() -> Option<(u64, u64)>,
         card_memory: impl FnOnce() -> Option<(u64, u64)>,
-    ) -> bool {
+    ) -> Result<(), PreloadStop> {
         let group = if drawn { &self.drawn } else { &self.unseen };
-        if self.card_stopped.load(Ordering::Relaxed) || group.exhausted.load(Ordering::Relaxed) {
-            return false;
+        if group.exhausted.load(Ordering::Relaxed) {
+            return Err(PreloadStop::SystemMemory);
+        }
+        if self.card_stopped.load(Ordering::Relaxed) {
+            return Err(PreloadStop::CardMemory);
         }
         if group.checks.fetch_add(1, Ordering::Relaxed).is_multiple_of(PRELOAD_SAMPLE_STRIDE) {
             let headroom = memory();
@@ -539,7 +559,7 @@ impl PreloadChecks {
                         "pipelines: RAM headroom reached preload floor; remaining pipelines in this group will compile on demand"
                     );
                 }
-                return false;
+                return Err(PreloadStop::SystemMemory);
             }
             let card = card_memory();
             if !preload_card_allows(card) {
@@ -555,10 +575,10 @@ impl PreloadChecks {
                         "pipelines: card memory reached the preload ceiling; remaining pipelines will compile on demand"
                     );
                 }
-                return false;
+                return Err(PreloadStop::CardMemory);
             }
         }
-        true
+        Ok(())
     }
 }
 
@@ -572,7 +592,14 @@ fn preload_card_allows(card: Option<(u64, u64)>) -> bool {
 
 static PRELOAD: PreloadChecks = PreloadChecks::new();
 
-fn preload_allowed_for(drawn: bool) -> bool {
+/// Pipelines intentionally deferred by the offline preload's memory reserves.
+static PRELOAD_DEFERRED_RAM: AtomicU64 = AtomicU64::new(0);
+static PRELOAD_DEFERRED_GPU: AtomicU64 = AtomicU64::new(0);
+/// Pipelines intentionally excluded by an AMD workaround, prior-crash quarantine,
+/// or a verified cache manifest. These are not compilation failures.
+static PRELOAD_SKIPPED_POLICY: AtomicU64 = AtomicU64::new(0);
+
+fn preload_allowed_for(drawn: bool) -> Result<(), PreloadStop> {
     let floor = if drawn { PRELOAD_DRAWN_FLOOR } else { PRELOAD_UNSEEN_FLOOR };
     PRELOAD.allows(
         drawn,
@@ -1493,6 +1520,11 @@ pub fn wait_until_all_made() {
 /// have reached disk, releasing the temporary shader translations and PSOs.
 pub(crate) fn preload_recorded() -> Result<(), String> {
     let began = Instant::now();
+    FINISHED.store(0, Ordering::Relaxed);
+    PRELOAD_MISSING_SHADERS.store(0, Ordering::Relaxed);
+    PRELOAD_DEFERRED_RAM.store(0, Ordering::Relaxed);
+    PRELOAD_DEFERRED_GPU.store(0, Ordering::Relaxed);
+    PRELOAD_SKIPPED_POLICY.store(0, Ordering::Relaxed);
     write_offline_progress("preparing", 0, began);
     let list = super::created::list();
     if list.is_empty() {
@@ -1536,6 +1568,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             }
         }
     }
+    PRELOAD_MISSING_SHADERS.store(without_shader, Ordering::Relaxed);
     LISTED_QUEUED.store(true, Ordering::Relaxed);
 
     if resolved == 0 {
@@ -1618,9 +1651,30 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
 }
 
 /// Writes a small live status file for the standalone launcher and emits
-/// the same counters to the console log. The denominator is the number of
-/// unique queue items; "processed" is deliberately distinct from "created"
-/// because an item can be loaded from cache, already cached, or refused.
+/// the same counters to the console log. Deferred and policy-excluded items
+/// are accounted separately from genuine pipeline creation failures.
+fn preload_failed_count(
+    processed: u64,
+    created: u64,
+    loaded: u64,
+    cached: u64,
+    deferred_ram: u64,
+    deferred_gpu: u64,
+    skipped_policy: u64,
+    missing_shaders: u64,
+) -> u64 {
+    processed
+        .saturating_sub(
+            created
+                .saturating_add(loaded)
+                .saturating_add(cached)
+                .saturating_add(deferred_ram)
+                .saturating_add(deferred_gpu)
+                .saturating_add(skipped_policy),
+        )
+        .saturating_add(missing_shaders)
+}
+
 fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let processed = FINISHED.load(Ordering::Relaxed);
     let remaining = total.saturating_sub(processed);
@@ -1628,9 +1682,12 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
     let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
     let missing_shaders = PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed);
-    let failed = processed
-        .saturating_sub(created.saturating_add(loaded).saturating_add(cached))
-        .saturating_add(missing_shaders);
+    let deferred_ram = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed);
+    let deferred_gpu = PRELOAD_DEFERRED_GPU.load(Ordering::Relaxed);
+    let skipped_policy = PRELOAD_SKIPPED_POLICY.load(Ordering::Relaxed);
+    let failed = preload_failed_count(
+        processed, created, loaded, cached, deferred_ram, deferred_gpu, skipped_policy, missing_shaders,
+    );
     let pending_writes = super::blobs::queued_writes();
     let elapsed = started.elapsed();
     let rate = if elapsed.as_secs_f64() > 0.0 {
@@ -1654,6 +1711,9 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         created,
         loaded_with_blob = loaded,
         skipped_with_cached_blob = cached,
+        deferred_for_system_memory = deferred_ram,
+        deferred_for_gpu_memory = deferred_gpu,
+        skipped_by_policy = skipped_policy,
         missing_shader_containers = missing_shaders,
         failed,
         pending_blob_writes = pending_writes,
@@ -1668,7 +1728,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         let _ = std::fs::create_dir_all(parent);
     }
     let contents = format!(
-        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
+        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\ndeferred_ram={deferred_ram}\ndeferred_gpu={deferred_gpu}\nskipped_policy={skipped_policy}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
         elapsed.as_millis()
     );
     let temporary = path.with_extension("tmp");
@@ -2041,8 +2101,8 @@ fn end_hold() {
 /// apiece while the game itself continues allocating memory.
 const PHYS_PER_WORKER: u64 = 3 << 29;
 
-/// Fit the normal worker pool to the RAM actually free at startup. Keep at
-/// least two workers for progress; an explicit worker setting bypasses this.
+/// Fit the worker pool to currently free physical RAM. The minimum of two
+/// applies only to automatic sizing; an explicit request for one stays one.
 fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, usize) {
     let (steady, while_held) = counts;
     let Some(available) = available else {
@@ -2052,6 +2112,24 @@ fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, us
         .unwrap_or(usize::MAX)
         .max(2);
     (steady.min(cap), while_held.min(cap))
+}
+
+/// Apply hard installed-RAM, free-RAM and AMD compiler-concurrency limits to
+/// both automatic and explicit worker requests.
+fn safe_worker_counts(
+    counts: (usize, usize),
+    logical: usize,
+    ram_gib: Option<u64>,
+    available: Option<u64>,
+    amd: bool,
+) -> (usize, usize) {
+    let installed_cap = memory_cap(ram_gib);
+    let mut safe = (counts.0.min(installed_cap), counts.1.min(installed_cap));
+    if amd {
+        safe.0 = safe.0.min(amd_gameplay_worker_cap(logical));
+        safe.1 = safe.1.min(8);
+    }
+    fit_to_free_ram(safe, available)
 }
 
 /// Available physical RAM in bytes, or none when Windows cannot report it.
@@ -2154,18 +2232,22 @@ fn worker_count() -> (usize, usize) {
             "host pipeline workers: AMD gameplay pool leaves CPU headroom; menu preload pool capped at 8 (amdxc64 compiler safety, larp #208; LARP_PRELOAD_THREADS wins)"
         );
     }
-    if asked.is_none() {
-        let before = (workers, while_held);
-        (workers, while_held) = fit_to_free_ram(before, available_physical_ram());
-        if before != (workers, while_held) {
-            tracing::info!(
-                before_steady = before.0,
-                before_held = before.1,
-                workers,
-                while_held,
-                "host pipeline workers: reduced to fit currently available physical RAM"
-            );
-        }
+    let before = (workers, while_held);
+    let available = available_physical_ram();
+    let amd = amd_host();
+    (workers, while_held) = safe_worker_counts(before, logical, ram_gib, available, amd);
+    if before != (workers, while_held) {
+        tracing::warn!(
+            requested = ?asked,
+            before_steady = before.0,
+            before_held = before.1,
+            installed_ram_cap = memory_cap(ram_gib),
+            physical_available_mb = ?available.map(|bytes| bytes >> 20),
+            amd,
+            workers,
+            while_held,
+            "host pipeline worker request clamped by installed/free RAM and AMD safety limits"
+        );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
@@ -3274,19 +3356,32 @@ mod tests {
     #[test]
     fn preload_ram_floors_stop_drawn_and_unseen_groups_independently() {
         let checks = PreloadChecks::new();
-        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((1 << 30, 8 << 30)), || None));
-        assert!(checks.allows(false, PRELOAD_UNSEEN_FLOOR, || Some((8 << 30, 8 << 30)), || None));
-        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((8 << 30, 8 << 30)), || None));
+        assert!(checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((1 << 30, 8 << 30)), || None).is_err());
+        assert!(checks.allows(false, PRELOAD_UNSEEN_FLOOR, || Some((8 << 30, 8 << 30)), || None).is_ok());
+        assert!(checks.allows(true, PRELOAD_DRAWN_FLOOR, || Some((8 << 30, 8 << 30)), || None).is_err());
     }
 
     #[test]
     fn preload_card_ceiling_stops_both_groups() {
         let checks = PreloadChecks::new();
-        assert!(!checks.allows(true, PRELOAD_DRAWN_FLOOR, || None, || Some((100, 61))));
-        assert!(!checks.allows(false, PRELOAD_UNSEEN_FLOOR, || None, || None));
+        assert_eq!(
+            checks.allows(true, PRELOAD_DRAWN_FLOOR, || None, || Some((100, 61))),
+            Err(PreloadStop::CardMemory)
+        );
+        assert_eq!(
+            checks.allows(false, PRELOAD_UNSEEN_FLOOR, || None, || None),
+            Err(PreloadStop::CardMemory)
+        );
         assert!(preload_card_allows(None));
         assert!(preload_card_allows(Some((100, 60))));
         assert!(!preload_card_allows(Some((100, 61))));
+    }
+
+    #[test]
+    fn preload_failure_count_excludes_expected_memory_deferrals_and_policy_skips() {
+        assert_eq!(preload_failed_count(60_619, 2_464, 2_686, 2_208, 53_259, 0, 2, 0), 0);
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 0), 5);
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 2), 7);
     }
 
     #[test]
@@ -3352,7 +3447,7 @@ mod amd_worker_count_tests {
 
 #[cfg(test)]
 mod available_ram_worker_tests {
-    use super::fit_to_free_ram;
+    use super::{fit_to_free_ram, safe_worker_counts};
 
     const GIB: u64 = 1 << 30;
 
@@ -3373,6 +3468,26 @@ mod available_ram_worker_tests {
             assert!(fitted.0 <= 4);
             assert!(fitted.1 <= 8);
         }
+    }
+
+    #[test]
+    fn explicit_worker_requests_cannot_bypass_ram_or_amd_safety_caps() {
+        assert_eq!(
+            safe_worker_counts((12, 12), 12, Some(15), Some(8 * GIB), true),
+            (2, 4)
+        );
+        assert_eq!(
+            safe_worker_counts((12, 12), 12, Some(15), Some(3 * GIB), true),
+            (2, 2)
+        );
+        assert_eq!(
+            safe_worker_counts((32, 32), 12, Some(15), Some(8 * GIB), false),
+            (4, 4)
+        );
+        assert_eq!(
+            safe_worker_counts((1, 1), 12, Some(15), Some(8 * GIB), true),
+            (1, 1)
+        );
     }
 }
 
