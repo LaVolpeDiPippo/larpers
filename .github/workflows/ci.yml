@@ -60,19 +60,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Parse standalone LARP PowerShell launcher
+      - name: Parse PowerShell launcher and optimized build script
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'launcher/Start-Larp.ps1'),
-            [ref]$tokens,
-            [ref]$errors
-          ) | Out-Null
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          foreach ($relativePath in @('launcher/Start-Larp.ps1', 'scripts/Build-LarpOptimized.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $relativePath),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
           }
 
       - name: Install stable Rust toolchain
