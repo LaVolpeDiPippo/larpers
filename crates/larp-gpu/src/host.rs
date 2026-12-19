@@ -6520,15 +6520,25 @@ fn late_line(frames: f64) {
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
+    // Exact range de-duplication must be per shadow. A vector scan here
+    // became quadratic for the world's thousands of overlapping UAV views.
+    let mut indices: crate::host::FastMap<usize, usize> = Default::default();
+    let mut seen: Vec<crate::host::FastSet<(usize, usize)>> = Vec::new();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
         let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let index = match indices.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = back.len();
+                back.push((shadow.clone(), Vec::new()));
+                seen.push(Default::default());
+                indices.insert(key, index);
+                index
             }
-            None => back.push((shadow.clone(), vec![range])),
+        };
+        if seen[index].insert(range) {
+            back[index].1.push(range);
         }
     };
     for list in runs {
@@ -6584,7 +6594,7 @@ fn read_backs(list: &HostList) {
 
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
-fn hand_back(back: &[Declared]) {
+fn hand_back(back: &mut [Declared]) {
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
     // then the merges, in order. Each byte compared once: the world
@@ -6594,15 +6604,17 @@ fn hand_back(back: &[Declared]) {
     // touch are joined: what lies between two was not given to shaders
     // (the snapshot does not hold it).
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
+    for (shadow, declared) in back.iter_mut() {
         if shadow.carded() {
             // Done before (`Host::card_back`).
             continue;
         }
-        let mut sorted = declared.clone();
-        sorted.sort_unstable();
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (from, to) in sorted {
+        // The exact declared list is needed below for flight accounting,
+        // but its order is irrelevant: sort it in place instead of cloning
+        // every range into a second temporary vector.
+        declared.sort_unstable();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(declared.len());
+        for &(from, to) in declared.iter() {
             match spans.last_mut() {
                 Some(last) if from <= last.1 => last.1 = last.1.max(to),
                 _ => spans.push((from, to)),
@@ -6621,7 +6633,7 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
     }
-    for (shadow, declared) in back {
+    for (shadow, declared) in back.iter() {
         shadow.copy_back_done(declared);
     }
 }
@@ -10445,8 +10457,8 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, submitted, &mut std::collections::HashSet::new());
         }
-        let back = declared_writes(runs);
-        hand_back(&back);
+        let mut back = declared_writes(runs);
+        hand_back(&mut back);
         if let Some(card) = card {
             self.card_done(card);
         }
