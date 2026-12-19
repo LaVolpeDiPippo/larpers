@@ -251,6 +251,18 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_amd_switch("LARP_JOIN_EDGES"))
 }
 
+/// `LARP_LOOP_TAILS`: duplicate side-entered join tails inside natural loops
+/// so AMD's shader compiler sees smaller, more direct control-flow regions
+/// instead of path-id state machines around loop back edges. The pass is
+/// bounded to at most 25% shader growth and skips barriers, wave/quad/derivative
+/// operations, ray-query handles and irreducible control flow. On by default
+/// on native Windows AMD; `0` disables it for A/B testing. Part of the shader
+/// translation and cache identity.
+pub fn loop_tails_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_amd_switch("LARP_LOOP_TAILS"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
