@@ -56,7 +56,7 @@ fn register_compute(container: &[u8]) -> Arc<Shader> {
     let shader = Arc::clone(&pipeline(out).shaders[0]);
     assert_eq!(release(out), 0);
     assert!(
-        &*shader.container == container,
+        shader.source_container().as_deref().is_some_and(|source| source == container),
         "registered bytes differ from input"
     );
     shader
@@ -101,7 +101,7 @@ fn catalog_shares_registered_shader_payloads() {
             .iter()
             .zip(&live)
             .filter(|(queued, owner)| !Arc::ptr_eq(queued, owner))
-            .map(|(queued, _)| queued.container.len())
+            .map(|(queued, _)| queued.source_container().map_or(0, |source| source.len()))
             .sum::<usize>()
     };
     println!("pending shader payload: {copied_bytes} extra bytes for {CONTAINER_COUNT} containers");
@@ -124,7 +124,7 @@ fn catalog_shares_registered_shader_payloads() {
             let owner = &live[saved];
             assert_eq!(&hash.to_hex()[..16], owner.hash);
             assert!(
-                original == &*owner.container,
+                owner.source_container().is_some_and(|source| original == source.as_ref()),
                 "stored container {saved} differs from input"
             );
             saved += 1;
