@@ -81,12 +81,11 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// For memory lines: retained source containers and translated host code.
+/// Source counts decrease when the original console bytes are no longer needed.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// What the shader table keeps in memory: containers and their bytes,
-/// translations and their bytes.
+/// What the shader table currently retains: source containers and translated host code.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
@@ -148,7 +147,7 @@ pub(crate) fn shader_hashed_owned(stage: &'static str, bytes: Vec<u8>, full: bla
         quad: OnceLock::new(),
     });
     KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    KEPT[1].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
     table.insert(*full.as_bytes(), shader.clone());
     shader
 }
