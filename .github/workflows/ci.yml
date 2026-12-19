@@ -93,11 +93,11 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p larp
 
-      - name: Upload PR test binary (7-day artifact)
-        if: github.event_name == 'pull_request'
+      - name: Upload tested Windows binary (7-day artifact)
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: larp-${{ github.ref_name }}-${{ github.sha }}
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
