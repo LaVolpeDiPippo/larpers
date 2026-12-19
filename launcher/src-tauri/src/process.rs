@@ -899,6 +899,12 @@ impl Runner {
                     Ok(report) if report.exit.success() && report.compatibility_mode => {
                         "Shader translation finished in compatibility mode".into()
                     }
+                    Ok(report) if report.exit.success() && kind == Kind::Preload => output
+                        .progress_file
+                        .as_deref()
+                        .and_then(read_preload_progress)
+                        .map(|(_, _, message)| message)
+                        .unwrap_or_else(|| format!("{} finished", kind.label())),
                     Ok(report) if report.exit.success() => format!("{} finished", kind.label()),
                     Ok(report) if kind == Kind::Profile && report.exit.code() == Some(3) => {
                         "NVIDIA shader profile needs no changes".into()
