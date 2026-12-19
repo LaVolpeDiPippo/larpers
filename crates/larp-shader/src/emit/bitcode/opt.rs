@@ -242,6 +242,7 @@ impl Module {
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
+                    changed |= self.fold_simple_diamonds();
                     // AMD's compiler can miscompile branches on a folded boolean
                     // negation in the Radeon shadow classifier. Use the equivalent
                     // plain condition with the branch targets exchanged (VODKA #1158).
@@ -400,6 +401,27 @@ impl Module {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn op_of(&self, v: V) -> Option<&Op> {
+        let V::Inst(i) = v else { return None };
+        Some(&self.insts[i as usize].op)
+    }
+
+    /// Rewrites every use of a value whose join was folded away.
+    fn rewrite_values(&mut self, repl: &[Option<V>]) {
+        for block in &mut self.blocks {
+            block.phis.retain(|&phi| repl[phi as usize].is_none());
+            if let Some(Term::CondBr(condition, then_block, else_block)) = block.term {
+                block.term = Some(Term::CondBr(resolve(repl, condition), then_block, else_block));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for block in blocks {
+            for &inst in block.phis.iter().chain(&block.body) {
+                map_operands(&mut insts[inst as usize].op, |value| resolve(repl, value));
+            }
         }
     }
 
@@ -1131,6 +1153,140 @@ impl Module {
         }
     }
 
+    /// [`DIAMONDS`]: a branch whose two arms hold four instructions without an effect at most
+    /// between them (no division), one of them taking a value of an aggregate or the branch a
+    /// test of a value below 0, and lead to one join: the arms run in the branching block and
+    /// the join's values are selects there (OceanDrive 73a5cfdb78, by way of vodka).
+    /// Flattens small, pure branch diamonds into the entry block and selects.
+    /// Ported from OceanDrive `73a5cfdb78` via VODKA's `fold_simple_diamonds`.
+    fn fold_simple_diamonds(&mut self) -> bool {
+        let mut any_changed = false;
+        for _ in 0..8 {
+            if self.blocks.len() < 3 {
+                break;
+            }
+            let reached = self.reached();
+            let mut incoming_edges = vec![0usize; self.blocks.len()];
+            for (b, block) in self.blocks.iter().enumerate() {
+                if !reached[b] {
+                    continue;
+                }
+                for &to in successors(block.term).iter() {
+                    incoming_edges[to] += 1;
+                }
+            }
+            let mut touched = vec![false; self.blocks.len()];
+            let mut repl = vec![None; self.insts.len()];
+            let mut changed = false;
+
+            for entry in 0..self.blocks.len() {
+                if !reached[entry] || touched[entry] {
+                    continue;
+                }
+                let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                    continue;
+                };
+                if t == f {
+                    continue;
+                }
+                let is_arm = |b: usize, m: usize, incoming: &[usize], touched: &[bool]| {
+                    b != 0
+                        && b != entry
+                        && b != m
+                        && !touched[b]
+                        && incoming[b] == 1
+                        && self.blocks[b].phis.is_empty()
+                        && matches!(self.blocks[b].term, Some(Term::Br(x)) if x == m)
+                };
+                let Some(Term::Br(m)) = self.blocks[t].term else {
+                    continue;
+                };
+                if m == 0
+                    || m == entry
+                    || touched[m]
+                    || !is_arm(t, m, &incoming_edges, &touched)
+                    || !is_arm(f, m, &incoming_edges, &touched)
+                {
+                    continue;
+                }
+                let pure_inst = |i: u32| {
+                    matches!(&self.insts[i as usize].op, Op::Extract(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..))
+                        || matches!(&self.insts[i as usize].op, Op::Bin(op, ..) if !matches!(op, Bin::SDiv | Bin::UDiv | Bin::URem))
+                };
+                let (tb, fb) = (&self.blocks[t].body, &self.blocks[f].body);
+                if tb.len() + fb.len() > 4 || !tb.iter().all(|&i| pure_inst(i)) || !fb.iter().all(|&i| pure_inst(i)) {
+                    continue;
+                }
+                let has_extract = tb.iter().chain(fb.iter()).any(|&i| matches!(self.insts[i as usize].op, Op::Extract(..)));
+                let is_in_heap_cmp = matches!(
+                    self.op_of(cond),
+                    Some(&Op::Cmp(pred::SLT, _, zero)) if self.int_k(zero) == Some((32, 0))
+                );
+                if !has_extract && !is_in_heap_cmp {
+                    continue;
+                }
+                let mut phi_pairs = Vec::with_capacity(self.blocks[m].phis.len());
+                let mut phis_ok = true;
+                for &p in &self.blocks[m].phis {
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        phis_ok = false;
+                        break;
+                    };
+                    let vt = incoming.iter().rfind(|&&(_, from)| from == t).map(|&(v, _)| v);
+                    let vf = incoming.iter().rfind(|&&(_, from)| from == f).map(|&(v, _)| v);
+                    let (Some(vt), Some(vf)) = (vt, vf) else {
+                        phis_ok = false;
+                        break;
+                    };
+                    let ty = self.insts[p as usize].ty;
+                    let select_legal = matches!(self.types[ty.0 as usize], TypeDef::Int(_) | TypeDef::Float | TypeDef::Double);
+                    if vt != vf && !select_legal {
+                        phis_ok = false;
+                        break;
+                    }
+                    phi_pairs.push((p, vt, vf));
+                }
+                if !phis_ok {
+                    continue;
+                }
+                let arm_t = std::mem::take(&mut self.blocks[t]);
+                self.blocks[entry].body.extend(arm_t.body);
+                let arm_f = std::mem::take(&mut self.blocks[f]);
+                self.blocks[entry].body.extend(arm_f.body);
+                touched[t] = true;
+                touched[f] = true;
+                let mut remaining_phis = Vec::new();
+                for (p, vt, vf) in phi_pairs {
+                    let sel = if vt == vf { vt } else { self.select(entry, cond, vt, vf) };
+                    let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                        unreachable!("a join")
+                    };
+                    incoming.retain(|&(_, from)| reached[from] && from != t && from != f);
+                    if incoming.is_empty() {
+                        repl[p as usize] = Some(sel);
+                    } else {
+                        incoming.push((sel, entry));
+                        remaining_phis.push(p);
+                    }
+                }
+                self.blocks[m].phis = remaining_phis;
+                self.blocks[entry].term = Some(Term::Br(m));
+                incoming_edges[m] = incoming_edges[m].saturating_sub(1);
+                touched[entry] = true;
+                touched[m] = true;
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            any_changed = true;
+            if repl.iter().any(Option::is_some) {
+                repl.resize(self.insts.len(), None);
+                self.rewrite_values(&repl);
+            }
+        }
+        any_changed
+    }
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
@@ -1475,5 +1631,91 @@ mod plain_branch_condition_tests {
             m.blocks[entry].term,
             Some(Term::CondBr(c, t, f)) if c == negated && t == then_block && f == then_block
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod simple_diamond_tests {
+    use super::*;
+
+    #[test]
+    fn folds_extract_only_diamond_into_select() {
+        let mut module = Module::default();
+        let void = module.void();
+        let i32_ty = module.int(32);
+        let pair_ty = module.named_struct("test.pair", vec![i32_ty, i32_ty]);
+        let pair_fn_ty = module.func_ty(pair_ty, vec![]);
+        let condition_fn_ty = module.func_ty(i32_ty, vec![]);
+        let main_ty = module.func_ty(void, vec![]);
+        module.ptr(main_ty);
+        module.function("main", main_ty, None, true);
+        module.ptr(pair_fn_ty);
+        let make_pair = module.function("test.make_pair", pair_fn_ty, Some(Attr::ReadNone), false);
+        module.ptr(condition_fn_ty);
+        let make_condition = module.function("test.condition", condition_fn_ty, Some(Attr::ReadNone), false);
+
+        let entry = module.new_block();
+        let then_block = module.new_block();
+        let else_block = module.new_block();
+        let join = module.new_block();
+        let aggregate = module.call(entry, make_pair, vec![]);
+        let value = module.call(entry, make_condition, vec![]);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::SLT, value, zero);
+        module.terminate(entry, Term::CondBr(condition, then_block, else_block));
+
+        let then_value = module.extract(then_block, aggregate, 0);
+        let else_value = module.extract(else_block, aggregate, 1);
+        module.terminate(then_block, Term::Br(join));
+        module.terminate(else_block, Term::Br(join));
+        let result = module.phi(join, i32_ty);
+        module.set_phi(result, vec![(then_value, then_block), (else_value, else_block)]);
+        module.terminate(join, Term::Ret);
+
+        assert!(module.fold_simple_diamonds());
+        assert!(matches!(module.blocks[entry].term, Some(Term::Br(b)) if b == join));
+        assert!(module.blocks[then_block].body.is_empty());
+        assert!(module.blocks[else_block].body.is_empty());
+        assert!(module.blocks[join].phis.is_empty());
+        assert!(module.blocks[entry].body.iter().any(|&i| matches!(module.insts[i as usize].op, Op::Select(..))));
+        assert!(!module.fold_simple_diamonds());
+    }
+
+    #[test]
+    fn does_not_fold_a_diamond_with_effectful_arm_instructions() {
+        let mut module = Module::default();
+        let void = module.void();
+        let i32_ty = module.int(32);
+        let main_ty = module.func_ty(void, vec![]);
+        module.ptr(main_ty);
+        module.function("main", main_ty, None, true);
+        let condition_ty = module.func_ty(i32_ty, vec![]);
+        module.ptr(condition_ty);
+        let condition_fn = module.function("test.condition", condition_ty, Some(Attr::ReadNone), false);
+        let effect_ty = module.func_ty(i32_ty, vec![]);
+        module.ptr(effect_ty);
+        let effect_fn = module.function("test.effect", effect_ty, None, false);
+
+        let entry = module.new_block();
+        let then_block = module.new_block();
+        let else_block = module.new_block();
+        let join = module.new_block();
+        let value = module.call(entry, condition_fn, vec![]);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::SLT, value, zero);
+        module.terminate(entry, Term::CondBr(condition, then_block, else_block));
+        let then_value = module.call(then_block, effect_fn, vec![]);
+        let else_value = module.call(else_block, effect_fn, vec![]);
+        module.terminate(then_block, Term::Br(join));
+        module.terminate(else_block, Term::Br(join));
+        let result = module.phi(join, i32_ty);
+        module.set_phi(result, vec![(then_value, then_block), (else_value, else_block)]);
+        module.terminate(join, Term::Ret);
+
+        assert!(!module.fold_simple_diamonds());
+        assert!(matches!(module.blocks[entry].term, Some(Term::CondBr(..))));
+        assert_eq!(module.blocks[then_block].body.len(), 1);
+        assert_eq!(module.blocks[else_block].body.len(), 1);
     }
 }
