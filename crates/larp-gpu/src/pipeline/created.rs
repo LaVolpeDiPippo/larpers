@@ -368,7 +368,21 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| &*shader.container))
+    // A shader source is retained until this catalog write succeeds. Clones
+    // keep the bytes alive while the writer runs, even if another thread
+    // finishes a translation at the same time.
+    let sources: Vec<_> = shaders
+        .iter()
+        .map(|shader| {
+            shader.source_container().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("shader {} lost its source before being catalogued", shader.hash),
+                )
+            })
+        })
+        .collect::<io::Result<_>>()?;
+    append(path, whole, SHADERS_TAG, sources.iter().map(|source| source.as_ref()))
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -427,7 +441,18 @@ fn save_to(
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+    // A source already in the on-disk catalog can be released. New sources
+    // stay attached to their Shader until append_shaders confirms the write.
+    for shader in &fresh_shaders {
+        if disk.shaders.contains(&shader.hash) {
+            shader.mark_catalogued();
+        }
+    }
+    let new_shaders: Vec<_> = fresh_shaders
+        .iter()
+        .filter(|shader| !disk.shaders.contains(&shader.hash))
+        .cloned()
+        .collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     if !new_shaders.is_empty() {
@@ -435,6 +460,9 @@ fn save_to(
             Ok(whole) => {
                 disk.shaders_whole = whole;
                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                for shader in &new_shaders {
+                    shader.mark_catalogued();
+                }
             }
             Err(e) => {
                 put_back(new_shaders, new, new_quads);
