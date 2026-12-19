@@ -774,6 +774,62 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Context {
+    /// Disables AMD's frame-generation callback and drains its present queue.
+    ///
+    /// Returns true while a disable or drain call failed, so the caller keeps
+    /// presenting native frames instead of re-enabling generation prematurely.
+    pub(crate) fn pause_proxy(&self) -> bool {
+        if self.library != ffx::Library::Amd {
+            return false;
+        }
+        let onto = self.configured_onto.load(Relaxed);
+        if onto == 0 {
+            return false;
+        }
+        let Some(api) = ffx::api(self.library) else {
+            return true;
+        };
+        let mut handle = self.handle;
+        let off = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: onto as *mut c_void,
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: false,
+            allow_async: false,
+            hudless: Resource::NONE,
+            flags: 0,
+            only_generated: false,
+            rect: [0; 4],
+            frame: self.next.load(Relaxed),
+        };
+        // SAFETY: this live context was created by the same FidelityFX runtime.
+        let result = unsafe { (api.configure)(&mut handle, &off.header) };
+        if result != OK {
+            tracing::warn!(result, "FSR frame generation: AMD proxy could not be paused");
+            return true;
+        }
+        let mut swap = SWAP_CONTEXT.load(Relaxed) as ffx::Context;
+        if !swap.is_null() {
+            let wait = WaitForPresents {
+                header: Header::new(ffx::DISPATCH_FGSWAPCHAIN_WAIT_FOR_PRESENTS_DX12),
+            };
+            // SAFETY: the process-wide AMD swap-chain context remains alive.
+            let result = unsafe { (api.dispatch)(&mut swap, &wait.header) };
+            if result != OK {
+                tracing::warn!(result, "FSR frame generation: AMD presents could not be drained while pausing");
+                return true;
+            }
+        }
+        clear_interfaces();
+        CALLBACKS_ACTIVE.store(false, Relaxed);
+        self.configured_onto.store(0, Relaxed);
+        tracing::debug!("FSR frame generation: AMD proxy paused for camera speed");
+        false
+    }
+
     /// The runtime that made it.
     pub(crate) fn library(&self) -> ffx::Library {
         self.library
