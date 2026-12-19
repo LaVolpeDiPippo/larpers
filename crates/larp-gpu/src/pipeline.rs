@@ -450,9 +450,22 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+
+    // Decode each native program once. The three write properties all inspect
+    // the same instruction stream, so independent passes would repeat the
+    // decoder's allocation and walk on shader creation.
+    let mut stores = programs.is_empty();
+    let mut stores_by_address = programs.is_empty();
+    let mut stores_images = programs.is_empty();
+    for program in &programs {
+        let (buffer, address, image) = write_traits(program);
+        stores |= buffer;
+        stores_by_address |= address;
+        stores_images |= image;
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -495,67 +508,47 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Whether a console program's native instructions can write through each
+/// host-memory path: buffer UAVs, raw title-memory addresses, and images.
+/// One decode and one walk serve all three questions. Unknown instructions
+/// in an address-capable encoding remain conservative, as before.
+fn write_traits(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
 
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
 
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for instruction in &code {
+        let name = instruction.name();
+        match instruction.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                stores |= name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                let writes = name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                stores |= writes;
+                stores_by_address |= writes;
+            }
+            Encoding::Sop1 => {
+                // An indirect control transfer means not all reachable code
+                // is known, so both memory-write paths must stay enabled.
+                let unknown_flow = name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                stores |= unknown_flow;
+                stores_by_address |= unknown_flow;
+            }
+            Encoding::Mimg => {
+                stores_images |= name.is_none_or(|n| n.contains("store") || n.contains("atomic"));
+            }
+            _ => {}
         }
-    })
+    }
+    (stores, stores_by_address, stores_images)
 }
 
 #[repr(C)]
