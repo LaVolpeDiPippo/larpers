@@ -25,6 +25,7 @@ mod askwhy;
 mod texheap;
 mod detile_gpu;
 mod residency;
+mod residency_priority;
 mod barriers;
 mod byteviews;
 mod pix;
