@@ -7395,7 +7395,10 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
+    /// Signals the copy queue behind every upload enqueued so far, without
+    /// waiting on it. Submission keeps this early DMA overlapped with CPU prep;
+    /// the host lists wait for the same fence later in behind_copies.
+    fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -7405,6 +7408,10 @@ impl Host {
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn behind_copies(&self, queue: usize) {
+        self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -9950,6 +9957,22 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // Start already-queued uploads while the CPU prepares this submission.
+        // The later drains remain in place to catch writes announced during prep.
+        // The custom batched path already combines pieces, owned buffers and the
+        // fed heap into one send; keep that single-submit path unchanged.
+        if !own && !crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission);
+            }
+            if crate::heapfeed::queued() {
+                crate::heapfeed::send(self, this_submission);
+            }
+            self.signal_copies();
+        }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
