@@ -53,25 +53,6 @@ fn is_shared_dx_opcode(k: i64) -> bool {
 }
 
 impl Module {
-    /// Reachable blocks from the shader entry, used to validate the pass's CFG edits.
-    fn reached(&self) -> Vec<bool> {
-        let mut reached = vec![false; self.blocks.len()];
-        if reached.is_empty() {
-            return reached;
-        }
-        let mut stack = vec![0usize];
-        reached[0] = true;
-        while let Some(block) = stack.pop() {
-            for &next in successors(self.blocks[block].term).iter() {
-                if !reached[next] {
-                    reached[next] = true;
-                    stack.push(next);
-                }
-            }
-        }
-        reached
-    }
-
     /// Returns true if instruction `i` has cross-lane, derivative, barrier, or
     /// unmergeable handle semantics that forbid duplicating it across predecessors.
     fn is_non_duplicable(&self, i: u32) -> bool {
