@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+mod tails;
 
 /// Fast, deterministic non-cryptographic hasher for internal lookup tables.
 /// These maps are only used for lookup/insertion; their iteration order is
