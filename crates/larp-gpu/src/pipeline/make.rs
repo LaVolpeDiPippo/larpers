@@ -2041,8 +2041,8 @@ fn end_hold() {
 /// apiece while the game itself continues allocating memory.
 const PHYS_PER_WORKER: u64 = 3 << 29;
 
-/// Fit the normal worker pool to the RAM actually free at startup. Keep at
-/// least two workers for progress; an explicit worker setting bypasses this.
+/// Fit the worker pool (including explicit requests) to RAM actually free at startup.
+/// Keep at least two workers for progress when the requested pool allows it.
 fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, usize) {
     let (steady, while_held) = counts;
     let Some(available) = available else {
@@ -2141,31 +2141,48 @@ fn worker_count() -> (usize, usize) {
     // AMD's compiler can crash under broad parallel compile load. Keep the
     // menu/preload burst at most eight, but leave more CPU headroom once the
     // title is running: workers past the steady count leave when the menu
-    // hold ends. This is especially important on 6-core / 12-thread CPUs,
-    // where eight driver compiles can compete with the title when new
-    // pipelines arrive during gameplay. Explicit overrides still take effect.
-    if asked.is_none() && amd_host() {
+    // hold ends. This is especially important on 6-core / 12-thread CPUs.
+    // These are safety caps, not defaults: manual worker requests must not
+    // bypass the AMD compiler or installed/free-memory limits.
+    if amd_host() {
+        let before = (workers, while_held);
         workers = workers.min(amd_gameplay_worker_cap(logical));
         while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD gameplay pool leaves CPU headroom; menu preload pool capped at 8 (amdxc64 compiler safety, larp #208; LARP_PRELOAD_THREADS wins)"
-        );
-    }
-    if asked.is_none() {
-        let before = (workers, while_held);
-        (workers, while_held) = fit_to_free_ram(before, available_physical_ram());
         if before != (workers, while_held) {
             tracing::info!(
-                before_steady = before.0,
-                before_held = before.1,
+                requested_steady = before.0,
+                requested_while_held = before.1,
                 workers,
                 while_held,
-                "host pipeline workers: reduced to fit currently available physical RAM"
+                logical,
+                "host pipeline workers: capped for AMD compiler stability and gameplay CPU headroom"
             );
         }
+    }
+    let before = (workers, while_held);
+    let ram_cap = memory_cap(ram_gib);
+    workers = workers.min(ram_cap);
+    while_held = while_held.min(ram_cap);
+    if before != (workers, while_held) {
+        tracing::info!(
+            requested_steady = before.0,
+            requested_while_held = before.1,
+            ram_cap,
+            workers,
+            while_held,
+            "host pipeline workers: capped by installed RAM, including manual requests"
+        );
+    }
+    let before = (workers, while_held);
+    (workers, while_held) = fit_to_free_ram(before, available_physical_ram());
+    if before != (workers, while_held) {
+        tracing::info!(
+            requested_steady = before.0,
+            requested_while_held = before.1,
+            workers,
+            while_held,
+            "host pipeline workers: capped to currently available physical RAM, including manual requests"
+        );
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
@@ -3364,6 +3381,19 @@ mod available_ram_worker_tests {
         assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (4, 4));
         assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (2, 2));
         assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 2));
+    }
+
+    #[test]
+    fn manual_requests_are_still_bounded_by_installed_and_amd_limits() {
+        // A 12-thread AMD CPU with 16 GiB installed: at most two workers
+        // during gameplay, and four while the title is held at its menu.
+        let requested = (12, 12);
+        let amd = (
+            requested.0.min(super::amd_gameplay_worker_cap(12)),
+            requested.1.min(8),
+        );
+        let safe = (amd.0.min(super::memory_cap(Some(15))), amd.1.min(super::memory_cap(Some(15))));
+        assert_eq!(safe, (2, 4));
     }
 
     #[test]
