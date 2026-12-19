@@ -1957,7 +1957,7 @@ pub(crate) mod calls {
 
 #[cfg(test)]
 mod ahead_index_tests {
-    use super::{AheadIndex, CoverageIndex};
+    use super::{AheadIndex, CoverageIndex, PAGE};
 
     fn naive(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
         ranges.iter().any(|&(start, end)| start <= first && last <= end)
@@ -1990,7 +1990,7 @@ mod ahead_index_tests {
     #[test]
     fn dynamic_coverage_matches_linear_containment_after_each_insert() {
         let ahead = [(100, 250), (600, 900), (1100, 1500)];
-        let candidates = [
+        let candidate_pages = [
             (20, 80),
             (200, 300),
             (700, 760),
@@ -2000,10 +2000,14 @@ mod ahead_index_tests {
             (900, 1100),
             (1300, 1550),
         ];
-        let mut index = CoverageIndex::new(&ahead, &candidates);
+        let candidate_bytes: Vec<_> = candidate_pages
+            .iter()
+            .map(|&(first, last)| (first * PAGE, last * PAGE))
+            .collect();
+        let mut index = CoverageIndex::new(&ahead, &candidate_bytes);
         let mut ranges = ahead.to_vec();
 
-        for &(first, last) in &candidates {
+        for &(first, last) in &candidate_pages {
             assert_eq!(index.covers(first, last), naive(&ranges, first, last));
             if !naive(&ranges, first, last) {
                 index.insert(first, last);
