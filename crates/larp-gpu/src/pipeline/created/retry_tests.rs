@@ -45,9 +45,10 @@ fn check_containers(bytes: &[u8], expected: &[&Arc<Shader>]) -> u64 {
             .next()
             .expect("unexpected or duplicate shader record");
         assert_eq!(&hash.to_hex()[..16], shader.hash.as_str());
-        assert_eq!(body.len(), shader.container.len());
+        let source = shader.source_container().expect("source container retained until catalogued");
+        assert_eq!(body.len(), source.len());
         assert!(
-            body == &*shader.container,
+            body == source.as_ref(),
             "wrong bytes for shader {}",
             shader.hash
         );
@@ -80,10 +81,16 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
 
     note_shader(&noted, &first);
     note_shader(&noted, &second);
-    let through_first = 4 + first.container.len();
-    let fail_after = through_first + 4 + second.container.len() / 2;
+    let first_len = first.source_container().unwrap().len();
+    let second_len = second.source_container().unwrap().len();
+    let through_first = 4 + first_len;
+    let fail_after = through_first + 4 + second_len / 2;
     let failed = save_to(dir, &mut disk, &noted, |path, whole, shaders| {
         assert_eq!(whole, shaders_before.len() as u64);
+        let sources: Vec<_> = shaders
+            .iter()
+            .map(|shader| shader.source_container().expect("source retained during catalog write"))
+            .collect();
         let file = FailAfter {
             file: open_at(path, whole)?,
             remaining: fail_after,
@@ -93,7 +100,7 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
             &mut out,
             whole,
             SHADERS_TAG,
-            shaders.iter().map(|shader| &*shader.container),
+            sources.iter().map(|source| source.as_ref()),
         )?;
         out.flush()?;
         Ok(whole)
