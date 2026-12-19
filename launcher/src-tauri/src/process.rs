@@ -249,6 +249,8 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_PIPELINE_HOLD",
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_PRELOAD_THREADS",
+    "LARP_PRELOAD_CPU",
+    "LARP_COMPILER_GUARD",
     "LARP_PRELOAD_PROGRESS_FILE",
     "LARP_DATA_DIR",
     "LARP_DLSS_PATH",
@@ -633,6 +635,7 @@ fn read_preload_progress(path: &Path) -> Option<(Option<u64>, Option<u64>, Strin
         "compiling" => "Compiling and loading cached pipelines",
         "saving" => "Saving the graphics-driver pipeline cache",
         "completed" => "Offline pipeline preload completed",
+        "completed_partial" => "Offline pipeline preload completed with deferred or safety-excluded pipelines",
         "failed" => "Offline pipeline preload failed",
         _ => "Offline pipeline preload",
     };
@@ -642,9 +645,15 @@ fn read_preload_progress(path: &Path) -> Option<(Option<u64>, Option<u64>, Strin
         let created = number("created").unwrap_or(0);
         let loaded = number("loaded").unwrap_or(0);
         let cached = number("cached").unwrap_or(0);
+        let manifest_cached = number("manifest_cached").unwrap_or(0);
+        let deferred_ram = number("deferred_ram").unwrap_or(0);
+        let deferred_gpu = number("deferred_gpu").unwrap_or(0);
+        let skipped_policy = number("skipped_policy").unwrap_or(0);
         let failed = number("failed").unwrap_or(0);
+        let reused = loaded + cached + manifest_cached;
+        let deferred = deferred_ram + deferred_gpu;
         let percent = processed.min(total) as f64 * 100.0 / total as f64;
-        format!("{label}: {processed}/{total} ({percent:.1}%) · {rate}/s · ETA {eta}s · new {created}, reused {}, failed {failed}", loaded + cached)
+        format!("{label}: {processed}/{total} ({percent:.1}%) · {rate}/s · ETA {eta}s · new {created}, cached {reused}, deferred {deferred} (RAM {deferred_ram}, GPU {deferred_gpu}), safety-excluded {skipped_policy}, failed {failed}")
     } else {
         label.to_owned()
     };
