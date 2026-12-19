@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -67,6 +68,8 @@ pub(crate) struct Shader {
     /// Pixel programs keep them until their optional quad-mask variant has been made.
     container: Mutex<Option<Arc<[u8]>>>,
     container_len: usize,
+    /// The original container is present in created-shaders.bin (or no catalog is configured).
+    catalogued: AtomicBool,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -117,6 +120,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: Mutex::new(Some(Arc::from(bytes))),
                 container_len: bytes.len(),
+                catalogued: AtomicBool::new(false),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -143,6 +147,7 @@ pub(crate) fn shader_hashed_owned(stage: &'static str, bytes: Vec<u8>, full: bla
         cull,
         container: Mutex::new(Some(container)),
         container_len: len,
+        catalogued: AtomicBool::new(true),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
     });
@@ -178,19 +183,51 @@ impl Shader {
         self.container.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Drop source bytes after translation no longer needs them.
+    /// Drop source bytes after translation no longer needs them and the
+    /// offline catalog can still reproduce them on the next launch.
     fn release_source_container(&self) {
         let released = self.container.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(container) = released {
-            KEPT[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_sub(container.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[0].fetch_sub(1, Ordering::Relaxed);
+            KEPT[1].fetch_sub(container.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Called only after the catalog has durably saved (or confirmed) this
+    /// shader's original console bytes.
+    pub(crate) fn mark_catalogued(&self) {
+        self.catalogued.store(true, Ordering::Release);
+        self.release_if_safe();
+    }
+
+    /// Whether a translated shader has no remaining consumer of its source bytes.
+    fn source_no_longer_needed(&self) -> bool {
+        let Some(translated) = self.translated.get() else {
+            return false;
+        };
+        if self.stage != "pixel" {
+            return true;
+        }
+        match translated {
+            Some(shader) if !shader.replaced => self.quad.get().is_some(),
+            _ => true,
+        }
+    }
+
+    /// A container must remain available until it is safe for both rendering
+    /// and the next-run pipeline catalog.
+    fn release_if_safe(&self) {
+        let catalogued = crate::pipeline::blobs::dir().is_none()
+            || self.catalogued.load(Ordering::Acquire);
+        if catalogued && self.source_no_longer_needed() {
+            self.release_source_container();
         }
     }
 
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
-        timed(
+        let translated = timed(
             &self.translated,
             || {
                 let Some(container) = self.source_container() else {
@@ -307,21 +344,12 @@ impl Shader {
                         }
                     }
                 }
-                // Compute, vertex and mesh source containers have no later use once
-                // translation has been cached. Replaced or failed pixel shaders cannot
-                // produce a quad-mask variant either. Keep only the remaining pixel sources.
-                let release_source = self.stage != "pixel"
-                    || match &done {
-                        Ok(translated) => translated.replaced,
-                        Err(_) => true,
-                    };
                 drop(container);
-                if release_source {
-                    self.release_source_container();
-                }
                 done.ok()
             },
-        )
+        );
+        self.release_if_safe();
+        translated
     }
 
     /// A pixel program's quad mask variant, made on first use: its translation
@@ -379,10 +407,11 @@ impl Shader {
                     }
                 };
                 drop(container);
-                self.release_source_container();
                 result
             },
-        )
+        );
+        self.release_if_safe();
+        result
     }
 }
 
@@ -459,6 +488,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         cull: false,
         container: Mutex::new(None),
         container_len: 0,
+        catalogued: AtomicBool::new(true),
         translated,
         quad: OnceLock::new(),
     }))
@@ -1247,6 +1277,7 @@ mod source_container_tests {
             cull: false,
             container: Mutex::new(Some(Arc::clone(&bytes))),
             container_len: len,
+            catalogued: AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         };
