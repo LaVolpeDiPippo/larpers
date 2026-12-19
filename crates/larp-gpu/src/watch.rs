@@ -27,6 +27,91 @@ pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
 
+/// A sorted prefix-maximum index for intervals already asked ahead.
+/// It answers "does any single interval contain [first, last)?" without a
+/// linear scan. The intervals themselves remain untouched for diagnostics.
+#[derive(Default)]
+struct AheadIndex {
+    prefix_max_end: Vec<(usize, usize)>,
+}
+
+impl AheadIndex {
+    fn rebuild(&mut self, ranges: &[(usize, usize)]) {
+        self.prefix_max_end.clear();
+        let mut ordered = ranges.to_vec();
+        ordered.sort_unstable_by_key(|&(start, _)| start);
+        self.prefix_max_end.reserve(ordered.len());
+        let mut end = 0usize;
+        for (start, next_end) in ordered {
+            end = end.max(next_end);
+            self.prefix_max_end.push((start, end));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.prefix_max_end.clear();
+    }
+
+    fn covers(&self, first: usize, last: usize) -> bool {
+        let n = self.prefix_max_end.partition_point(|&(start, _)| start <= first);
+        n != 0 && self.prefix_max_end[n - 1].1 >= last
+    }
+}
+
+/// A submission-local dynamic coverage index. Candidate query starts are
+/// coordinate-compressed before the loop; a Fenwick max tree then supports
+/// in-order insertions and containment checks in O(log N), preserving the
+/// exact sequence of kernel askings.
+struct CoverageIndex {
+    starts: Vec<usize>,
+    max_end: Vec<usize>,
+}
+
+impl CoverageIndex {
+    fn new(ahead: &[(usize, usize)], ranges: &[(usize, usize)]) -> Self {
+        let mut starts = Vec::with_capacity(ahead.len() + ranges.len());
+        starts.extend(ahead.iter().map(|&(start, _)| start));
+        starts.extend(
+            ranges
+                .iter()
+                .filter(|&&(start, end)| start < end)
+                .map(|&(start, _)| start / PAGE),
+        );
+        starts.sort_unstable();
+        starts.dedup();
+
+        let mut index = Self {
+            max_end: vec![0; starts.len() + 1],
+            starts,
+        };
+        for &(start, end) in ahead {
+            index.insert(start, end);
+        }
+        index
+    }
+
+    fn insert(&mut self, start: usize, end: usize) {
+        let Ok(at) = self.starts.binary_search(&start) else {
+            return;
+        };
+        let mut i = at + 1;
+        while i < self.max_end.len() {
+            self.max_end[i] = self.max_end[i].max(end);
+            i += i & (!i + 1);
+        }
+    }
+
+    fn covers(&self, first: usize, last: usize) -> bool {
+        let mut i = self.starts.partition_point(|&start| start <= first);
+        let mut maximum = 0usize;
+        while i != 0 {
+            maximum = maximum.max(self.max_end[i]);
+            i &= i - 1;
+        }
+        maximum >= last
+    }
+}
+
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
@@ -38,6 +123,8 @@ struct Journal {
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
     ahead: Vec<(usize, usize)>,
+    /// Prefix-max index for the membership checks performed by refreshers.
+    ahead_index: AheadIndex,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -50,6 +137,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
+    ahead_index: AheadIndex { prefix_max_end: Vec::new() },
     ahead_asked: 0,
     kept: false,
 });
@@ -111,6 +199,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    j.ahead_index.clear();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -126,6 +215,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         ask_run(j, &pieces[i..k]);
         i = k;
     }
+    j.ahead_index.rebuild(&j.ahead);
     #[cfg(feature = "diagnostics")]
     calls::covering(&j.ahead, ranges);
 }
@@ -163,6 +253,7 @@ pub(crate) fn ask_ahead_done() {
     let mut j = journal_write();
     if !j.kept {
         j.ahead.clear();
+        j.ahead_index.clear();
     }
 }
 
@@ -199,6 +290,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (one run: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let mut coverage = CoverageIndex::new(&j.ahead, ranges);
     for &(start, end) in ranges {
         if start >= end {
             continue;
@@ -208,10 +300,12 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             crate::vmcalls::spared();
             continue;
         }
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !coverage.covers(first, last) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
+            coverage.insert(first, last);
         }
     }
+    j.ahead_index.rebuild(&j.ahead);
     j.kept = !j.ahead.is_empty();
     KEPT.store(j.kept, Ordering::Release);
     #[cfg(feature = "diagnostics")]
@@ -229,6 +323,7 @@ pub(crate) fn ask_once_end() {
         j.kept = false;
         KEPT.store(false, Ordering::Release);
         j.ahead.clear();
+        j.ahead_index.clear();
     }
 }
 
@@ -328,9 +423,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal_read();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    j.ahead_index
+        .covers(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -348,7 +442,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // refresh threads share the journal without serializing on a mutex.
     {
         let j = journal_read();
-        if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if j.ahead_index.covers(first, last) {
             return Some((
                 j.ahead_asked,
                 j.written
@@ -361,7 +455,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     let mut j = journal_write();
     let j = &mut *j;
     // Re-check after acquiring the write lock.
-    if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if j.ahead_index.covers(first, last) {
         return Some((
             j.ahead_asked,
             j.written
@@ -1858,5 +1952,63 @@ pub(crate) mod calls {
             total as f64 / frames,
             words.join("; "),
         );
+    }
+}
+
+#[cfg(test)]
+mod ahead_index_tests {
+    use super::{AheadIndex, CoverageIndex};
+
+    fn naive(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+        ranges.iter().any(|&(start, end)| start <= first && last <= end)
+    }
+
+    #[test]
+    fn ahead_index_matches_linear_containment_for_overlapping_ranges() {
+        let ranges = [
+            (100, 500),
+            (20, 200),
+            (100, 180),
+            (700, 900),
+            (850, 1200),
+            (1400, 1500),
+        ];
+        let mut index = AheadIndex::default();
+        index.rebuild(&ranges);
+        for first in (0..1600).step_by(13) {
+            for length in [1, 16, 64, 128, 300, 600] {
+                assert_eq!(
+                    index.covers(first, first + length),
+                    naive(&ranges, first, first + length),
+                    "range [{first}, {})",
+                    first + length
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_coverage_matches_linear_containment_after_each_insert() {
+        let ahead = [(100, 250), (600, 900), (1100, 1500)];
+        let candidates = [
+            (20, 80),
+            (200, 300),
+            (700, 760),
+            (1000, 1200),
+            (1600, 1700),
+            (40, 100),
+            (900, 1100),
+            (1300, 1550),
+        ];
+        let mut index = CoverageIndex::new(&ahead, &candidates);
+        let mut ranges = ahead.to_vec();
+
+        for &(first, last) in &candidates {
+            assert_eq!(index.covers(first, last), naive(&ranges, first, last));
+            if !naive(&ranges, first, last) {
+                index.insert(first, last);
+                ranges.push((first, last));
+            }
+        }
     }
 }
