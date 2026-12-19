@@ -2117,8 +2117,8 @@ fn end_hold() {
 /// apiece while the game itself continues allocating memory.
 const PHYS_PER_WORKER: u64 = 3 << 29;
 
-/// Fit the worker pool to currently free physical RAM. The minimum of two
-/// applies only to automatic sizing; an explicit request for one stays one.
+/// Fit the worker pool to currently free physical RAM. Keep at least one
+/// compiler moving, but never raise the requested counts to meet that floor.
 fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, usize) {
     let (steady, while_held) = counts;
     let Some(available) = available else {
@@ -2126,7 +2126,7 @@ fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, us
     };
     let cap = usize::try_from(available / PHYS_PER_WORKER)
         .unwrap_or(usize::MAX)
-        .max(2);
+        .max(1);
     (steady.min(cap), while_held.min(cap))
 }
 
@@ -3462,7 +3462,8 @@ mod available_ram_worker_tests {
         assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 8));
         assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (4, 4));
         assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (2, 2));
-        assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 2));
+        assert_eq!(fit_to_free_ram((8, 12), Some(GIB)), (1, 1));
+        assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 1));
     }
 
     #[test]
