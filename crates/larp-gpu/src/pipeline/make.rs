@@ -256,7 +256,7 @@ impl Pending {
             };
             if released {
                 super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
-                PRELOAD_SKIPPED_POLICY.fetch_add(1, Ordering::Relaxed);
+                PRELOAD_SKIPPED_MANIFEST.fetch_add(1, Ordering::Relaxed);
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -595,8 +595,9 @@ static PRELOAD: PreloadChecks = PreloadChecks::new();
 /// Pipelines intentionally deferred by the offline preload's memory reserves.
 static PRELOAD_DEFERRED_RAM: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_DEFERRED_GPU: AtomicU64 = AtomicU64::new(0);
-/// Pipelines intentionally excluded by an AMD workaround, prior-crash quarantine,
-/// or a verified cache manifest. These are not compilation failures.
+/// Warm pipelines already represented by a verified driver-cache manifest.
+static PRELOAD_SKIPPED_MANIFEST: AtomicU64 = AtomicU64::new(0);
+/// Pipelines intentionally excluded by an AMD workaround or prior-crash quarantine.
 static PRELOAD_SKIPPED_POLICY: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(drawn: bool) -> Result<(), PreloadStop> {
@@ -1524,6 +1525,7 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     PRELOAD_MISSING_SHADERS.store(0, Ordering::Relaxed);
     PRELOAD_DEFERRED_RAM.store(0, Ordering::Relaxed);
     PRELOAD_DEFERRED_GPU.store(0, Ordering::Relaxed);
+    PRELOAD_SKIPPED_MANIFEST.store(0, Ordering::Relaxed);
     PRELOAD_SKIPPED_POLICY.store(0, Ordering::Relaxed);
     write_offline_progress("preparing", 0, began);
     let list = super::created::list();
@@ -1646,7 +1648,15 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             "{not_written} pipeline blobs were still waiting to be written after {flush_limit:?}. Increase LARP_PRELOAD_FLUSH_S and run preload again."
         ));
     }
-    write_offline_progress("completed", total, compile_started);
+    let deferred = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed)
+        .saturating_add(PRELOAD_DEFERRED_GPU.load(Ordering::Relaxed));
+    let policy_excluded = PRELOAD_SKIPPED_POLICY.load(Ordering::Relaxed);
+    let final_phase = if deferred > 0 || policy_excluded > 0 {
+        "completed_partial"
+    } else {
+        "completed"
+    };
+    write_offline_progress(final_phase, total, compile_started);
     Ok(())
 }
 
@@ -1660,6 +1670,7 @@ fn preload_failed_count(
     cached: u64,
     deferred_ram: u64,
     deferred_gpu: u64,
+    manifest_cached: u64,
     skipped_policy: u64,
     missing_shaders: u64,
 ) -> u64 {
@@ -1670,6 +1681,7 @@ fn preload_failed_count(
                 .saturating_add(cached)
                 .saturating_add(deferred_ram)
                 .saturating_add(deferred_gpu)
+                .saturating_add(manifest_cached)
                 .saturating_add(skipped_policy),
         )
         .saturating_add(missing_shaders)
@@ -1684,9 +1696,11 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let missing_shaders = PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed);
     let deferred_ram = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed);
     let deferred_gpu = PRELOAD_DEFERRED_GPU.load(Ordering::Relaxed);
+    let manifest_cached = PRELOAD_SKIPPED_MANIFEST.load(Ordering::Relaxed);
     let skipped_policy = PRELOAD_SKIPPED_POLICY.load(Ordering::Relaxed);
     let failed = preload_failed_count(
-        processed, created, loaded, cached, deferred_ram, deferred_gpu, skipped_policy, missing_shaders,
+        processed, created, loaded, cached, deferred_ram, deferred_gpu,
+        manifest_cached, skipped_policy, missing_shaders,
     );
     let pending_writes = super::blobs::queued_writes();
     let elapsed = started.elapsed();
@@ -1713,6 +1727,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         skipped_with_cached_blob = cached,
         deferred_for_system_memory = deferred_ram,
         deferred_for_gpu_memory = deferred_gpu,
+        skipped_with_manifest_cache = manifest_cached,
         skipped_by_policy = skipped_policy,
         missing_shader_containers = missing_shaders,
         failed,
@@ -1728,7 +1743,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         let _ = std::fs::create_dir_all(parent);
     }
     let contents = format!(
-        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\ndeferred_ram={deferred_ram}\ndeferred_gpu={deferred_gpu}\nskipped_policy={skipped_policy}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
+        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\ndeferred_ram={deferred_ram}\ndeferred_gpu={deferred_gpu}\nmanifest_cached={manifest_cached}\nskipped_policy={skipped_policy}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
         elapsed.as_millis()
     );
     let temporary = path.with_extension("tmp");
@@ -2094,8 +2109,9 @@ fn end_hold() {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
-/// `low`, `medium`, `high`, `max` or a number.
+/// LARP_PRELOAD_THREADS (or legacy LARP_PRELOAD_CPU) requests one count
+/// for both pools (low, medium, high, max or a number). The request never
+/// bypasses installed/free-RAM or AMD compiler safety caps.
 /// Free physical RAM budgeted to each concurrent pipeline compile.
 /// Translation and the D3D12 driver compiler can use several hundred MiB
 /// apiece while the game itself continues allocating memory.
@@ -2216,22 +2232,8 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    // AMD's compiler can crash under broad parallel compile load. Keep the
-    // menu/preload burst at most eight, but leave more CPU headroom once the
-    // title is running: workers past the steady count leave when the menu
-    // hold ends. This is especially important on 6-core / 12-thread CPUs,
-    // where eight driver compiles can compete with the title when new
-    // pipelines arrive during gameplay. Explicit overrides still take effect.
-    if asked.is_none() && amd_host() {
-        workers = workers.min(amd_gameplay_worker_cap(logical));
-        while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD gameplay pool leaves CPU headroom; menu preload pool capped at 8 (amdxc64 compiler safety, larp #208; LARP_PRELOAD_THREADS wins)"
-        );
-    }
+    // AMD's compiler can crash under broad parallel compile load. The hard
+    // AMD and memory limits below apply to automatic and explicit requests.
     let before = (workers, while_held);
     let available = available_physical_ram();
     let amd = amd_host();
@@ -3379,9 +3381,11 @@ mod tests {
 
     #[test]
     fn preload_failure_count_excludes_expected_memory_deferrals_and_policy_skips() {
-        assert_eq!(preload_failed_count(60_619, 2_464, 2_686, 2_208, 53_259, 0, 2, 0), 0);
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 0), 5);
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 2), 7);
+        assert_eq!(preload_failed_count(60_619, 2_464, 2_686, 2_208, 53_259, 0, 0, 2, 0), 0);
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 0, 5, 0), 5);
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 0, 5, 2), 7);
+        // A verified manifest hit is accounted as cached, not as a failure.
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 5, 0), 0);
     }
 
     #[test]
