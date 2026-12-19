@@ -1276,7 +1276,7 @@ mod source_container_tests {
             cull: false,
             container: Mutex::new(Some(Arc::clone(&bytes))),
             container_len: len,
-            catalogued: AtomicBool::new(false),
+            catalogued: std::sync::atomic::AtomicBool::new(false),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         };
