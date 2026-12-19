@@ -291,15 +291,20 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_pool_for_budget(f.budget))),
     })
 }
 
-/// The budget under which the alias pool's host copies share memory
-/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
-/// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
-/// size: a card of 10 GB has about 9.)
-const SHARE_UNDER: u64 = 10 << 30;
+/// The card-memory budget below which the alias pool's host copies share
+/// the title's overlapping physical pages (`crate::poolheap`). The 17 GiB
+/// threshold includes discrete GPUs with 16 GiB of VRAM, whose WDDM budget
+/// is smaller than the physical capacity. Sharing only changes memory use;
+/// it does not change resource contents, queue order or GPU residency.
+const ALIAS_SHARE_UNDER: u64 = 17 << 30;
+
+fn share_pool_for_budget(budget: u64) -> bool {
+    budget < ALIAS_SHARE_UNDER
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -376,6 +381,22 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+
+#[cfg(test)]
+mod alias_share_tests {
+    use super::{ALIAS_SHARE_UNDER, share_pool_for_budget};
+
+    #[test]
+    fn sixteen_gib_cards_share_the_alias_pool_but_seventeen_gib_cards_do_not() {
+        const GIB: u64 = 1 << 30;
+        assert!(share_pool_for_budget(10 * GIB));
+        assert!(share_pool_for_budget(15 * GIB));
+        assert!(share_pool_for_budget(16 * GIB));
+        assert!(share_pool_for_budget(ALIAS_SHARE_UNDER - 1));
+        assert!(!share_pool_for_budget(ALIAS_SHARE_UNDER));
+        assert!(!share_pool_for_budget(ALIAS_SHARE_UNDER + 1));
+    }
+}
 
 #[cfg(test)]
 mod growth_accounting_tests {
