@@ -697,7 +697,7 @@ $timer.Add_Tick({
                 }
             }
             if ($finalPhase -eq 'completed_partial') {
-                $status.Text='Preload parzialmente completato: alcune pipeline saranno compilate su richiesta o escluse per sicurezza.'
+                $status.Text='Preload parziale: alcune pipeline sono state rinviate, escluse o non compilate. Controlla il riepilogo.'
             } else {
                 $status.Text='Preload offline completato. Ora puoi avviare LARP.'
             }
