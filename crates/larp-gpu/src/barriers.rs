@@ -81,8 +81,9 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList,
+    ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -974,31 +975,85 @@ impl Wait {
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
-    {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
-        if wait == Wait::Dump {
-            // (Not the dump's draw's number for what follows.)
-            crate::capture::keep_last_op(|| list.note_op(line));
-        } else {
-            list.note_op(line);
-        }
-        recorded(list, wait.site());
-    }
+    note_wait(list, wait, "global");
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// The same copy ordering as [`wait`], scoped to the named buffer ranges.
+/// Use only when every access ordered by the wait is known to be to these
+/// buffers; mixed texture/buffer copies keep the global wait.
+pub(crate) fn wait_buffers(
+    list: &HostList,
+    wait: Wait,
+    buffers: &[(&ID3D12Resource, u64, u64)],
+) {
+    let global = wait.global();
+    let records: Vec<BufferRecord> = buffers
+        .iter()
+        .filter(|(_, _, size)| *size > 0)
+        .map(|(resource, offset, size)| BufferRecord {
+            sync: global.sync,
+            access: global.access,
+            resource: resource.as_raw() as usize,
+            offset: *offset,
+            size: *size,
+        })
+        .collect();
+    if records.is_empty() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    note_wait(list, wait, "buffer ranges");
+    #[cfg(feature = "diagnostics")]
+    crate::passes::by(wait.site());
+    record_all(&list.list7, &[], &records, &[]);
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_wait(list: &HostList, wait: Wait, scope: &'static str) {
+    let line = || format!("wait (ours, {}): {scope} {}", wait.name(), wait.global().text());
+    if wait == Wait::Dump {
+        // (Not the dump's draw's number for what follows.)
+        crate::capture::keep_last_op(|| list.note_op(line));
+    } else {
+        list.note_op(line);
+    }
+    recorded(list, wait.site());
+}
+
+/// One `Barrier` call of the global, buffer and texture barriers
+/// (not all empty), with one group for each kind.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    record_all(list7, globals, &[], textures);
+}
+
+fn record_all(
+    list7: &ID3D12GraphicsCommandList7,
+    globals: &[Global],
+    buffers: &[BufferRecord],
+    textures: &[Texture],
+) {
+    let mut groups = [
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+        D3D12_BARRIER_GROUP::default(),
+    ];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
         };
         count += 1;
     }
@@ -1010,9 +1065,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
+    // SAFETY: an open list; the three record types match D3D12's barrier
+    // layouts, records outlive the call, and the textures they borrow are
+    // held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
