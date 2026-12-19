@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ported from VGLALALA/vodka-rdna v1.4.1 (LARP_FG_PAUSE_SPEED).
-//! Frame generation paused while the camera moves fast (a driven vehicle):
-//! there the shadow and lower edge of what the camera follows stay put on
-//! the screen over ground that streams past, the motion vectors carry the
-//! ground's motion under them, and FSR's generated pictures draw them out
-//! behind it. While the camera's speed in the world is over
-//! `LARP_FG_PAUSE_SPEED` units a second (the title's units, metres: 10 by
-//! default, `0` or `off`: never), the title's own frames are shown as they
-//! are; generation comes back once the speed has stayed under 70% of that
-//! for [`HOLD`] frames, so it does not flap at the threshold.
+//! Optional frame-generation pause while the camera moves fast (for example,
+//! in a driven vehicle): fast ground motion can make FSR's generated pictures
+//! trail stationary vehicle details. The pause is disabled by default so FSR
+//! generation remains active while driving. Set `LARP_FG_PAUSE_SPEED` to a
+//! positive speed in metres per second to opt in; `on` retains the former
+//! 10 m/s threshold. Once paused, generation resumes after speed stays below
+//! 70% of the threshold for [`HOLD`] frames, avoiding threshold flapping.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The default threshold, units (metres) a second: about 36 km/h, over a
-/// run on foot, under a vehicle at speed.
-const DEFAULT_THRESHOLD: f32 = 10.0;
+/// The legacy threshold used by the explicit `LARP_FG_PAUSE_SPEED=on`
+/// setting: 10 metres a second, about 36 km/h.
+const ON_THRESHOLD: f32 = 10.0;
 /// Generation resumes under this share of the threshold.
 const RESUME_SHARE: f32 = 0.7;
 /// Frames under the resume speed before generation resumes.
@@ -38,10 +36,9 @@ pub(crate) fn threshold() -> Option<f32> {
             Some(t) => tracing::info!(
                 threshold = t,
                 resume = t * RESUME_SHARE,
-                "frame generation: paused while the camera moves faster than this (units a second, \
-                 LARP_FG_PAUSE_SPEED; 0 turns it off)"
+                "frame generation: optional camera-speed pause enabled (units a second; LARP_FG_PAUSE_SPEED)"
             ),
-            None => tracing::info!("frame generation: never paused for the camera's speed (LARP_FG_PAUSE_SPEED=0)"),
+            None => tracing::info!("frame generation: camera-speed pause off (default; set LARP_FG_PAUSE_SPEED to enable it)"),
         }
         t
     })
@@ -50,14 +47,14 @@ pub(crate) fn threshold() -> Option<f32> {
 fn parse(asked: &str) -> Option<f32> {
     let asked = asked.trim().to_ascii_lowercase();
     match asked.as_str() {
-        "" | "default" | "on" => Some(DEFAULT_THRESHOLD),
-        "0" | "off" | "false" | "no" => None,
+        "" | "default" | "0" | "off" | "false" | "no" => None,
+        "on" => Some(ON_THRESHOLD),
         n => match n.parse::<f32>() {
             Ok(v) if v.is_finite() && v > 0.0 => Some(v),
             Ok(_) => None,
             Err(_) => {
-                tracing::warn!(asked = n, default = DEFAULT_THRESHOLD, "frame generation: LARP_FG_PAUSE_SPEED is no number; the default is taken");
-                Some(DEFAULT_THRESHOLD)
+                tracing::warn!(asked = n, fallback = ON_THRESHOLD, "frame generation: LARP_FG_PAUSE_SPEED is no number; the legacy 10 m/s threshold is used");
+                Some(ON_THRESHOLD)
             }
         },
     }
@@ -171,9 +168,11 @@ mod tests {
 
     #[test]
     fn the_switch() {
-        assert_eq!(parse(""), Some(DEFAULT_THRESHOLD));
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("default"), None);
         assert_eq!(parse("0"), None);
         assert_eq!(parse("off"), None);
+        assert_eq!(parse("on"), Some(ON_THRESHOLD));
         assert_eq!(parse("15"), Some(15.0));
         assert_eq!(parse("-3"), None);
     }
