@@ -1648,10 +1648,26 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             "{not_written} pipeline blobs were still waiting to be written after {flush_limit:?}. Increase LARP_PRELOAD_FLUSH_S and run preload again."
         ));
     }
-    let deferred = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed)
-        .saturating_add(PRELOAD_DEFERRED_GPU.load(Ordering::Relaxed));
+    let deferred_ram = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed);
+    let deferred_gpu = PRELOAD_DEFERRED_GPU.load(Ordering::Relaxed);
+    let deferred = deferred_ram.saturating_add(deferred_gpu);
+    let manifest_cached = PRELOAD_SKIPPED_MANIFEST.load(Ordering::Relaxed);
     let policy_excluded = PRELOAD_SKIPPED_POLICY.load(Ordering::Relaxed);
-    let final_phase = if deferred > 0 || policy_excluded > 0 {
+    let created = super::blobs::MADE.load(Ordering::Relaxed);
+    let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+    let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let true_failures = preload_failed_count(
+        FINISHED.load(Ordering::Relaxed),
+        created,
+        loaded,
+        cached,
+        deferred_ram,
+        deferred_gpu,
+        manifest_cached,
+        policy_excluded,
+        PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed),
+    );
+    let final_phase = if deferred > 0 || policy_excluded > 0 || true_failures > 0 {
         "completed_partial"
     } else {
         "completed"
