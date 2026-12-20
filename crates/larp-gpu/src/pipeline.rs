@@ -1180,6 +1180,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     blobs::end();
+    crate::shader_cache::flush();
     blobs::save_created();
 }
 
