@@ -15044,15 +15044,13 @@ impl<'a> Lower<'a> {
     /// before the barrier while the remaining lanes wait there.
     fn fold_limits(&mut self) {
         let (p, st) = (self.x.p, self.x.st);
-        let has_barrier = || {
-            !self.s.pixel
-                && p.blocks
-                    .iter()
-                    .any(|block| block.insts.iter().any(|instruction| instruction.name() == "s_barrier"))
-        };
+        let has_barrier = !self.s.pixel
+            && p.blocks
+                .iter()
+                .any(|block| block.insts.iter().any(|instruction| instruction.name() == "s_barrier"));
         match super::loop_fold() {
             super::LoopFold::Off => return,
-            super::LoopFold::Barriers if !has_barrier() => return,
+            super::LoopFold::Barriers if !has_barrier => return,
             _ => {}
         }
 
