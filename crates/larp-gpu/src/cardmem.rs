@@ -359,7 +359,7 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| alias_share_for_budget(f.budget))),
     })
 }
 
@@ -368,6 +368,15 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// Alias-pool copies can share on cards up to 16 GiB. Keep this separate
+/// from SHARE_UNDER: that smaller threshold still controls tight-budget
+/// allocator choices elsewhere.
+const ALIAS_SHARE_UNDER: u64 = 17 << 30;
+
+fn alias_share_for_budget(budget: u64) -> bool {
+    budget < ALIAS_SHARE_UNDER
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -451,6 +460,15 @@ mod growth_accounting_tests {
 
     fn figures(budget: u64, used: u64) -> Figures {
         Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn alias_pool_sharing_includes_16_gib_cards_without_changing_tight_budget_threshold() {
+        assert!(alias_share_for_budget(10 << 30));
+        assert!(alias_share_for_budget(15 << 30));
+        assert!(alias_share_for_budget(16 << 30));
+        assert!(!alias_share_for_budget(17 << 30));
+        assert_eq!(SHARE_UNDER, 10 << 30);
     }
 
     #[test]
