@@ -267,10 +267,10 @@ fn placement_limit(figures: Figures) -> u64 {
     figures.budget / 10 * 8
 }
 
-/// Admission limit for a CPU-mapped, GPU-local window. When the DXGI
-/// non-local budget is under pressure, allow these no-staging copies to use
-/// up to 90% of the local budget, never below the existing conservative
-/// limit. Ordinary mirrors retain their system-memory staging copy.
+/// Admission limit for a CPU-mapped, GPU-local window. When physical RAM
+/// or the DXGI non-local budget is under pressure, allow these no-staging
+/// copies to use up to 90% of the local budget, never below the existing
+/// conservative limit. Ordinary mirrors retain their system-memory staging copy.
 fn mapped_placement_limit(figures: Figures, shared_pressure: bool) -> u64 {
     let normal = placement_limit(figures);
     if shared_pressure {
@@ -332,7 +332,7 @@ pub(crate) fn reserve_mapped(bytes: u64) -> Option<Placement> {
         return Some(Placement { bytes: 0, generation: look.generation, committed: false });
     };
     let generation = look.generation;
-    let limit = mapped_placement_limit(figures, crate::host::shared_memory_pressure());
+    let limit = mapped_placement_limit(figures, crate::host::host_memory_pressure());
     let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
     if used > u128::from(limit) {
         return None;
