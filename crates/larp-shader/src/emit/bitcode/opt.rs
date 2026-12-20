@@ -639,8 +639,8 @@ impl Module {
         let [_, handle, address, _, _, align] = args.as_slice() else {
             return None;
         };
-        let (32, offset) = self.int_k(*address)?;
-        if offset % 4 != 0 {
+        let (bits, offset) = self.int_k(*address)?;
+        if bits != 32 || offset % 4 != 0 {
             return None;
         }
         Some(RawRead {
