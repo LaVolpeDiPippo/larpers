@@ -416,12 +416,15 @@ pub struct NativeSummary {
 
 /// Decodes native programs once, translates the relevant stage, and returns
 /// metadata that the pipeline layer would otherwise decode again.
-pub fn translate_with_summary(container: &[u8]) -> Result<(HostShader, NativeSummary), ShaderError> {
+fn translate_inner(
+    container: &[u8],
+    with_summary: bool,
+) -> Result<(HostShader, Option<NativeSummary>), ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let programs = native_programs_for(&c)?;
     let native = translated_program(&programs)?;
-    let summary = summarize_native(&programs);
+    let summary = with_summary.then(|| summarize_native(&programs));
     let p = crate::spill::build(native)?;
     let shader = if let Some(q) = sites::substituted(&c, native, &p) {
         match translate_built(&c, native, &q) {
@@ -437,9 +440,15 @@ pub fn translate_with_summary(container: &[u8]) -> Result<(HostShader, NativeSum
     Ok((shader, summary))
 }
 
-/// The original translation API, for callers that do not need native metadata.
+/// Translates a console program and returns native metadata for pipeline creation.
+pub fn translate_with_summary(container: &[u8]) -> Result<(HostShader, NativeSummary), ShaderError> {
+    let (shader, summary) = translate_inner(container, true)?;
+    Ok((shader, summary.expect("requested native summary")))
+}
+
+/// The original translation API, without the additional native metadata scan.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    translate_with_summary(container).map(|(shader, _)| shader)
+    translate_inner(container, false).map(|(shader, _)| shader)
 }
 
 /// Translates the quad-mask pixel variant and returns its native metadata too.
@@ -451,7 +460,7 @@ pub fn translate_quad_masked_with_summary(
 
 /// The quad-mask variant of a pixel program's translation.
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
-    translate_quad_masked_with_summary(container).map(|(shader, _)| shader)
+    lower::with_quad_mask(|| translate(container))
 }
 
 fn native_write_traits(program: &NativeProgram) -> (bool, bool, bool) {
@@ -722,10 +731,11 @@ pub fn no_live_quads_key() -> Option<String> {
 /// `LARP_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
+    let programs = native_programs_for(&c)?;
+    let native = translated_program(&programs)?;
+    let p = crate::spill::build(native)?;
     FELL_BACK.with(|f| f.set(None));
-    structure::without_live_quads(|| translate_structured(&c, &native, &p))
+    structure::without_live_quads(|| translate_structured(&c, native, &p))
 }
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
@@ -777,11 +787,12 @@ pub fn live_quads_lowered() -> [u32; 2] {
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
 pub fn live_quad_kills(container: &[u8]) -> usize {
     let Ok(c) = Container::parse(container) else { return 0 };
-    let Ok(native) = translated_program(&c) else { return 0 };
+    let Ok(programs) = native_programs_for(&c) else { return 0 };
+    let Ok(native) = translated_program(&programs) else { return 0 };
     if native.stage != HwStage::Ps {
         return 0;
     }
-    let Ok(p) = crate::spill::build(&native) else { return 0 };
+    let Ok(p) = crate::spill::build(native) else { return 0 };
     let sources = structure::live_quad_sources(&p);
     let read: std::collections::HashSet<_> = p
         .blocks
@@ -803,8 +814,9 @@ pub fn live_quad_kills(container: &[u8]) -> usize {
 /// compute wave of 64] ([`lower::lane_reads`]). Zeros for a program that does not build.
 pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     let Ok(c) = Container::parse(container) else { return [0; 3] };
-    let Ok(native) = translated_program(&c) else { return [0; 3] };
-    let Ok(p) = crate::spill::build(&native) else { return [0; 3] };
+    let Ok(programs) = native_programs_for(&c) else { return [0; 3] };
+    let Ok(native) = translated_program(&programs) else { return [0; 3] };
+    let Ok(p) = crate::spill::build(native) else { return [0; 3] };
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
