@@ -217,9 +217,9 @@ fn store() -> Option<&'static Store> {
 }
 
 /// Starts the pack migration and durability workers once the scoped store exists.
-fn start_pack_workers(store: &'static Store) {
+fn start_pack_workers(initial: &'static Store) {
     static STARTED: OnceLock<()> = OnceLock::new();
-    let Some(pack) = &store.pack else { return };
+    let Some(pack) = &initial.pack else { return };
     if !pack.writable() {
         return;
     }
