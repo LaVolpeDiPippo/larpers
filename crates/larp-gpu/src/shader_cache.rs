@@ -630,7 +630,9 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
     let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+    let lookup = |cache: &Cache,
+                  container: &[u8],
+                  translate: fn(&[u8]) -> Result<(HostShader, NativeSummary), String>| {
         let build = build();
         cached(
             cache,
@@ -642,12 +644,15 @@ fn page_boundary_shader_cache_replays_dispatch() {
             container,
             translate,
         )
+        .map(|(shader, _)| shader)
         .expect("load shader translation")
     };
 
     let before = counts();
     page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+        lookup(&cache, container, |bytes| {
+            emit::translate_with_summary(bytes).map_err(|e| e.to_string())
+        })
     });
     assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
 
@@ -661,6 +666,51 @@ fn page_boundary_shader_cache_replays_dispatch() {
 #[cfg(test)]
 mod cache_key_tests {
     use super::*;
+
+    #[test]
+    fn native_summary_round_trips_with_shader_payload_and_rejects_bad_tails() {
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let summary = NativeSummary {
+            used: vec![larp_shader::native::UsedResource {
+                kind: ResourceType::Other(17),
+                root: RootType::Other(9),
+                table_offset_dwords: 12,
+                lower_bound: 3,
+                stride: 24,
+                dwords: 8,
+                user_data: 4,
+                slot: 2,
+            }],
+            stores: true,
+            stores_by_address: false,
+            stores_images: true,
+            threads: Some([8, 4, 1]),
+            builder: true,
+        };
+        let encoded = encode(&shader, &summary);
+        assert_eq!(decode(&encoded), Some((shader, summary)));
+        let mut truncated = encoded.clone();
+        truncated.pop();
+        assert!(decode(&truncated).is_none());
+        let mut trailing = encoded;
+        trailing.push(0);
+        assert!(decode(&trailing).is_none());
+    }
 
     #[test]
     fn prefix_preserves_the_legacy_shader_cache_key_bytes() {
