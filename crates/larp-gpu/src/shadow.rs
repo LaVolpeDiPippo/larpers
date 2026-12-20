@@ -2089,15 +2089,23 @@ impl Shadow {
         let (buffer, slab) = match alias {
             Some(buffer) => (buffer, None),
             None => {
-                let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
-                    host()?
-                        .owned_title_buffer(size, Some((&heap, offset)))
-                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
-                        .map(|buffer| (buffer, placed))
+                let packed = crate::copyheaps::buffer(size, |heap, offset| {
+                    host()?.owned_title_buffer(size, Some((heap, offset)))
                 });
-                match placed {
-                    Some((buffer, placed)) => (buffer, Some(placed)),
-                    None => (host()?.owned_title_buffer(size, None)?, None),
+                match packed {
+                    Some(buffer) => (buffer, None),
+                    None => {
+                        let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                            host()?
+                                .owned_title_buffer(size, Some((&heap, offset)))
+                                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+                                .map(|buffer| (buffer, placed))
+                        });
+                        match placed {
+                            Some((buffer, placed)) => (buffer, Some(placed)),
+                            None => (host()?.owned_title_buffer(size, None)?, None),
+                        }
+                    }
                 }
             }
         };
@@ -2268,15 +2276,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
-            host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))
-                .map(|buffer| (buffer, placed))
+        let packed = crate::copyheaps::buffer(size, |heap, offset| {
+            host()?.owned_title_buffer(size, Some((heap, offset)))
         });
-        let (buffer, slab) = match placed {
-            Some((buffer, placed)) => (buffer, Some(placed)),
-            None => (host()?.owned_title_buffer(size, None)?, None),
+        let (buffer, slab) = match packed {
+            Some(buffer) => (buffer, None),
+            None => {
+                let placed = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                    host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+                        .map(|buffer| (buffer, placed))
+                });
+                match placed {
+                    Some((buffer, placed)) => (buffer, Some(placed)),
+                    None => (host()?.owned_title_buffer(size, None)?, None),
+                }
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
