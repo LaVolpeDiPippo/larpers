@@ -892,9 +892,6 @@ pub struct HeapEvents {
     pub transient: TransientPages,
     pub materials: MaterialInstances,
     pub record_pool: RecordPool,
-    /// An already-reserved region following the frame heaps that can hold
-    /// a larger record pool without committing additional memory.
-    pub record_room: Option<RecordRoom>,
     /// Offset in the drawpacket item of the 92-byte record's address, and
     /// the record's size.
     pub draw_record_at: usize,
@@ -1285,6 +1282,9 @@ pub struct Hooks {
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
+    /// Verified unused reserved memory following the frame heaps that can
+    /// safely extend the title's draw-record pool for a known executable.
+    pub record_room: Option<RecordRoom>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
