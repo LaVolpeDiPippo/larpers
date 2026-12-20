@@ -247,9 +247,9 @@ fn second() {
         return;
     }
 
-    let shared_pressure = crate::host::host().and_then(|host| host.video_memory())
-        .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
-    let pressure = shared_pressure || !crate::host::host_ram_ok();
+    // The host's once-per-second memory controller already combines the
+    // physical-RAM floor with the DXGI non-local budget and applies hysteresis.
+    let pressure = crate::host::host_memory_pressure() || !crate::host::host_ram_ok();
     PRESSURE.store(pressure, std::sync::atomic::Ordering::Relaxed);
     let fixed_tile_pressure = pressure
         || crate::cardmem::figures().is_some_and(|figures| figures.used >= figures.target());
