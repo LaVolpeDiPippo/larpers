@@ -17,13 +17,16 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::pack::Found;
+use larp_pipeline::{Cache, CacheKey, Converter, Pack};
 use larp_shader::emit::{HostShader, NativeSummary, StaticSampler, UserData};
 use larp_shader::native::ResourceType;
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// Compact cache-v06 store; loose files remain readable during background import.
+static PACK: OnceLock<Pack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -50,11 +53,91 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
     larp_shader::emit::set_learned_no_live_quads(learned);
     let _ = LEARNED_PATH.set(learned_path);
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
-        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+        Err(e) => {
+            tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh");
+            return;
+        }
+    }
+    if !crate::perf_flags::cache_pack() {
+        return;
+    }
+    match Pack::open(&dir, "shaders") {
+        Ok(pack) => {
+            tracing::info!(
+                entries = pack.len(),
+                writable = pack.writable(),
+                dead_mb = pack.dead_bytes() >> 20,
+                "shader cache: cache-v06 pack opened (read-only while another process writes it; LARP_CACHE_PACK=0 keeps loose files)"
+            );
+            let writable = pack.writable();
+            let import = writable && !pack.imported();
+            if PACK.set(pack).is_ok() && writable {
+                // Appends do not fsync on title threads. A worker makes them durable.
+                let flusher = std::thread::Builder::new()
+                    .name("larp-shader-flush".into())
+                    .spawn(|| {
+                        let Some(pack) = PACK.get() else { return };
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            if pack.flush_due() {
+                                flush();
+                            }
+                        }
+                    });
+                if let Err(e) = flusher {
+                    tracing::warn!(error = %e, "shader cache: flush worker did not start; entries are flushed at shutdown");
+                }
+            }
+            if import {
+                let spawned = std::thread::Builder::new()
+                    .name("larp-shader-import".into())
+                    .spawn(move || {
+                        let Some(pack) = PACK.get() else { return };
+                        let began = std::time::Instant::now();
+                        match pack.import_loose(&dir, loose_key, |bytes| decode(bytes).is_some().then_some(bytes)) {
+                            Ok(r) => tracing::info!(
+                                taken = r.taken,
+                                mb = r.bytes >> 20,
+                                present = r.present,
+                                left_out = r.left_out,
+                                ms = began.elapsed().as_millis() as u64,
+                                "shader cache: loose translations imported into cache-v06"
+                            ),
+                            Err(e) => tracing::warn!(error = %e, "shader cache: loose translation import failed; entries remain readable on demand"),
+                        }
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "shader cache: import worker did not start; loose entries are read on demand");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "shader cache: pack unavailable; keeping loose files"),
+    }
+}
+
+/// A loose cache key, stored as <2 hex digits>/<62 hex digits>.
+fn loose_key(prefix: &str, rest: &str) -> Option<larp_pipeline::pack::Key> {
+    let hex = [prefix.as_bytes(), rest.as_bytes()].concat();
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (byte, pair) in key.iter_mut().zip(hex.chunks_exact(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Flushes translated shaders appended since the previous durable index.
+pub fn flush() {
+    if let Some(pack) = PACK.get()
+        && let Err(e) = pack.flush()
+    {
+        tracing::warn!(error = %e, "shader cache: pending translations were not made durable");
     }
 }
 
@@ -292,6 +375,9 @@ fn cached(
         translate,
         ran: AtomicBool::new(false),
     };
+    if let Some(pack) = PACK.get() {
+        return cached_in_pack(pack, cache, &converter, &prefix, container);
+    }
     for _ in 0..2 {
         let path = cache
             .get_or_convert_with_prefix(&converter, &prefix, container)
@@ -315,6 +401,61 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Compact cache-v06 lookup. On a miss, an earlier loose entry is still
+/// accepted until the asynchronous import has marked the pack complete.
+fn cached_in_pack<F: Fn(&[u8]) -> Result<(HostShader, NativeSummary), String> + Send + Sync>(
+    pack: &Pack,
+    loose: &Cache,
+    converter: &Translate<F>,
+    prefix: &[u8],
+    container: &[u8],
+) -> Result<(HostShader, NativeSummary), String> {
+    let key = CacheKey::with_prefix(converter, prefix, container);
+    let raw = *key.as_bytes();
+    match {
+        let _zone = larp_tracy::zone!("shader cache: pack read");
+        pack.get(&raw)
+    } {
+        Found::Entry(bytes) => {
+            if let Some(shader) = decode(&bytes) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+            tracing::debug!("shader cache: invalid packed translation; rebuilding it");
+            let _ = pack.remove(&raw);
+        }
+        Found::Damaged => {
+            tracing::debug!("shader cache: damaged packed translation; rebuilding it");
+            let _ = pack.remove(&raw);
+        }
+        Found::Absent => {}
+    }
+    // A previous build kept one file per shader. Read it until the import
+    // worker completes, then pack it on demand so the first run stays warm.
+    if !pack.imported()
+        && let Some((bytes, shader)) = std::fs::read(loose.path_for(&key))
+            .ok()
+            .and_then(|bytes| decode(&bytes).map(|shader| (bytes, shader)))
+    {
+        let _ = pack.put(&raw, &bytes);
+        HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(shader);
+    }
+    let (shader, summary) = (converter.translate)(container)?;
+    let bytes = {
+        let _zone = larp_tracy::zone!("shader cache: encode");
+        encode(&shader, &summary)
+    };
+    if let Err(e) = pack.put(&raw, &bytes) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(error = %e, "shader cache: a translation was not kept in the pack (warning shown once)");
+        }
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok((shader, summary))
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
