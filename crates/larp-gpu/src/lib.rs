@@ -113,6 +113,7 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod ownedslab;
+mod copyheaps;
 mod shadow;
 mod safecopy;
 mod staging;
