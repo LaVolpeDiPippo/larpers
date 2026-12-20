@@ -505,12 +505,12 @@ impl Pool {
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static POOL_ALLOWED: AtomicBool = AtomicBool::new(true);
 
-/// Called by the host's once-per-second sweep. Blocks still in use are never reclaimed.
-pub(crate) fn sweep_host_memory(ram_ok: bool) {
-    let was_allowed = POOL_ALLOWED.swap(ram_ok, Relaxed);
-    if ram_ok {
+/// Called by the host's once-per-second memory sweep. Blocks still in use are never reclaimed.
+pub(crate) fn sweep_host_memory(memory_ok: bool) {
+    let was_allowed = POOL_ALLOWED.swap(memory_ok, Relaxed);
+    if memory_ok {
         if !was_allowed {
-            tracing::info!("mip read-buffer pool: RAM recovered; bounded reuse resumed");
+            tracing::info!("mip read-buffer pool: host memory headroom recovered; bounded reuse resumed");
         }
         return;
     }
@@ -518,7 +518,7 @@ pub(crate) fn sweep_host_memory(ram_ok: bool) {
     if released > 0 {
         tracing::warn!(
             released_mb = released >> 20,
-            "mip read-buffer pool: returned idle buffers to the system under host RAM pressure"
+            "mip read-buffer pool: returned idle buffers to the system under host memory pressure"
         );
     }
 }
