@@ -537,43 +537,6 @@ fn native_half(
     Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
 }
 
-/// Conservative write classification for a replacement shader's original console program.
-fn write_traits(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
-    use larp_shader::gfx10::{Encoding, decode};
-
-    let Ok(code) = decode(&program.code) else {
-        return (true, true, true);
-    };
-    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
-    for instruction in &code {
-        let name = instruction.name();
-        match instruction.encoding {
-            Encoding::Mubuf | Encoding::Mtbuf => {
-                stores |= name.is_none_or(|n| {
-                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                });
-            }
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                let writes = name.is_none_or(|n| {
-                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                });
-                stores |= writes;
-                stores_by_address |= writes;
-            }
-            Encoding::Sop1 => {
-                let unknown_flow = name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
-                stores |= unknown_flow;
-                stores_by_address |= unknown_flow;
-            }
-            Encoding::Mimg => {
-                stores_images |= name.is_none_or(|n| n.contains("store") || n.contains("atomic"));
-            }
-            _ => {}
-        }
-    }
-    (stores, stores_by_address, stores_images)
-}
-
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
