@@ -18,6 +18,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod preload;
+mod record_room;
 mod run;
 mod shader;
 mod subrender;
