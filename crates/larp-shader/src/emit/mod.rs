@@ -119,7 +119,7 @@ pub mod validator;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
-use crate::native::{HwStage, NativeProgram, RootType};
+use crate::native::{HwStage, NativeProgram, RootType, UsedResource};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
@@ -402,34 +402,125 @@ pub struct UserData {
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
-pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+/// Metadata decoded alongside a translation. Keeping this beside the cached
+/// host DXIL avoids decoding the console's native program again on a cache hit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeSummary {
+    pub used: Vec<UsedResource>,
+    pub stores: bool,
+    pub stores_by_address: bool,
+    pub stores_images: bool,
+    pub threads: Option<[u32; 3]>,
+    pub builder: bool,
+}
+
+/// Decodes native programs once, translates the relevant stage, and returns
+/// metadata that the pipeline layer would otherwise decode again.
+pub fn translate_with_summary(container: &[u8]) -> Result<(HostShader, NativeSummary), ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
-    let p = crate::spill::build(&native)?;
-    // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-    // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
-            Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+    let programs = native_programs_for(&c)?;
+    let native = translated_program(&programs)?;
+    let summary = summarize_native(&programs);
+    let p = crate::spill::build(native)?;
+    let shader = if let Some(q) = sites::substituted(&c, native, &p) {
+        match translate_built(&c, native, &q) {
+            Ok(shader) => shader,
+            Err(e) => {
+                sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}"));
+                translate_built(&c, native, &p)?
+            }
+        }
+    } else {
+        translate_built(&c, native, &p)?
+    };
+    Ok((shader, summary))
+}
+
+/// The original translation API, for callers that do not need native metadata.
+pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_summary(container).map(|(shader, _)| shader)
+}
+
+/// Translates the quad-mask pixel variant and returns its native metadata too.
+pub fn translate_quad_masked_with_summary(
+    container: &[u8],
+) -> Result<(HostShader, NativeSummary), ShaderError> {
+    lower::with_quad_mask(|| translate_with_summary(container))
+}
+
+/// The quad-mask variant of a pixel program's translation.
+pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_quad_masked_with_summary(container).map(|(shader, _)| shader)
+}
+
+fn native_write_traits(program: &NativeProgram) -> (bool, bool, bool) {
+    use crate::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for instruction in &code {
+        let name = instruction.name();
+        match instruction.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                stores |= name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                let writes = name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                stores |= writes;
+                stores_by_address |= writes;
+            }
+            Encoding::Sop1 => {
+                let unknown_flow = name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                stores |= unknown_flow;
+                stores_by_address |= unknown_flow;
+            }
+            Encoding::Mimg => {
+                stores_images |= name.is_none_or(|n| n.contains("store") || n.contains("atomic"));
+            }
+            _ => {}
         }
     }
-    translate_built(&c, &native, &p)
+    (stores, stores_by_address, stores_images)
 }
 
-/// [`translate`] of a pixel program's container, as the variant that takes the
-/// quad sample mask: the program begins by killing every pixel whose bit of the
-/// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
-/// (`lower::with_quad_mask`). Programs of other stages translate as by [`translate`].
-pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
-    lower::with_quad_mask(|| translate(container))
+fn summarize_native(programs: &[NativeProgram]) -> NativeSummary {
+    if programs.is_empty() {
+        return NativeSummary {
+            stores: true,
+            stores_by_address: true,
+            stores_images: true,
+            ..Default::default()
+        };
+    }
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for program in programs {
+        let (buffer, address, image) = native_write_traits(program);
+        stores |= buffer;
+        stores_by_address |= address;
+        stores_images |= image;
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
+    let used = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used.clone())
+        .unwrap_or_default();
+    let threads = programs.iter().find_map(|p| match &p.io {
+        crate::native::StageIo::Cs(cs) => Some(cs.threads),
+        _ => None,
+    });
+    let builder = programs.iter().any(crate::spill::is_spilled);
+    NativeSummary { used, stores, stores_by_address, stores_images, threads, builder }
 }
 
-/// The pixel stage of the quad mask variant of a pipeline that has none (depth or
-/// stencil only): it reads the position the first stage writes (`first`, its
-/// translation's container, at the same row of its signature), kills the pixels
 /// whose bit of the [`USER_QUAD_MASK`] dword is clear and writes no target.
 pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(first)?;
@@ -472,29 +563,25 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
-/// program.
-fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
+/// Decodes the console programs once, shared by translation and the metadata summary.
+fn native_programs_for(c: &Container) -> Result<Vec<NativeProgram>, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+    crate::native_programs(dxil.data)
+}
+
+/// The program of c that translate translates: its vertex, pixel, compute or mesh stage.
+fn translated_program(programs: &[NativeProgram]) -> Result<&NativeProgram, ShaderError> {
+    programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
 }
 
-/// Whether [`translate`] of `container` can differ between builds with and without the
-/// `diagnostics` feature: in a diagnostics build, for a program with a site with a candidate body
-/// in [`sites`]' table, which such a build counts ([`sites::counted`], for no other program).
-/// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
