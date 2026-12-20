@@ -193,6 +193,45 @@ impl Pending {
         if world_candidate && !world {
             self.world.store(false, Ordering::Relaxed);
         }
+        let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !world
+            && (OFFLINE_PRELOAD.load(Ordering::Relaxed)
+                || if self.computes() {
+                    *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
+                } else {
+                    !drawn
+                });
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let decision = super::manifest::warm_decision(
+            super::manifest::mode(),
+            warming,
+            expected.is_some(),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
+        );
+
+        // A matching manifest entry and a present driver blob let us finish
+        // this warm-up item without rebuilding its HostPipeline description.
+        // If a draw races this decision, leave it queued for the normal path.
+        if decision == super::manifest::Warm::Skip {
+            let released = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                if !asked {
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                !asked
+            };
+            if released {
+                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                PRELOAD_SKIPPED_MANIFEST.fetch_add(1, Ordering::Relaxed);
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
+        }
+
         // Only the startup catalog enters this guard. A draw racing the
         // sample is rechecked under QUEUE's lock and is still made normally.
         // World-load retention has its own cap and compute pipelines keep
@@ -226,44 +265,6 @@ impl Pending {
                 }
             }
         }
-        let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
-            && !world
-            && if self.computes() {
-                *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
-            } else {
-                !drawn
-            };
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
-        let decision = super::manifest::warm_decision(
-            super::manifest::mode(),
-            warming,
-            expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
-        );
-
-        // A matching manifest entry and a present driver blob let us finish
-        // this warm-up item without rebuilding its HostPipeline description.
-        // If a draw races this decision, leave it queued for the normal path.
-        if decision == super::manifest::Warm::Skip {
-            let released = {
-                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-                if !asked {
-                    self.warmed.store(true, Ordering::Relaxed);
-                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                }
-                !asked
-            };
-            if released {
-                super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
-                PRELOAD_SKIPPED_MANIFEST.fetch_add(1, Ordering::Relaxed);
-                let (lock, done) = &DONE;
-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                done.notify_all();
-                return;
-            }
-        }
-
         // Capture the blob name even when unless_on_disk deliberately passes
         // over creation. It is the value the next run will validate.
         let describe = || {
@@ -1517,6 +1518,10 @@ pub fn wait_until_all_made() {
     );
 }
 
+/// Offline mode treats every recorded pipeline as warm-only: a manifest hit is
+/// already compiled for gameplay, so it need not be materialized in this process.
+static OFFLINE_PRELOAD: AtomicBool = AtomicBool::new(false);
+
 /// Makes the pipeline catalog from an earlier title run without mapping or starting the title.
 ///
 /// This is the same queue and PSO creation path used at the title's menu,
@@ -1532,6 +1537,14 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     PRELOAD_SKIPPED_MANIFEST.store(0, Ordering::Relaxed);
     PRELOAD_SKIPPED_POLICY.store(0, Ordering::Relaxed);
     write_offline_progress("preparing", 0, began);
+    if super::manifest::mode() != super::manifest::Mode::On {
+        write_offline_progress("failed", 0, began);
+        return Err(
+            "Exhaustive offline preload requires LARP_WARM_MANIFEST=1 so completed batches can be skipped safely. Remove an override that sets it to off or verify, then retry.".to_owned(),
+        );
+    }
+    super::manifest::load();
+    OFFLINE_PRELOAD.store(true, Ordering::Relaxed);
     let list = super::created::list();
     if list.is_empty() {
         write_offline_progress("failed", 0, began);
@@ -1634,6 +1647,13 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
+    if not_written == 0 {
+        if let Some(result) = super::manifest::flush() {
+            result.map_err(|error| {
+                format!("Could not persist the offline warm manifest for the next batch: {error}")
+            })?;
+        }
+    }
     tracing::info!(
         blobs_not_written = not_written,
         ms = flush_started.elapsed().as_millis() as u64,
