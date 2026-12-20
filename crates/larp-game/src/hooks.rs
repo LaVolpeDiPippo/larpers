@@ -892,6 +892,9 @@ pub struct HeapEvents {
     pub transient: TransientPages,
     pub materials: MaterialInstances,
     pub record_pool: RecordPool,
+    /// An already-reserved region following the frame heaps that can hold
+    /// a larger record pool without committing additional memory.
+    pub record_room: Option<RecordRoom>,
     /// Offset in the drawpacket item of the 92-byte record's address, and
     /// the record's size.
     pub draw_record_at: usize,
@@ -1090,6 +1093,22 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+}
+
+/// The reserved extent following the frame heaps, which can safely hold
+/// a larger draw-record pool for the one executable build inspected.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordRoom {
+    pub laid_out: CallSite,
+    pub records: usize,
+    pub bytes: usize,
+    pub region: usize,
+    pub region_size: usize,
+    pub seen: &'static [usize],
+    pub record: usize,
+    pub most: usize,
+    pub taken: Function,
+    pub none: usize,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -1949,6 +1968,18 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+    }),
+    record_room: Some(RecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, bytes: [0xE8, 0x4B, 0xDA, 0x00, 0x00] },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        seen: &[49_283_072],
+        record: 48,
+        most: 40_000,
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
