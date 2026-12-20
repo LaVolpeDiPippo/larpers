@@ -257,6 +257,25 @@ fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
         <= u128::from(f.target())
 }
 
+/// The normal local-memory admission limit for a title-buffer mirror.
+fn placement_limit(figures: Figures) -> u64 {
+    figures.budget / 10 * 8
+}
+
+/// Admission limit for a CPU-mapped, GPU-local window. When the DXGI
+/// non-local budget is under pressure, allow these no-staging copies to use
+/// up to 90% of the local budget (still bounded by the layer's target).
+/// This deliberately does not relax ordinary mirrored buffers: those retain
+/// their system-memory staging copy and cannot relieve non-local usage.
+fn mapped_placement_limit(figures: Figures, shared_pressure: bool) -> u64 {
+    let normal = placement_limit(figures);
+    if shared_pressure {
+        normal.max(figures.target().min(figures.budget / 10 * 9))
+    } else {
+        normal
+    }
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`). Admission and accounting
 /// share LOOK's lock, so a concurrent refresh cannot erase a placement
@@ -266,8 +285,24 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     refresh_look(&mut look);
     let Some(figures) = look.figures else { return true };
     let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
-    let limit = u128::from(figures.budget / 10 * 8);
-    if used > limit {
+    if used > u128::from(placement_limit(figures)) {
+        return false;
+    }
+    look.placed = look.placed.saturating_add(bytes);
+    true
+}
+
+/// Whether a mapped window may live directly in CPU-visible local VRAM
+/// (`GPU_UPLOAD`/BAR) rather than falling back to a second system-memory
+/// buffer. This path can remove one non-local allocation entirely, so it
+/// receives a larger local budget only while that non-local budget is tight.
+pub(crate) fn may_map(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(figures) = look.figures else { return true };
+    let limit = mapped_placement_limit(figures, crate::host::shared_memory_pressure());
+    let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
+    if used > u128::from(limit) {
         return false;
     }
     look.placed = look.placed.saturating_add(bytes);
@@ -402,5 +437,25 @@ mod growth_accounting_tests {
     fn texture_growth_accounting_cannot_overflow_u64() {
         let f = figures(u64::MAX, u64::MAX - (1 << 20));
         assert!(!growth_fits(f, u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn non_local_pressure_prioritizes_directly_mapped_windows() {
+        let f = figures(16 << 30, 0);
+        let normal = placement_limit(f);
+        let under_pressure = mapped_placement_limit(f, true);
+        assert_eq!(normal, 12 << 30 | (4 << 29)); // 80% of 16 GiB.
+        assert_eq!(under_pressure, (16 << 30) / 10 * 9);
+        assert!(under_pressure > normal);
+        assert!(under_pressure <= f.target());
+        assert_eq!(mapped_placement_limit(f, false), normal);
+    }
+
+    #[test]
+    fn mapped_window_admission_never_exceeds_the_local_budget_target() {
+        let f = figures(512 << 20, 0);
+        let limit = mapped_placement_limit(f, true);
+        assert!(limit <= f.budget);
+        assert!(limit >= placement_limit(f));
     }
 }
