@@ -1101,6 +1101,97 @@ impl Module {
     /// (`changed` says so).
     /// Exact reductions for DXIL min/max intrinsics. These are kept separate
     /// from arithmetic folding because DXIL encodes them as pure calls.
+    /// Simplify low-bit masks on exact bitfield operations without changing
+    /// the original value: it may have other consumers elsewhere in the shader.
+    fn simplify_masked_bitfield(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let (a, b, ty) = match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => (*a, *b, self.insts[i as usize].ty),
+            _ => return None,
+        };
+        if self.int_bits(ty) != Some(32) {
+            return None;
+        }
+        let (inner, mask_value_v, mask_value) = if let Some((32, value)) = self.int_k(b) {
+            (a, b, value as u32)
+        } else if let Some((32, value)) = self.int_k(a) {
+            (b, a, value as u32)
+        } else {
+            return None;
+        };
+        if mask_value == u32::MAX {
+            return None;
+        }
+        let width_plus_one = mask_value.checked_add(1)?;
+        if !width_plus_one.is_power_of_two() {
+            return None;
+        }
+        let kept_width = width_plus_one.trailing_zeros();
+        if kept_width == 0 {
+            return None;
+        }
+        let V::Inst(inner_id) = inner else {
+            return None;
+        };
+
+        // and(ubfe(width, offset, x), (1 << n) - 1) can use a narrower
+        // UBFE directly. Build a new call rather than mutating the old one:
+        // other consumers of the original extraction must keep its full width.
+        let ubfe = match &self.insts[inner_id as usize].op {
+            Op::Call(function, args)
+                if args.len() == 4
+                    && self.funcs[*function as usize].name == "dx.op.tertiary.i32"
+                    && self.funcs[*function as usize].attr == Some(Attr::ReadNone) =>
+            {
+                Some((*function, args[0], args[1], args[2], args[3]))
+            }
+            _ => None,
+        };
+        if let Some((function, opcode, original_width, offset, value)) = ubfe
+            && self.int_k(opcode) == Some((32, 52))
+            && let Some((32, original_width)) = self.int_k(original_width)
+            && (1..32).contains(&original_width)
+        {
+            if u64::from(kept_width) >= original_width {
+                return Some(inner);
+            }
+            let narrowed_width = self.i32(kept_width);
+            self.insts[i as usize].op =
+                Op::Call(function, vec![opcode, narrowed_width, offset, value]);
+            *changed = true;
+            return None;
+        }
+
+        // and((x << k) >>u k, mask) == and(x, mask) when mask has no
+        // bits above 31-k. The inner shifts remain untouched for any other use.
+        let (shifted, right_shift) = match &self.insts[inner_id as usize].op {
+            Op::Bin(Bin::LShr, shifted, shift) => (*shifted, *shift),
+            _ => return None,
+        };
+        let Some((32, shift)) = self.int_k(right_shift) else {
+            return None;
+        };
+        let Ok(shift) = u32::try_from(shift) else {
+            return None;
+        };
+        if !(1..32).contains(&shift) || (mask_value >> (32 - shift)) != 0 {
+            return None;
+        }
+        let V::Inst(left_id) = shifted else {
+            return None;
+        };
+        let left = match &self.insts[left_id as usize].op {
+            Op::Bin(Bin::Shl, value, left_shift)
+                if self.int_k(*left_shift) == Some((32, u64::from(shift))) =>
+            {
+                *value
+            }
+            _ => return None,
+        };
+        self.insts[i as usize].op = Op::Bin(Bin::And, left, mask_value_v);
+        *changed = true;
+        None
+    }
+
     fn simplify_intrinsic(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let (function, opcode_value, a, b) = match &self.insts[i as usize].op {
             Op::Call(function, args) if args.len() == 3 => (*function, args[0], args[1], args[2]),
@@ -1185,6 +1276,9 @@ impl Module {
         if let Some(value) = self.simplify_intrinsic(i, changed) {
             return Some(value);
         }
+        if let Some(value) = self.simplify_masked_bitfield(i, changed) {
+            return Some(value);
+        }
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -1213,32 +1307,28 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
-                // Strength-reduce 32-bit arithmetic with power-of-two constants.
-                // These operations are modulo 2^32, so multiplication is an exact shift;
-                // unsigned division and remainder are exact shifts and masks.
-                if bits == 32 {
-                    let power_b = kb.and_then(|value| {
-                        let value = value as u32;
-                        (value > 1 && value.is_power_of_two()).then_some(value)
-                    });
-                    let power_a = ka.and_then(|value| {
-                        let value = value as u32;
-                        (value > 1 && value.is_power_of_two()).then_some(value)
-                    });
-                    let replacement: Option<(Bin, V, u32)> = match op {
+                // Strength-reduce integer arithmetic with power-of-two constants.
+                // Multiplication is modulo 2^N, so it is an exact shift; unsigned
+                // division and remainder are exact shifts and masks for every integer width.
+                if (1..=64).contains(&bits) {
+                    let power_b = kb.filter(|&value| value > 1 && value.is_power_of_two());
+                    let power_a = ka.filter(|&value| value > 1 && value.is_power_of_two());
+                    let replacement: Option<(Bin, V, u64)> = match op {
                         Bin::Mul => power_b
-                            .map(|value| (Bin::Shl, a, value.trailing_zeros()))
-                            .or_else(|| power_a.map(|value| (Bin::Shl, b, value.trailing_zeros()))),
-                        Bin::UDiv => power_b.map(|value| (Bin::LShr, a, value.trailing_zeros())),
+                            .map(|value| (Bin::Shl, a, u64::from(value.trailing_zeros())))
+                            .or_else(|| {
+                                power_a.map(|value| (Bin::Shl, b, u64::from(value.trailing_zeros())))
+                            }),
+                        Bin::UDiv => power_b
+                            .map(|value| (Bin::LShr, a, u64::from(value.trailing_zeros()))),
                         Bin::URem => kb.and_then(|value| {
-                            let value = value as u32;
                             (value != 0 && value.is_power_of_two())
                                 .then_some((Bin::And, a, value - 1))
                         }),
                         _ => None,
                     };
                     if let Some((replacement_op, value, immediate)) = replacement {
-                        let immediate = self.i32(immediate);
+                        let immediate = self.k(ty, bits, immediate);
                         self.insts[i as usize].op = Op::Bin(replacement_op, value, immediate);
                         *changed = true;
                         return None;
@@ -2537,6 +2627,50 @@ mod nextgen_integer_tests {
     }
 
     #[test]
+    fn strength_reduces_64_bit_power_of_two_arithmetic() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i64_ty = module.int(64);
+        let source_ptr = module.global("source64", i64_ty, 3);
+        let mul_ptr = module.global("mul_result64", i64_ty, 3);
+        let div_ptr = module.global("div_result64", i64_ty, 3);
+        let rem_ptr = module.global("rem_result64", i64_ty, 3);
+        let value = module.load(block, source_ptr);
+        let high_bit = module.int_const(i64_ty, i64::MIN);
+        let divisor = module.int_const(i64_ty, 16);
+        let multiply = module.bin(block, Bin::Mul, high_bit, value);
+        let divide = module.bin(block, Bin::UDiv, value, divisor);
+        let remainder = module.bin(block, Bin::URem, value, divisor);
+        module.store(block, mul_ptr, multiply);
+        module.store(block, div_ptr, divide);
+        module.store(block, rem_ptr, remainder);
+        module.terminate(block, Term::Ret);
+
+        module.optimise(FOLD | DEAD);
+
+        let (V::Inst(multiply_id), V::Inst(divide_id), V::Inst(remainder_id)) =
+            (multiply, divide, remainder)
+        else {
+            panic!("64-bit arithmetic must produce SSA instructions");
+        };
+        assert!(matches!(
+            module.insts[multiply_id as usize].op,
+            Op::Bin(Bin::Shl, source, shift)
+                if source == value && module.int_k(shift) == Some((64, 63))
+        ));
+        assert!(matches!(
+            module.insts[divide_id as usize].op,
+            Op::Bin(Bin::LShr, source, shift)
+                if source == value && module.int_k(shift) == Some((64, 4))
+        ));
+        assert!(matches!(
+            module.insts[remainder_id as usize].op,
+            Op::Bin(Bin::And, source, mask)
+                if source == value && module.int_k(mask) == Some((64, 15))
+        ));
+    }
+
+    #[test]
     fn combines_nested_unsigned_minmax_instructions() {
         let mut module = Module::default();
         let block = module.new_block();
@@ -2579,6 +2713,102 @@ mod nextgen_integer_tests {
             &module.insts[min_id as usize].op,
             Op::Call(_, args)
                 if args[1] == value && module.int_k(args[2]) == Some((32, 7))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod masked_bitfield_tests {
+    use super::*;
+
+    fn masked_ubfe(mask: u32, keep_original: bool) -> (Module, V, V) {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i32_ty = module.int(32);
+        let ubfe_ty = module.func_ty(i32_ty, vec![i32_ty; 4]);
+        let ubfe = module.function(
+            "dx.op.tertiary.i32",
+            ubfe_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let source_ptr = module.global("source", i32_ty, 3);
+        let result_ptr = module.global("masked_result", i32_ty, 3);
+        let original_ptr = module.global("original_result", i32_ty, 3);
+        let source = module.load(block, source_ptr);
+        let opcode = module.i32(52);
+        let width = module.i32(16);
+        let offset = module.i32(8);
+        let extract = module.call(block, ubfe, vec![opcode, width, offset, source]);
+        let mask = module.i32(mask);
+        let masked = module.bin(block, Bin::And, extract, mask);
+        module.store(block, result_ptr, masked);
+        if keep_original {
+            module.store(block, original_ptr, extract);
+        }
+        module.terminate(block, Term::Ret);
+        (module, masked, extract)
+    }
+
+    #[test]
+    fn narrows_ubfe_mask_without_changing_shared_original_value() {
+        let (mut module, masked, original) = masked_ubfe(0xff, true);
+        let (V::Inst(masked_id), V::Inst(original_id)) = (masked, original) else {
+            panic!("masked and original values must be SSA instructions");
+        };
+
+        module.optimise(FOLD | DEAD);
+
+        let Op::Call(_, masked_args) = &module.insts[masked_id as usize].op else {
+            panic!("the masked extraction should remain a UBFE call");
+        };
+        assert_eq!(module.int_k(masked_args[1]), Some((32, 8)));
+        let Op::Call(_, original_args) = &module.insts[original_id as usize].op else {
+            panic!("the original extraction must remain available");
+        };
+        assert_eq!(module.int_k(original_args[1]), Some((32, 16)));
+    }
+
+    #[test]
+    fn leaves_noncontiguous_ubfe_masks_unchanged() {
+        let (mut module, masked, _) = masked_ubfe(0x0d, true);
+        let V::Inst(masked_id) = masked else {
+            panic!("masked value must be an SSA instruction");
+        };
+
+        module.optimise(FOLD | DEAD);
+
+        assert!(matches!(
+            module.insts[masked_id as usize].op,
+            Op::Bin(Bin::And, ..)
+        ));
+    }
+
+    #[test]
+    fn removes_matching_left_and_logical_right_shift_pair_under_low_mask() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i32_ty = module.int(32);
+        let source_ptr = module.global("source", i32_ty, 3);
+        let result_ptr = module.global("result", i32_ty, 3);
+        let source = module.load(block, source_ptr);
+        let shift = module.i32(3);
+        let low_mask = module.i32(0x1f);
+        let left = module.bin(block, Bin::Shl, source, shift);
+        let right = module.bin(block, Bin::LShr, left, shift);
+        let masked = module.bin(block, Bin::And, right, low_mask);
+        module.store(block, result_ptr, masked);
+        module.terminate(block, Term::Ret);
+        let V::Inst(masked_id) = masked else {
+            panic!("masked value must be an SSA instruction");
+        };
+
+        module.optimise(FOLD | DEAD);
+
+        assert!(matches!(
+            module.insts[masked_id as usize].op,
+            Op::Bin(Bin::And, value, mask)
+                if value == source && module.int_k(mask) == Some((32, 0x1f))
         ));
     }
 }
