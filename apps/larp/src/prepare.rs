@@ -92,6 +92,7 @@ impl Totals {
 }
 
 pub fn run(paths: Vec<PathBuf>, requested_workers: Option<usize>) -> Result<()> {
+    crate::preload::prepare_shader_replacements();
     let paths = crate::default_paths(paths)?;
     let available = thread::available_parallelism().map_or(DEFAULT_WORKERS, |n| n.get());
     let workers = requested_workers
@@ -118,6 +119,7 @@ pub fn run(paths: Vec<PathBuf>, requested_workers: Option<usize>) -> Result<()> 
         None => cfg.cache_subdir("pipelines")?,
     };
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone(), pipelines);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
         larp_hle::modules::d3d12x::shader_cache_ready(),
         "the persistent shader cache could not be opened; see the LARP log for its path and error"

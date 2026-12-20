@@ -210,7 +210,7 @@ fn run_single_batch(shaders: PathBuf, pipelines: PathBuf) -> Result<()> {
 /// Use the same adjacent replacement folders as the packaged runtime, and
 /// also the source tree's shaders/replace folder. A source build without
 /// replacement files is valid too: in that case use translated shaders.
-fn prepare_shader_replacements() {
+pub(crate) fn prepare_shader_replacements() {
     if std::env::var_os("LARP_SHADER_REPLACE").is_some() {
         return;
     }
