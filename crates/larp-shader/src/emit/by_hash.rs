@@ -486,7 +486,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
+    let programs = super::native_programs_for(&c).ok();
+    let program = programs.as_deref().and_then(|p| super::translated_program(p).ok());
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
