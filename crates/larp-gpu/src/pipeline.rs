@@ -509,56 +509,22 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
+    let (host, summary) = if quad_masked {
+        crate::shader_cache::host_shader_quad_masked_with_summary(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        crate::shader_cache::host_shader_with_summary(container)?
     };
-    Ok(native_half(host, programs))
-}
-
-/// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
-    use larp_shader::HwStage;
-
-    // Decode each native program once. The three write properties all inspect
-    // the same instruction stream, so independent passes would repeat the
-    // decoder's allocation and walk on shader creation.
-    let mut stores = programs.is_empty();
-    let mut stores_by_address = programs.is_empty();
-    let mut stores_images = programs.is_empty();
-    for program in &programs {
-        let (buffer, address, image) = write_traits(program);
-        stores |= buffer;
-        stores_by_address |= address;
-        stores_images |= image;
-        if stores && stores_by_address && stores_images {
-            break;
-        }
-    }
-    let threads = programs.iter().find_map(|p| match p.io {
-        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
-        _ => None,
-    });
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Ok(Translated {
+        host,
+        used: summary.used,
+        stores: summary.stores,
+        stores_by_address: summary.stores_by_address,
+        stores_images: summary.stores_images,
+        threads: summary.threads,
+        replaced: false,
+    })
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
