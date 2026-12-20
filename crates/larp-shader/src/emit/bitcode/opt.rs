@@ -134,6 +134,16 @@ struct KeyCtx<'a> {
     types: &'a [TypeDef],
 }
 
+#[derive(Clone, Copy)]
+struct RawRead {
+    inst: u32,
+    function: u32,
+    handle: V,
+    align: V,
+    offset: u32,
+    width: u32,
+}
+
 #[inline]
 fn inst_key_hash(ctx: &KeyCtx<'_>, i: u32) -> Option<u64> {
     let inst = &ctx.insts[i as usize];
@@ -482,12 +492,103 @@ impl Module {
                 }
             }
         }
+        if passes & (FOLD | DEAD) == (FOLD | DEAD) {
+            self.fold_bitfield_extracts();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+            self.coalesce_constant_raw_reads();
             self.narrow_raw_loads();
         }
+    }
+
+    /// Matches exact 32-bit bitfield extraction idioms that DXIL's
+    /// tertiary intrinsic expresses directly. Dynamic shifts are accepted
+    /// only when their offset is a known in-range constant.
+    fn bitfield_extract(&mut self, id: u32) -> Option<(u32, u32, V, V)> {
+        let ty = self.insts.get(id as usize)?.ty;
+        if self.int_bits(ty) != Some(32) {
+            return None;
+        }
+        let shift = |value| match self.int_k(value) {
+            Some((32, n @ 0..=31)) => Some(n as u32),
+            _ => None,
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                let (shifted, bits) = self
+                    .int_k(*b)
+                    .map(|bits| (*a, bits))
+                    .or_else(|| self.int_k(*a).map(|bits| (*b, bits)))?;
+                let (32, bits) = bits else { return None };
+                let width = bits.trailing_ones();
+                if !(1..=31).contains(&width) || mask(width) != bits {
+                    return None;
+                }
+                let V::Inst(shift_id) = shifted else { return None };
+                if self.insts[shift_id as usize].ty != ty {
+                    return None;
+                }
+                let Op::Bin(Bin::LShr, value, offset) = &self.insts[shift_id as usize].op else {
+                    return None;
+                };
+                let (value, offset) = (*value, *offset);
+                if self.int_bits(self.type_of(value)) != Some(32) {
+                    return None;
+                }
+                shift(offset).map(|_| (52, width, offset, value))
+            }
+            Op::Bin(right_op @ (Bin::LShr | Bin::AShr), shifted, right_amount) => {
+                let V::Inst(shift_id) = *shifted else { return None };
+                if self.insts[shift_id as usize].ty != ty {
+                    return None;
+                }
+                let Op::Bin(Bin::Shl, value, left_amount) = &self.insts[shift_id as usize].op else {
+                    return None;
+                };
+                let (value, left_amount) = (*value, *left_amount);
+                if self.int_bits(self.type_of(value)) != Some(32) {
+                    return None;
+                }
+                let (left_shift, right_shift) = (shift(left_amount)?, shift(*right_amount)?);
+                if left_shift == 0 || right_shift < left_shift {
+                    return None;
+                }
+                let opcode = if *right_op == Bin::AShr { 51 } else { 52 };
+                Some((
+                    opcode,
+                    32 - right_shift,
+                    self.i32(right_shift - left_shift),
+                    value,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Rewrites the matched instruction in place; the module is cleaned up
+    /// afterwards, so now-unused shifts disappear with dead-code elimination.
+    fn fold_bitfield_extracts(&mut self) -> bool {
+        let mut changed = false;
+        for id in 0..self.insts.len() {
+            let Some((opcode, width, offset, value)) = self.bitfield_extract(id as u32) else {
+                continue;
+            };
+            let ty = self.int(32);
+            let signature = self.func_ty(ty, vec![ty; 4]);
+            let V::Func(function) =
+                self.function("dx.op.tertiary.i32", signature, Some(Attr::ReadNone), false)
+            else {
+                unreachable!()
+            };
+            let code = self.i32(opcode);
+            let width = self.i32(width);
+            self.insts[id].op = Op::Call(function, vec![code, width, offset, value]);
+            changed = true;
+        }
+        changed
     }
 
     /// Returns the component width of a byte-addressed raw buffer read that
@@ -523,6 +624,155 @@ impl Module {
             Some((8, 15)) => Some(4),
             _ => None,
         }
+    }
+
+    /// Describes a small raw load that can be joined with another load
+    /// at the immediately following constant byte offset.
+    fn constant_raw_read(&self, id: u32) -> Option<RawRead> {
+        let width = self.raw_read_width(V::Inst(id))?;
+        if width >= 4 {
+            return None;
+        }
+        let Op::Call(function, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        let [_, handle, address, _, _, align] = args.as_slice() else {
+            return None;
+        };
+        let (32, offset) = self.int_k(*address)?;
+        if offset % 4 != 0 {
+            return None;
+        }
+        Some(RawRead {
+            inst: id,
+            function: *function,
+            handle: *handle,
+            align: *align,
+            offset: offset as u32,
+            width,
+        })
+    }
+
+    /// Combines adjacent constant-address raw SRV reads in one block. It
+    /// deliberately avoids symbolic address analysis: only identical handles,
+    /// intrinsic types, alignments, and checked contiguous byte offsets match.
+    fn coalesce_constant_raw_reads(&mut self) -> bool {
+        let reached = self.reached();
+        let mut unmergeable = vec![false; self.insts.len()];
+        for (block, data) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            for &phi in &data.phis {
+                for_each_operand(&self.insts[phi as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        unmergeable[source as usize] = true;
+                    }
+                });
+            }
+            for &id in &data.body {
+                if let Op::Extract(V::Inst(source), lane @ 0..=3) = self.insts[id as usize].op
+                    && self
+                        .raw_read_width(V::Inst(source))
+                        .is_some_and(|width| lane < width)
+                {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        unmergeable[source as usize] = true;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(source), _, _)) = data.term {
+                unmergeable[source as usize] = true;
+            }
+        }
+
+        let effects = self.effects();
+        let mut lanes = vec![None; self.insts.len()];
+        let mut pending = Vec::<RawRead>::with_capacity(4);
+        let mut width = 0u32;
+        for block in 0..self.blocks.len() {
+            if !reached[block] {
+                continue;
+            }
+            let body_len = self.blocks[block].body.len();
+            for position in 0..body_len {
+                let id = self.blocks[block].body[position];
+                if let Some(read) = self.constant_raw_read(id) {
+                    let discontinuous = pending.first().is_some_and(|first| {
+                        first.function != read.function
+                            || first.handle != read.handle
+                            || first.align != read.align
+                            || first.offset.checked_add(4 * width) != Some(read.offset)
+                            || width + read.width > 4
+                    });
+                    if discontinuous || unmergeable[id as usize] {
+                        self.widen_raw_reads(&mut pending, &mut lanes);
+                        width = 0;
+                    }
+                    if !unmergeable[id as usize] {
+                        width += read.width;
+                        pending.push(read);
+                        if width == 4 {
+                            self.widen_raw_reads(&mut pending, &mut lanes);
+                            width = 0;
+                        }
+                    }
+                } else if self.class(&effects, id) == Effect::Writes {
+                    self.widen_raw_reads(&mut pending, &mut lanes);
+                    width = 0;
+                }
+            }
+            self.widen_raw_reads(&mut pending, &mut lanes);
+            width = 0;
+        }
+        if lanes.iter().all(Option::is_none) {
+            return false;
+        }
+
+        for block in 0..self.blocks.len() {
+            if !reached[block] {
+                continue;
+            }
+            self.blocks[block]
+                .body
+                .retain(|&id| lanes[id as usize].is_none());
+            let body_len = self.blocks[block].body.len();
+            for position in 0..body_len {
+                let id = self.blocks[block].body[position];
+                if let Op::Extract(V::Inst(source), lane) = &mut self.insts[id as usize].op
+                    && let Some((first, component)) = lanes[*source as usize]
+                {
+                    *source = first;
+                    *lane += component;
+                }
+            }
+        }
+        true
+    }
+
+    fn widen_raw_reads(
+        &mut self,
+        pending: &mut Vec<RawRead>,
+        lanes: &mut [Option<(u32, u32)>],
+    ) {
+        if let Some(first) = pending.first().copied()
+            && pending.len() > 1
+        {
+            let mut component = first.width;
+            for read in pending.iter().skip(1) {
+                lanes[read.inst as usize] = Some((first.inst, component));
+                component += read.width;
+            }
+            let mask = self.i8(((1u32 << component) - 1) as u8);
+            let Op::Call(_, args) = &mut self.insts[first.inst as usize].op else {
+                unreachable!()
+            };
+            args[4] = mask;
+        }
+        pending.clear();
     }
 
     /// Reduce a raw load's component mask to the highest component actually
@@ -1698,6 +1948,183 @@ impl Module {
 
 
 #[cfg(test)]
+mod coalesce_raw_read_tests {
+    use super::*;
+
+    fn setup() -> (Module, usize, V, V) {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i32_ty = module.int(32);
+        let i8_ty = module.int(8);
+        let f32_ty = module.float();
+        let result_ty = module.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32_ty, f32_ty, f32_ty, f32_ty, i32_ty],
+        );
+        let signature = module.func_ty(
+            result_ty,
+            vec![i32_ty, i32_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+        );
+        let raw = module.function(
+            "dx.op.rawBufferLoad.f32",
+            signature,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let handle = module.i32(1);
+        (module, block, raw, handle)
+    }
+
+    fn raw_read(module: &mut Module, block: usize, function: V, handle: V, offset: u32) -> V {
+        let opcode = module.i32(0);
+        let address = module.i32(offset);
+        let i32_ty = module.int(32);
+        let element = module.undef(i32_ty);
+        let mask = module.i8(1);
+        let align = module.i32(4);
+        module.call(block, function, vec![opcode, handle, address, element, mask, align])
+    }
+
+    #[test]
+    fn joins_adjacent_scalar_reads_and_rewrites_extract_lanes() {
+        let (mut module, block, raw, handle) = setup();
+        let first = raw_read(&mut module, block, raw, handle, 0);
+        let second = raw_read(&mut module, block, raw, handle, 4);
+        let _first_value = module.extract(block, first, 0);
+        let second_value = module.extract(block, second, 0);
+
+        assert!(module.coalesce_constant_raw_reads());
+        let V::Inst(first_id) = first else { panic!() };
+        let V::Inst(second_id) = second else { panic!() };
+        let V::Inst(second_value_id) = second_value else { panic!() };
+        assert!(module.blocks[block].body.contains(&first_id));
+        assert!(!module.blocks[block].body.contains(&second_id));
+        assert!(matches!(
+            module.insts[second_value_id as usize].op,
+            Op::Extract(V::Inst(source), 1) if source == first_id
+        ));
+        let Op::Call(_, args) = &module.insts[first_id as usize].op else { panic!() };
+        assert_eq!(module.int_k(args[4]), Some((8, 3)));
+    }
+
+    #[test]
+    fn does_not_join_non_contiguous_offsets() {
+        let (mut module, block, raw, handle) = setup();
+        let first = raw_read(&mut module, block, raw, handle, 0);
+        let second = raw_read(&mut module, block, raw, handle, 8);
+        module.extract(block, first, 0);
+        module.extract(block, second, 0);
+
+        assert!(!module.coalesce_constant_raw_reads());
+    }
+
+    #[test]
+    fn does_not_join_across_a_write_or_aggregate_use() {
+        let (mut module, block, raw, handle) = setup();
+        let first = raw_read(&mut module, block, raw, handle, 0);
+        module.extract(block, first, 0);
+        let void = module.void();
+        let barrier_ty = module.func_ty(void, vec![]);
+        let barrier = module.function(
+            "dx.op.barrier",
+            barrier_ty,
+            Some(Attr::NoDuplicate),
+            false,
+        );
+        module.call(block, barrier, vec![]);
+        let second = raw_read(&mut module, block, raw, handle, 4);
+        module.extract(block, second, 0);
+
+        assert!(!module.coalesce_constant_raw_reads());
+
+        let (mut module, block, raw, handle) = setup();
+        let first = raw_read(&mut module, block, raw, handle, 0);
+        let second = raw_read(&mut module, block, raw, handle, 4);
+        module.extract(block, first, 0);
+        let void = module.void();
+        let result_ty = module.type_of(second);
+        let sink_ty = module.func_ty(void, vec![result_ty]);
+        let sink = module.function("test.aggregate.sink", sink_ty, Some(Attr::NoUnwind), false);
+        module.call(block, sink, vec![second]);
+        module.extract(block, second, 0);
+
+        assert!(!module.coalesce_constant_raw_reads());
+    }
+}
+
+#[cfg(test)]
+mod bitfield_extract_tests {
+    use super::*;
+
+    fn input(module: &mut Module, block: usize) -> V {
+        let ty = module.int(32);
+        let signature = module.func_ty(ty, vec![]);
+        module.ptr(signature);
+        let function = module.function("test.input.i32", signature, Some(Attr::ReadNone), false);
+        module.call(block, function, vec![])
+    }
+
+    #[test]
+    fn folds_masked_logical_shift_to_unsigned_bitfield_extract() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let value = input(&mut module, block);
+        let offset = module.i32(8);
+        let shifted = module.bin(block, Bin::LShr, value, offset);
+        let low_mask = module.i32(0xff);
+        let result = module.bin(block, Bin::And, shifted, low_mask);
+
+        assert!(module.fold_bitfield_extracts());
+        let V::Inst(id) = result else { panic!() };
+        let Op::Call(function, args) = &module.insts[id as usize].op else { panic!() };
+        assert_eq!(module.funcs[*function as usize].name, "dx.op.tertiary.i32");
+        assert_eq!(module.int_k(args[0]), Some((32, 52)));
+        assert_eq!(module.int_k(args[1]), Some((32, 8)));
+        assert_eq!(module.int_k(args[2]), Some((32, 8)));
+        assert_eq!(args[3], value);
+    }
+
+    #[test]
+    fn folds_arithmetic_shift_of_a_left_shift_to_signed_extract() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let value = input(&mut module, block);
+        let left = module.i32(5);
+        let right = module.i32(9);
+        let shifted_left = module.bin(block, Bin::Shl, value, left);
+        let result = module.bin(block, Bin::AShr, shifted_left, right);
+
+        assert!(module.fold_bitfield_extracts());
+        let V::Inst(id) = result else { panic!() };
+        let Op::Call(function, args) = &module.insts[id as usize].op else { panic!() };
+        assert_eq!(module.funcs[*function as usize].name, "dx.op.tertiary.i32");
+        assert_eq!(module.int_k(args[0]), Some((32, 51)));
+        assert_eq!(module.int_k(args[1]), Some((32, 23)));
+        assert_eq!(module.int_k(args[2]), Some((32, 4)));
+        assert_eq!(args[3], value);
+    }
+
+    #[test]
+    fn rejects_non_contiguous_masks_and_out_of_range_shifts() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let value = input(&mut module, block);
+        let offset = module.i32(32);
+        let shifted = module.bin(block, Bin::LShr, value, offset);
+        let bad_mask = module.i32(0x1d);
+        let bad_mask_result = module.bin(block, Bin::And, shifted, bad_mask);
+        let full_mask = module.i32(0xff);
+        let bad_shift_result = module.bin(block, Bin::And, shifted, full_mask);
+
+        assert!(!module.fold_bitfield_extracts());
+        for value in [bad_mask_result, bad_shift_result] {
+            let V::Inst(id) = value else { panic!() };
+            assert!(matches!(module.insts[id as usize].op, Op::Bin(Bin::And, ..)));
+        }
+    }
+}
+
+#[cfg(test)]
 mod narrow_raw_load_tests {
     use super::*;
 
@@ -1712,7 +2139,10 @@ mod narrow_raw_load_tests {
             "dx.types.ResRet.f32",
             vec![f32_ty, f32_ty, f32_ty, f32_ty, i32_ty],
         );
-        let raw_ty = module.func_ty(result_ty, vec![]);
+        let raw_ty = module.func_ty(
+            result_ty,
+            vec![i32_ty, i32_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+        );
         module.ptr(raw_ty);
         let raw = module.function(
             "dx.op.rawBufferLoad.f32",
