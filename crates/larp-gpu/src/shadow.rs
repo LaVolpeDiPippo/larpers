@@ -1636,15 +1636,19 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // Keep the 4.5.1 grace period even when VRAM reaches its target.
-        // Forcing card-backed windows out after two seconds caused a
-        // use-after-free/device fault on an RX 6800 XT after loading a save.
+        let ram_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let shared_pressure = crate::host::shared_memory_pressure();
+        // Keep the 4.5.1 grace period for GPU-mapped (GPU_UPLOAD/BAR) windows:
+        // forcing those out after two seconds caused a device fault on an
+        // RX 6800 XT after loading a save. Under non-local pressure, shorten
+        // only idle windows backed by ordinary system memory; they are not
+        // the GPU-mapped resources covered by that regression.
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
                 // A window of memory the GPU owns holds its bytes alone:
                 // kept.
+                let idle_ms = if shared_pressure && !s.mapped { ram_idle_ms.min(5_000) } else { ram_idle_ms };
                 !s.owned
                     && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
