@@ -777,16 +777,10 @@ fn shared_budget_pressure_for(budget: u64, used: u64, was_pressure: bool) -> boo
     headroom < reserve
 }
 
-/// Whether the system is under physical-RAM pressure, sampled by the sweep.
-static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// Whether the GPU's non-local/shared-memory budget is tight.
 static SHARED_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
-/// Combined pressure signal for cache-retention decisions.
+/// Combined physical-RAM and GPU non-local-budget pressure for cache retention.
 static HOST_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn host_ram_pressure() -> bool {
-    HOST_RAM_PRESSURE.load(Ordering::Relaxed)
-}
 
 pub(crate) fn shared_memory_pressure() -> bool {
     SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed)
@@ -887,7 +881,6 @@ fn sweep() {
     let shared_was_pressure = SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed);
     let shared_pressure = shared
         .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, shared_was_pressure));
-    let shared_pressure = shared_pressure && shared.is_some();
     SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
     let ram_pressure = !ram_ok;
     let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
@@ -898,6 +891,8 @@ fn sweep() {
         tracing::warn!(
             available_mb = available.map(|bytes| bytes >> 20),
             floor_mb = host_ram_floor_mb(),
+            ram_pressure,
+            shared_pressure,
             shared_budget_mb = shared.map(|(budget, _)| budget >> 20),
             shared_used_mb = shared.map(|(_, used)| used >> 20),
             "host memory pressure: trimming reusable mip, upload and GPU texture caches"
