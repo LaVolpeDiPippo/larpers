@@ -112,6 +112,7 @@ pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
+mod memory_saver;
 mod ownedslab;
 mod copyheaps;
 mod residency_priority;
