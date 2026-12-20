@@ -259,6 +259,49 @@ pub fn loop_tails() -> bool {
     *ON.get_or_init(|| windows_amd_switch("LARP_LOOP_TAILS"))
 }
 
+/// How jump-closed loops are protected from leaving a program before a
+/// group barrier. The default folds only compute/mesh programs with barriers;
+/// `all` opts every shader in, and `off` preserves the old exit-at-latch path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off,
+    Barriers,
+    All,
+}
+
+fn read_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false" | "no") => LoopFold::Off,
+        Some("all" | "1" | "on" | "true" | "yes") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
+/// `LARP_LOOP_FOLD`: move the iteration-limit check for jump-closed loops
+/// to their natural exit when a lane must still reach a group barrier.
+pub fn loop_fold() -> LoopFold {
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| read_loop_fold(std::env::var("LARP_LOOP_FOLD").ok().as_deref()))
+}
+
+#[cfg(test)]
+mod loop_fold_tests {
+    use super::{LoopFold, read_loop_fold};
+
+    #[test]
+    fn loop_fold_defaults_to_barriers_and_accepts_explicit_modes() {
+        for value in [None, Some(""), Some("barriers"), Some(" Barriers "), Some("junk")] {
+            assert_eq!(read_loop_fold(value), LoopFold::Barriers, "{value:?}");
+        }
+        for value in ["0", "off", "none", "false", "no"] {
+            assert_eq!(read_loop_fold(Some(value)), LoopFold::Off, "{value:?}");
+        }
+        for value in ["all", "1", "on", "true", "yes"] {
+            assert_eq!(read_loop_fold(Some(value)), LoopFold::All, "{value:?}");
+        }
+    }
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
