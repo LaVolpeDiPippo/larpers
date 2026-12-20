@@ -13,9 +13,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const FILE: &str = "warm-manifest-v1.bin";
+const REBUILD_FILE: &str = "warm-manifest-v1.rebuild";
 const MAGIC: &[u8; 8] = b"LARPWARM";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
@@ -104,6 +105,7 @@ struct State {
 
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 static FLUSHING: Mutex<()> = Mutex::new(());
+static REBUILDING: AtomicBool = AtomicBool::new(false);
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -131,24 +133,35 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 }
 
 /// Read the manifest only after the native device identity and cache scope
-/// are known. With no persistent driver cache, the ordinary path is used.
-pub(crate) fn load() {
+/// are known. An incompatible/missing manifest is rebuilt by the offline
+/// preloader from the actual driver blobs, in bounded child-process batches.
+pub(crate) fn load(offline_preload: bool) -> io::Result<()> {
     let mode = mode();
     if mode == Mode::Off || MANIFEST.get().is_some() {
-        return;
+        return Ok(());
     }
     let Some(dir) = super::blobs::scoped_dir() else {
         tracing::info!("pipeline warm manifest: off, no persistent adapter-scoped blob cache");
-        return;
+        return Ok(());
     };
     let Some(identity) = identity(&dir) else {
         tracing::warn!("pipeline warm manifest: off, build identity could not be established");
-        return;
+        return Ok(());
     };
     let path = dir.join(FILE);
     let bytes = std::fs::read(&path).unwrap_or_default();
-    let entries = decode(&bytes, &identity).unwrap_or_default();
+    let decoded = decode(&bytes, &identity);
+    let marker = dir.join(REBUILD_FILE);
+    let marker_exists = marker.is_file();
+    let rebuilding = rebuild_needed(decoded.is_some(), marker_exists, offline_preload);
+    if offline_preload && rebuilding && !marker_exists {
+        let mut file = File::create(&marker)?;
+        file.write_all(b"pipeline manifest rebuild pending")?;
+        file.sync_data()?;
+    }
+    let entries = decoded.unwrap_or_default();
     let count = entries.len();
+    REBUILDING.store(rebuilding, Ordering::Release);
     let loaded = Loaded {
         mode,
         path,
@@ -156,8 +169,38 @@ pub(crate) fn load() {
         state: Mutex::new(State { entries, dirty: false }),
     };
     if MANIFEST.set(loaded).is_ok() {
-        tracing::info!(entries = count, mode = ?mode, "pipeline warm manifest: loaded for this build and adapter");
+        if rebuilding {
+            tracing::warn!(
+                entries = count,
+                "pipeline warm manifest: rebuilding missing entries from cached driver blobs; completed batches remain resumable"
+            );
+        } else {
+            tracing::info!(entries = count, mode = ?mode, "pipeline warm manifest: loaded for this build and adapter");
+        }
     }
+    Ok(())
+}
+
+fn rebuild_needed(compatible: bool, marker_exists: bool, offline_preload: bool) -> bool {
+    marker_exists || (offline_preload && !compatible)
+}
+
+pub(crate) fn rebuilding() -> bool {
+    REBUILDING.load(Ordering::Acquire)
+}
+
+/// Remove the rebuild marker only after every eligible record was processed
+/// and its corresponding cache writes were flushed.
+pub(crate) fn finish_rebuild() -> io::Result<()> {
+    let Some(loaded) = MANIFEST.get() else { return Ok(()) };
+    let marker = loaded.path.with_file_name(REBUILD_FILE);
+    match std::fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    REBUILDING.store(false, Ordering::Release);
+    Ok(())
 }
 
 /// Source identity for the code which determines a pipeline key, its
@@ -376,6 +419,14 @@ mod tests {
         assert!(identity_environment_variable("LARP_NO_LIVE_QUADS"));
         assert!(identity_environment_variable("VKD3D_CONFIG"));
         assert!(!identity_environment_variable("PATH"));
+    }
+
+    #[test]
+    fn offline_manifest_rebuild_is_resumable_but_gameplay_never_starts_one() {
+        assert!(rebuild_needed(false, false, true));
+        assert!(rebuild_needed(true, true, true));
+        assert!(!rebuild_needed(true, false, true));
+        assert!(!rebuild_needed(false, false, false));
     }
 
     #[test]
