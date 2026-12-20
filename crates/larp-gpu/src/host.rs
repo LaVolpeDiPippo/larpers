@@ -14753,7 +14753,13 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);
-                    crate::residency_priority::set_resource(&self.device, b, crate::residency_priority::Priority::Elevated);
+                    if placed_heap.is_none() {
+                        crate::residency_priority::set_resource(
+                            &self.device,
+                            b,
+                            crate::residency_priority::Priority::Elevated,
+                        );
+                    }
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
