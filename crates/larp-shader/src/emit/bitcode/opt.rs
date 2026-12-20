@@ -82,6 +82,12 @@ const NON_UNIFORM_INDEX: u8 = 2;
 pub(crate) struct Usage {
     /// A wave or quad operation.
     pub wave_ops: bool,
+    /// A rasterizer-ordered view.
+    pub rovs: bool,
+    /// A discard operation.
+    pub discard: bool,
+    /// A UAV store, atomic, or counter update.
+    pub uav_writes: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
     /// A typed load of several components from a UAV.
@@ -1219,6 +1225,11 @@ impl Module {
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 if name.starts_with("wave") || name.starts_with("quad") {
                     u.wave_ops = true;
+                } else if name == "annotateHandle" {
+                    u.rovs |= annotation(V::Inst(i))
+                        .is_some_and(|(kind, _)| kind & 0x2000 != 0);
+                } else if name == "discard" {
+                    u.discard = true;
                 } else if name == "createHandleFromHeap" {
                     match args.get(2).and_then(|&s| self.int_k(s)) {
                         Some((_, 0)) => u.heap_views = true,
@@ -1226,6 +1237,14 @@ impl Module {
                     }
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                    u.uav_writes = true;
+                } else if name.starts_with("rawBufferStore")
+                    || name.starts_with("bufferStore")
+                    || name.starts_with("textureStore")
+                    || name.starts_with("atomic")
+                    || name == "bufferUpdateCounter"
+                {
+                    u.uav_writes = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
