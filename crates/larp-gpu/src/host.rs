@@ -777,10 +777,16 @@ fn shared_budget_pressure_for(budget: u64, used: u64, was_pressure: bool) -> boo
     headroom < reserve
 }
 
+/// Whether physical RAM is below its adaptive retention floor.
+static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// Whether the GPU's non-local/shared-memory budget is tight.
 static SHARED_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// Combined physical-RAM and GPU non-local-budget pressure for cache retention.
 static HOST_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn host_ram_pressure() -> bool {
+    HOST_RAM_PRESSURE.load(Ordering::Relaxed)
+}
 
 pub(crate) fn shared_memory_pressure() -> bool {
     SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed)
@@ -883,6 +889,7 @@ fn sweep() {
         .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, shared_was_pressure));
     SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
     let ram_pressure = !ram_ok;
+    HOST_RAM_PRESSURE.store(ram_pressure, Ordering::Relaxed);
     let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
     let pressure = ram_pressure || shared_pressure;
     crate::mips::sweep_host_memory(!pressure);
