@@ -251,6 +251,14 @@ pub fn join_edges() -> bool {
     *ON.get_or_init(|| windows_amd_switch("LARP_JOIN_EDGES"))
 }
 
+/// `LARP_LOOP_TAILS`: duplicate side-entered loop tails inside natural loops
+/// before latch shaping. This is AMD-specific by default because it targets
+/// register-pressure regressions in AMD's DXIL structurizer; `0` disables it.
+pub fn loop_tails() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_amd_switch("LARP_LOOP_TAILS"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
