@@ -69,6 +69,8 @@ pub(crate) struct Shader {
     container_len: usize,
     /// The original container is present in created-shaders.bin (or no catalog is configured).
     catalogued: AtomicBool,
+    /// Whether this compute shader is the special Xbox BVH builder (decoded once per content hash).
+    builder: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -120,6 +122,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Mutex::new(Some(Arc::from(bytes))),
                 container_len: bytes.len(),
                 catalogued: AtomicBool::new(false),
+                builder: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -147,6 +150,7 @@ pub(crate) fn shader_hashed_owned(stage: &'static str, bytes: Vec<u8>, full: bla
         container: Mutex::new(Some(container)),
         container_len: len,
         catalogued: AtomicBool::new(true),
+        builder: OnceLock::new(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
     });
@@ -172,6 +176,8 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// The Xbox BVH builder's spilled-user-data compute shader.
+    pub(crate) builder: bool,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
 }
@@ -478,6 +484,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        builder: false,
         replaced: false,
     }));
     Some(Arc::new(Shader {
@@ -488,6 +495,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Mutex::new(None),
         container_len: 0,
         catalogued: AtomicBool::new(true),
+        builder: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
     }))
@@ -529,12 +537,13 @@ fn native_half(
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
     });
+    let builder = programs.iter().any(larp_shader::spill::is_spilled);
     let used = programs
         .into_iter()
         .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, builder, replaced: false }
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -554,6 +563,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         stores_by_address: summary.stores_by_address,
         stores_images: summary.stores_images,
         threads: summary.threads,
+        builder: summary.builder,
         replaced: false,
     })
 }
@@ -563,22 +573,36 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// (`crate::bvh`), so its stages are dispatched only when those calls are not hooked. Its
 /// pipelines are created by the DLL as any other; none gets a host pipeline, and a dispatch of
 /// one is dropped (`draw.rs`).
+/// Whether a shared shader is the Xbox BVH builder. Compute shaders are
+/// classified once per content hash: most pipeline objects reuse the same
+/// stage containers, so decoding the XDAT program for every object is wasteful.
+fn is_structure_builder(shader: &Shader) -> bool {
+    *shader.builder.get_or_init(|| {
+        if shader.stage != "compute" {
+            return false;
+        }
+        // Translation (including a disk-cache hit) may already have supplied
+        // the authoritative result, even after the original container was shed.
+        if let Some(translated) = shader.translated.get().and_then(Option::as_ref) {
+            return translated.builder;
+        }
+        use larp_shader::{Container, FourCC};
+        let Some(container) = shader.source_container() else {
+            return false;
+        };
+        let Ok(c) = Container::parse(&container) else {
+            return false;
+        };
+        c.part(FourCC::DXIL)
+            .and_then(|part| larp_shader::native_programs(part.data).ok())
+            .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    })
+}
+
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use larp_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Some(container) = shader.source_container() else {
-        return false;
-    };
-    let Ok(c) = Container::parse(&container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    is_structure_builder(shader)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
