@@ -31,6 +31,18 @@ use shader_sources::source_files;
 use std::time::SystemTime;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LARP_BUILD_ID");
+    let id = std::env::var("LARP_BUILD_ID")
+        .ok()
+        .filter(|value| {
+            let bytes = value.as_bytes();
+            bytes.len() == 27
+                && bytes[..12].iter().all(u8::is_ascii_hexdigit)
+                && bytes[12] == b'-'
+                && bytes[13..].iter().all(u8::is_ascii_digit)
+        })
+        .unwrap_or_else(|| "dev".to_owned());
+    println!("cargo:rustc-env=LARP_BUILD_ID={id}");
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");

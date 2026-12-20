@@ -323,7 +323,12 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind, log_file: Option<&P
         !config::is_launcher_exe(&paths.larp_exe),
         "Core executable is set to the launcher itself. Select larp.exe or vodka.exe in Settings -> Game & Paths."
     );
-    let mut child = command(&paths.larp_exe);
+    let executable = if kind == Kind::Profile {
+        paths.larp_exe.clone()
+    } else {
+        crate::cpu::game_exe(&paths.larp_exe)
+    };
+    let mut child = command(&executable);
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -939,6 +944,11 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        if kind != Kind::Profile
+            && let Some(reason) = crate::cpu::zen5_fallback(&config.paths.larp_exe)
+        {
+            output.note(&reason);
+        }
         match kind {
             Kind::Play => {
                 let bindings = &config.paths.bindings;

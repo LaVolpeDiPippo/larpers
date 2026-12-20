@@ -180,7 +180,11 @@ enum Console {
     SeriesS,
 }
 
+#[used]
+static BUILD_ID: &str = concat!("LARP-BUILD-ID:", env!("LARP_BUILD_ID"), ";");
+
 fn main() -> Result<()> {
+    std::hint::black_box(BUILD_ID);
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

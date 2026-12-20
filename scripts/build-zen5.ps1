@@ -1,0 +1,93 @@
+[CmdletBinding()]
+param(
+    [string]$TargetDir = $env:CARGO_TARGET_DIR
+)
+
+$ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT') {
+    throw 'Build-Zen5.ps1 must run on Windows (MSVC).'
+}
+
+$repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
+if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
+$TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
+
+$commit = (& git -C $repo rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
+    throw 'Could not read the repository commit; run this script from a Git checkout.'
+}
+$buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+
+function Invoke-LarpBuild([string]$BuildTargetDir, [string]$RustFlags) {
+    $names = @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS', 'CARGO_TARGET_DIR', 'LARP_BUILD_ID')
+    $previous = @{}
+    foreach ($name in $names) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+
+    Push-Location -LiteralPath $repo
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = $RustFlags
+        $env:CARGO_TARGET_DIR = $BuildTargetDir
+        $env:LARP_BUILD_ID = $buildId
+
+        & cargo build --release --locked -p larp
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cargo build failed with exit code $LASTEXITCODE."
+        }
+    } finally {
+        $ErrorActionPreference = $preference
+        Pop-Location
+        foreach ($name in $names) {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        }
+    }
+}
+
+function Get-LarpBuildId([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Expected executable not found: $Path"
+    }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Path))
+    $ids = @(
+        [regex]::Matches($text, 'LARP-BUILD-ID:([0-9a-f]{12}-\d{14});') |
+            ForEach-Object { $_.Groups[1].Value } |
+            Select-Object -Unique
+    )
+    if ($ids.Count -ne 1) {
+        throw "$Path does not contain exactly one valid LARP build ID."
+    }
+    return $ids[0]
+}
+
+$general = Join-Path $TargetDir 'release\larp.exe'
+$zen5TargetDir = Join-Path $TargetDir 'znver5'
+$zen5Built = Join-Path $zen5TargetDir 'release\larp.exe'
+$zen5 = Join-Path $TargetDir 'release\larp-znver5.exe'
+
+Write-Host 'Building the standard x86-64-v3 executable...'
+Invoke-LarpBuild $TargetDir '-C target-cpu=x86-64-v3'
+if ((Get-LarpBuildId $general) -ne $buildId) {
+    throw 'The standard executable does not carry this build ID.'
+}
+
+Write-Host 'Building the AMD Zen 5 executable in a separate Cargo target directory...'
+Invoke-LarpBuild $zen5TargetDir '-C target-cpu=znver5'
+if ((Get-LarpBuildId $zen5Built) -ne $buildId) {
+    throw 'The Zen 5 executable does not carry this build ID.'
+}
+
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $zen5) | Out-Null
+Copy-Item -LiteralPath $zen5Built -Destination $zen5 -Force
+if ((Get-LarpBuildId $zen5) -ne $buildId) {
+    throw 'The copied Zen 5 executable failed its build-ID check.'
+}
+
+Write-Host "Both executables carry build ID $buildId."
+Write-Host "Standard: $general"
+Write-Host "Zen 5:    $zen5"
+Write-Host 'The launcher selects larp-znver5.exe only on a compatible AMD Zen 5 CPU.'
