@@ -699,6 +699,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM on the host in bytes. Used once to scale the default
+/// free-RAM reserve to the machine, rather than applying the same tiny floor
+/// to an 8 GiB and a 64 GiB system.
+fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -720,41 +732,63 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
-/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
-/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
-/// 147 MB of RAM resident — commit charge is not the resource that ran
-/// out.
+/// (`LARP_HOST_RAM_FLOOR_MB` overrides the default; `0` turns the gate off).
+/// The default is one eighth of physical RAM, bounded to 768--2,048 MiB, so
+/// a 16 GiB machine does not wait until Windows has almost exhausted RAM.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        let total_mb = total_physical_ram().map(|bytes| bytes >> 20);
+        host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref(), total_mb)
+    })
 }
 
-/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
-fn host_ram_floor_from(value: Option<&str>) -> u64 {
+/// Parses `LARP_HOST_RAM_FLOOR_MB`; when unset or invalid, use one eighth
+/// of physical RAM, bounded to 768--2,048 MiB (1,024 MiB if unknown).
+fn host_ram_floor_from(value: Option<&str>, total_mb: Option<u64>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or_else(|| total_mb.map_or(1024, |total| (total / 8).clamp(768, 2048)))
         .min(1 << 26)
 }
 
 /// Whether new host copies may be made with `avail` bytes of free
-/// physical RAM: always when the floor is off or RAM could not be asked
-/// (an unanswerable host counts as room, as in Kelvaroq's gate).
+/// physical RAM: always when the floor is off or RAM could not be asked.
 fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
     floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
 }
 
-/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
-/// run's floor and the RAM available at this moment. Consulted only
-/// where a copy is *optional* (a card-side shadow copy): paths that
-/// return host memory (uploads) are never gated on it.
-static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// Whether the process is close enough to its DXGI non-local budget that
+/// reusable host-side caches should be shed. Enter at 12.5% headroom and
+/// leave only after 20% headroom; small budgets use bounded absolute
+/// reserves so the thresholds remain useful below 2 GiB.
+fn shared_budget_pressure_for(budget: u64, used: u64, was_pressure: bool) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    let headroom = budget.saturating_sub(used);
+    let reserve = if was_pressure {
+        (budget / 5).max((budget / 3).min(384 << 20))
+    } else {
+        (budget / 8).max((budget / 4).min(256 << 20))
+    }
+    .min(budget)
+    .max(1);
+    headroom < reserve
+}
 
-/// Whether host RAM is below the retention floor, sampled by the once-per-second sweep.
-pub(crate) fn host_ram_pressure() -> bool {
-    HOST_RAM_PRESSURE.load(Ordering::Relaxed)
+/// Whether the system is under host-memory pressure (physical RAM or the
+/// GPU's non-local/shared-memory budget), sampled by the once-per-second sweep.
+static HOST_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn host_memory_pressure() -> bool {
+    HOST_MEMORY_PRESSURE.load(Ordering::Relaxed)
+}
+
+/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
+/// run's physical-RAM floor. Consulted only where a copy is optional.
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
 pub(crate) fn host_ram_ok() -> bool {
@@ -766,11 +800,29 @@ mod host_ram_floor_tests {
     use super::*;
 
     #[test]
-    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    fn the_ram_floor_scales_with_physical_memory_and_honours_overrides() {
+        assert_eq!(host_ram_floor_from(None, Some(16 * 1024)), 2048);
+        assert_eq!(host_ram_floor_from(None, Some(8 * 1024)), 1024);
+        assert_eq!(host_ram_floor_from(None, Some(4 * 1024)), 768);
+        assert_eq!(host_ram_floor_from(None, None), 1024);
+        assert_eq!(host_ram_floor_from(Some("512"), Some(16 * 1024)), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 "), Some(16 * 1024)), 0);
+        assert_eq!(host_ram_floor_from(Some("soon"), Some(16 * 1024)), 2048);
+    }
+
+    #[test]
+    fn the_non_local_budget_pressure_has_hysteresis() {
+        let gib = 1u64 << 30;
+        // Eight GiB budget: enter with one GiB headroom.
+        assert!(!shared_budget_pressure_for(8 * gib, 7 * gib, false));
+        assert!(shared_budget_pressure_for(8 * gib, (7 * gib) + 1, false));
+        // Once active, do not clear until the larger 20% reserve is restored.
+        assert!(shared_budget_pressure_for(8 * gib, 6 * gib, true));
+        assert!(!shared_budget_pressure_for(8 * gib, 6 * gib - 1, true));
+        // A missing budget is not interpreted as an exhausted one.
+        assert!(!shared_budget_pressure_for(0, u64::MAX, false));
+        // Usage beyond the budget must always trigger pressure.
+        assert!(shared_budget_pressure_for(8 * gib, 9 * gib, false));
     }
 
     #[test]
@@ -824,17 +876,23 @@ fn sweep() {
     }
     let available = available_physical_ram();
     let ram_ok = host_ram_ok_for(available, host_ram_floor_mb());
-    let pressure = !ram_ok;
-    let was_pressure = HOST_RAM_PRESSURE.swap(pressure, Ordering::Relaxed);
-    crate::mips::sweep_host_memory(ram_ok);
+    let shared = host().and_then(|h| h.video_memory()).map(|[_, _, budget, used]| (budget, used));
+    let was_pressure = HOST_MEMORY_PRESSURE.load(Ordering::Relaxed);
+    let shared_pressure = shared
+        .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, was_pressure));
+    let pressure = !ram_ok || shared_pressure;
+    HOST_MEMORY_PRESSURE.store(pressure, Ordering::Relaxed);
+    crate::mips::sweep_host_memory(!pressure);
     if pressure && !was_pressure {
         tracing::warn!(
             available_mb = available.map(|bytes| bytes >> 20),
             floor_mb = host_ram_floor_mb(),
-            "host RAM pressure: optional mip-read and GPU texture caches are being released"
+            shared_budget_mb = shared.map(|(budget, _)| budget >> 20),
+            shared_used_mb = shared.map(|(_, used)| used >> 20),
+            "host memory pressure: trimming reusable mip, upload and GPU texture caches"
         );
     } else if !pressure && was_pressure {
-        tracing::info!("host RAM headroom recovered: normal mip-read and GPU cache retention resumed");
+        tracing::info!("host memory headroom recovered: normal cache retention resumed");
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
