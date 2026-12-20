@@ -15334,21 +15334,21 @@ mod uniform_first_lane_switch_tests {
 
     #[test]
     fn defaults_to_native_windows_amd_only() {
-        assert!(uniform_first_lane_for(None, true, false));
-        assert!(!uniform_first_lane_for(None, false, false));
-        assert!(!uniform_first_lane_for(None, true, true));
+        assert!(uniform_first_lane_for(true, false, None));
+        assert!(!uniform_first_lane_for(false, false, None));
+        assert!(!uniform_first_lane_for(true, true, None));
     }
 
     #[test]
     fn explicit_overrides_take_precedence() {
         for on_wine in [false, true] {
             for is_amd in [false, true] {
-                assert!(uniform_first_lane_for(Some(" 1 "), is_amd, on_wine));
-                assert!(!uniform_first_lane_for(Some(" 0 "), is_amd, on_wine));
+                assert!(uniform_first_lane_for(is_amd, on_wine, Some(" 1 ")));
+                assert!(!uniform_first_lane_for(is_amd, on_wine, Some(" 0 ")));
             }
         }
-        assert!(uniform_first_lane_for(Some("invalid"), true, false));
-        assert!(!uniform_first_lane_for(Some("invalid"), false, false));
+        assert!(uniform_first_lane_for(true, false, Some("invalid")));
+        assert!(!uniform_first_lane_for(false, false, Some("invalid")));
     }
 }
 
