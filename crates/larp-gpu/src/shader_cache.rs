@@ -98,7 +98,7 @@ pub fn use_shader_cache(dir: PathBuf) {
                     .spawn(move || {
                         let Some(pack) = PACK.get() else { return };
                         let began = std::time::Instant::now();
-                        match pack.import_loose(&dir, loose_key, |bytes| decode(bytes).is_some().then_some(bytes)) {
+                        match pack.import_loose(&dir, loose_key, |bytes| decode(&bytes).is_some().then_some(bytes)) {
                             Ok(r) => tracing::info!(
                                 taken = r.taken,
                                 mb = r.bytes >> 20,
