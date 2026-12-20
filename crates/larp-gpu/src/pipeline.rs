@@ -506,6 +506,74 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
+/// Metadata for a replacement shader whose interface is taken from the console program.
+fn native_half(
+    host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+) -> Translated {
+    use larp_shader::HwStage;
+
+    let mut stores = programs.is_empty();
+    let mut stores_by_address = programs.is_empty();
+    let mut stores_images = programs.is_empty();
+    for program in &programs {
+        let (buffer, address, image) = write_traits(program);
+        stores |= buffer;
+        stores_by_address |= address;
+        stores_images |= image;
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
+    let threads = programs.iter().find_map(|p| match p.io {
+        larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
+        _ => None,
+    });
+    let used = programs
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used)
+        .unwrap_or_default();
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+}
+
+/// Conservative write classification for a replacement shader's original console program.
+fn write_traits(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
+    use larp_shader::gfx10::{Encoding, decode};
+
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    let (mut stores, mut stores_by_address, mut stores_images) = (false, false, false);
+    for instruction in &code {
+        let name = instruction.name();
+        match instruction.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                stores |= name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                let writes = name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                });
+                stores |= writes;
+                stores_by_address |= writes;
+            }
+            Encoding::Sop1 => {
+                let unknown_flow = name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"));
+                stores |= unknown_flow;
+                stores_by_address |= unknown_flow;
+            }
+            Encoding::Mimg => {
+                stores_images |= name.is_none_or(|n| n.contains("store") || n.contains("atomic"));
+            }
+            _ => {}
+        }
+    }
+    (stores, stores_by_address, stores_images)
+}
+
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
