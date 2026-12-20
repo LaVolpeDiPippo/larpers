@@ -48,6 +48,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_pipeline::pack::{Found as PackFound, Key as PackKey};
+use larp_pipeline::Pack;
 use windows::Win32::Graphics::Direct3D12::*;
 
 #[cfg(test)]
@@ -126,6 +128,8 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Compact cache-v06 index/data store for this adapter and driver.
+    pack: Option<Pack>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -144,12 +148,39 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        let pack = if crate::perf_flags::cache_pack() {
+            entries.as_ref().and_then(|dir| match Pack::open(dir, "blobs") {
+                Ok(pack) => {
+                    tracing::info!(
+                        entries = pack.len(),
+                        writable = pack.writable(),
+                        dead_mb = pack.dead_bytes() >> 20,
+                        "pipeline blobs: cache-v06 pack opened"
+                    );
+                    Some(pack)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "pipeline blobs: cache-v06 pack unavailable; keeping loose files");
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        Self { entries, pack, pending: Arc::default() }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
+        }
+        if let (Some(pack), Some(key)) = (&self.pack, blob_key(name)) {
+            if pack.contains(&key) {
+                return true;
+            }
+            if pack.imported() {
+                return false;
+            }
         }
         self.entries.as_ref().is_some_and(|dir| {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
@@ -164,7 +195,7 @@ fn store() -> Option<&'static Store> {
         return None;
     }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
-    Some(STORE.get_or_init(|| {
+    let store = STORE.get_or_init(|| {
         let scope = match native {
             Some(identity) => Scope::NativeWindows(*identity),
             None => {
@@ -180,7 +211,9 @@ fn store() -> Option<&'static Store> {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
-    }))
+    });
+    start_pack_workers();
+    Some(store)
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there
@@ -415,6 +448,31 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
 /// the first 16 bytes of its blake3 hash; the blob follows.
 const TAG: &[u8; 8] = b"VICBLOB1";
 const HEADER: usize = 8 + 8 + 16;
+
+fn blob_key(name: &str) -> Option<PackKey> {
+    if name.len() != 32 || !name.is_ascii() {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, pair) in name.as_bytes().chunks_exact(2).enumerate() {
+        key[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+fn loose_blob_key(prefix: &str, rest: &str) -> Option<PackKey> {
+    blob_key(&format!("{prefix}{rest}"))
+}
+
+fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() <= HEADER || &bytes[..8] != TAG {
+        return None;
+    }
+    let payload = &bytes[HEADER..];
+    let length = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    (length == payload.len() as u64 && bytes[16..HEADER] == blake3::hash(payload).as_bytes()[..16])
+        .then_some(payload)
+}
 
 fn header(blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
