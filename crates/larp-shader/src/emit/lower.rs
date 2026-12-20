@@ -443,6 +443,9 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// Jump-closed loops whose iteration-limit check is folded into a natural exit:
+    /// exit block -> (loop header, block outside the loop).
+    folded: HashMap<usize, (usize, usize)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3106,6 +3109,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            folded: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -3798,6 +3802,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.fold_limits();
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -14706,6 +14711,16 @@ impl<'a> Lower<'a> {
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
                 Term::Br(self.block[t].expect("reachable"))
             }
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.folded.values().any(|&(header, _)| header == t) =>
+            {
+                // The jump still increments the count, but its matching natural exit
+                // owns the limit check so every lane can reach a group barrier after it.
+                let _ = self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -14800,6 +14815,23 @@ impl<'a> Lower<'a> {
                         }
                     }
                     _ => cond,
+                };
+                // A jump-closed loop's limit belongs on the natural exit, not
+                // on the jump: a lane stopped at the latch must not leave the
+                // program before the rest of its group reaches a later barrier.
+                let cond = match self.folded.get(&b).copied() {
+                    Some((header, out)) => {
+                        let (count, _) = self.counters[&header];
+                        let limit = self.iteration_limit();
+                        if out == taken {
+                            let stop = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }
+                    None => cond,
                 };
                 // A back edge is taken only below the iteration limit.
                 let back =
@@ -14982,6 +15014,119 @@ impl<'a> Lower<'a> {
             named => named,
         };
         self.s.m.i32(limit)
+    }
+
+    /// Whether a branch already counts a single-predecessor loop latch through
+    /// the AMD/NVIDIA-safe `LARP_LOOP_EXIT` path. `LOOP_FOLD` must not move
+    /// that same limit check a second time.
+    fn branch_has_folded_latch(&self, block: usize) -> bool {
+        let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[block] else {
+            return false;
+        };
+        self.folded_latch(block, taken, not_taken).is_some()
+            || self.folded_latch(block, not_taken, taken).is_some()
+    }
+
+    /// Whether one of this block's reachable predecessors already owns a
+    /// `LARP_LOOP_EXIT` latch-fold for it.
+    fn loop_latch_is_folded(&self, latch: usize) -> bool {
+        self.x.p.blocks[latch]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&from| self.block[from].is_some())
+            .any(|from| self.branch_has_folded_latch(from))
+    }
+
+    /// Move the iteration-limit check of jump-closed loops onto a branch that
+    /// every pass through the loop reaches. This is enabled by default only for
+    /// non-pixel programs containing a group barrier: a lane must not return
+    /// before the barrier while the remaining lanes wait there.
+    fn fold_limits(&mut self) {
+        let (p, st) = (self.x.p, self.x.st);
+        let has_barrier = || {
+            !self.s.pixel
+                && p.blocks
+                    .iter()
+                    .any(|block| block.insts.iter().any(|instruction| instruction.name() == "s_barrier"))
+        };
+        match super::loop_fold() {
+            super::LoopFold::Off => return,
+            super::LoopFold::Barriers if !has_barrier() => return,
+            _ => {}
+        }
+
+        let n = p.blocks.len();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; n];
+        for (i, &block) in order.iter().enumerate() {
+            index[block] = i;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let parent = idom[b];
+            if parent == usize::MAX || parent == b {
+                return false;
+            }
+            b = parent;
+        };
+
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for header in headers {
+            let latches: Vec<usize> = p.blocks[header]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&pred| index[pred] != usize::MAX && index[header] <= index[pred])
+                .collect();
+            if latches.is_empty()
+                || !latches.iter().all(|&latch| {
+                    st.exits[latch] == LaneExit::Jump(header)
+                        && !self.loop_latch_is_folded(latch)
+                })
+            {
+                continue;
+            }
+
+            // Walk backwards from the latches to find the natural loop body.
+            let mut body = vec![false; n];
+            body[header] = true;
+            let mut stack = latches.clone();
+            while let Some(block) = stack.pop() {
+                if body[block] || index[block] == usize::MAX {
+                    continue;
+                }
+                body[block] = true;
+                stack.extend(p.blocks[block].preds.iter().copied());
+            }
+
+            // Choose the latest branch in reverse postorder which dominates every
+            // latch and sends one side out of the natural loop.
+            let way = (0..n)
+                .filter(|&exit| {
+                    body[exit]
+                        && !self.folded.contains_key(&exit)
+                        && !self.branch_has_folded_latch(exit)
+                })
+                .filter(|&exit| latches.iter().all(|&latch| dominates(exit, latch)))
+                .filter_map(|exit| match st.exits[exit] {
+                    LaneExit::Branch { taken, not_taken, .. }
+                        if body[taken] != body[not_taken] =>
+                    {
+                        Some((exit, if body[taken] { not_taken } else { taken }))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(exit, _)| index[exit]);
+
+            if let Some((exit, outside)) = way {
+                self.folded.insert(exit, (header, outside));
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
