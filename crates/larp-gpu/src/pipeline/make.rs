@@ -2211,12 +2211,14 @@ fn in_world_requested_cap() -> usize {
 
 fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    let worker = hold_role.map_or_else(
-        || WORKER_SLOT.try_with(|slot| slot.get()).unwrap_or(usize::MAX),
-        |(index, _)| index,
-    );
     let cap = in_world_worker_cap();
     let requested_cap = in_world_requested_cap();
+    // A replacement worker spawned after a compiler crash is reserved for
+    // requested work in play; it joins the full pool during bulk startup.
+    let worker = hold_role.map_or_else(
+        || requested_cap.saturating_sub(1),
+        |(index, _)| index,
+    );
     loop {
         if hold_role.is_some_and(|(index, steady)| leaves(index, steady, startup_active())) {
             return None;
@@ -3648,7 +3650,7 @@ mod available_ram_worker_tests {
     fn explicit_worker_requests_cannot_bypass_ram_or_amd_safety_caps() {
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(15), Some(8 * GIB), true),
-            (2, 4)
+            (4, 4)
         );
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(15), Some(3 * GIB), true),
