@@ -2316,10 +2316,11 @@ mod repeated_raw_read_tests {
         let address = module.i32(16);
         let element = module.undef(i32_ty);
         let align = module.i32(4);
+        let first_mask = module.i8(1);
         let first = module.call(
             block,
             raw,
-            vec![zero, zero, address, element, module.i8(1), align],
+            vec![zero, zero, address, element, first_mask, align],
         );
         module.extract(block, first, 0);
 
@@ -2330,10 +2331,11 @@ mod repeated_raw_read_tests {
             module.call(block, write, vec![]);
         }
 
+        let second_mask = module.i8(3);
         let second = module.call(
             block,
             raw,
-            vec![zero, zero, address, element, module.i8(3), align],
+            vec![zero, zero, address, element, second_mask, align],
         );
         let second_lane = module.extract(block, second, 1);
         module.terminate(block, Term::Ret);
