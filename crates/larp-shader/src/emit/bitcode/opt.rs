@@ -485,6 +485,112 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+            self.narrow_raw_loads();
+        }
+    }
+
+    /// Returns the component width of a byte-addressed raw buffer read that
+    /// can safely be narrowed. Structured reads, unknown masks, and reads
+    /// with an undefined address retain their original form.
+    fn raw_read_width(&self, value: V) -> Option<u32> {
+        let V::Inst(id) = value else { return None };
+        let Op::Call(function, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        if !matches!(
+            self.funcs[*function as usize].name.as_str(),
+            "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32"
+        ) {
+            return None;
+        }
+        let [_, _, address, element, mask, align] = args.as_slice() else {
+            return None;
+        };
+        let is_undef = |value: V| {
+            matches!(value, V::Const(index) if matches!(self.consts[index as usize].1, Const::Undef))
+        };
+        if !is_undef(*element)
+            || is_undef(*address)
+            || !self.int_k(*align).is_some_and(|(bits, bytes)| bits == 32 && bytes >= 4)
+        {
+            return None;
+        }
+        match self.int_k(*mask) {
+            Some((8, 1)) => Some(1),
+            Some((8, 3)) => Some(2),
+            Some((8, 7)) => Some(3),
+            Some((8, 15)) => Some(4),
+            _ => None,
+        }
+    }
+
+    /// Reduce a raw load's component mask to the highest component actually
+    /// extracted. DXIL rawBufferLoad returns a vector plus status: any
+    /// aggregate/status use prevents narrowing because it observes the whole
+    /// result. The mask remains contiguous from component zero as required
+    /// by the intrinsic.
+    fn narrow_raw_loads(&mut self) {
+        let reached = self.reached();
+        let mut used_lanes = vec![0u8; self.insts.len()];
+        for (block, data) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            for &phi in &data.phis {
+                for_each_operand(&self.insts[phi as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        used_lanes[source as usize] = 0xff;
+                    }
+                });
+            }
+            for &id in &data.body {
+                if let Op::Extract(V::Inst(source), lane) = self.insts[id as usize].op {
+                    if lane <= 3 {
+                        if used_lanes[source as usize] != 0xff {
+                            used_lanes[source as usize] |= 1u8 << lane;
+                        }
+                    } else {
+                        used_lanes[source as usize] = 0xff;
+                    }
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        used_lanes[source as usize] = 0xff;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(source), _, _)) = data.term {
+                used_lanes[source as usize] = 0xff;
+            }
+        }
+
+        for block in 0..self.blocks.len() {
+            if !reached[block] {
+                continue;
+            }
+            let body_len = self.blocks[block].body.len();
+            for position in 0..body_len {
+                let id = self.blocks[block].body[position];
+                let lanes = used_lanes[id as usize];
+                if lanes == 0 || lanes == 0xff {
+                    continue;
+                }
+                let Some(original_width) = self.raw_read_width(V::Inst(id)) else {
+                    continue;
+                };
+                let highest_lane = 31 - u32::from(lanes).leading_zeros();
+                if highest_lane + 1 >= original_width {
+                    continue;
+                }
+                let mask = ((1u32 << (highest_lane + 1)) - 1) as u8;
+                let mask_value = self.i8(mask);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[4] = mask_value;
+                }
+            }
+        }
     }
 
     /// Per function: what a call of it does.
@@ -1590,6 +1696,81 @@ impl Module {
     }
 }
 
+
+#[cfg(test)]
+mod narrow_raw_load_tests {
+    use super::*;
+
+    fn raw_load(lanes: &[u32], aggregate_use: bool, address_defined: bool) -> (Module, V) {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let void = module.void();
+        let i32_ty = module.int(32);
+        let i8_ty = module.int(8);
+        let f32_ty = module.float();
+        let result_ty = module.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32_ty, f32_ty, f32_ty, f32_ty, i32_ty],
+        );
+        let raw_ty = module.func_ty(result_ty, vec![]);
+        module.ptr(raw_ty);
+        let raw = module.function(
+            "dx.op.rawBufferLoad.f32",
+            raw_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let sink_ty = module.func_ty(void, vec![result_ty]);
+        module.ptr(sink_ty);
+        let sink = module.function("test.aggregate.sink", sink_ty, Some(Attr::NoUnwind), false);
+
+        let zero = module.i32(0);
+        let address = if address_defined { module.i32(16) } else { module.undef(i32_ty) };
+        let element = module.undef(i32_ty);
+        let mask = module.i8(15);
+        let align = module.i32(4);
+        let read = module.call(block, raw, vec![zero, zero, address, element, mask, align]);
+        for &lane in lanes {
+            module.extract(block, read, lane);
+        }
+        if aggregate_use {
+            module.call(block, sink, vec![read]);
+        }
+        module.terminate(block, Term::Ret);
+        (module, read)
+    }
+
+    #[test]
+    fn narrows_to_the_highest_extracted_component() {
+        let (mut module, read) = raw_load(&[2], false, true);
+        module.narrow_raw_loads();
+        let width = module.raw_read_width(read).expect("a valid raw read");
+        assert_eq!(width, 3);
+        let V::Inst(id) = read else { panic!() };
+        let Op::Call(_, args) = &module.insts[id as usize].op else { panic!() };
+        assert_eq!(module.int_k(args[4]), Some((8, 7)));
+    }
+
+    #[test]
+    fn keeps_full_mask_for_aggregate_or_status_uses() {
+        for (lanes, aggregate_use) in [(&[0, 1][..], true), (&[4][..], false)] {
+            let (mut module, read) = raw_load(lanes, aggregate_use, true);
+            module.narrow_raw_loads();
+            let V::Inst(id) = read else { panic!() };
+            let Op::Call(_, args) = &module.insts[id as usize].op else { panic!() };
+            assert_eq!(module.int_k(args[4]), Some((8, 15)));
+        }
+    }
+
+    #[test]
+    fn leaves_reads_with_unknown_addresses_unchanged() {
+        let (mut module, read) = raw_load(&[0], false, false);
+        module.narrow_raw_loads();
+        let V::Inst(id) = read else { panic!() };
+        let Op::Call(_, args) = &module.insts[id as usize].op else { panic!() };
+        assert_eq!(module.int_k(args[4]), Some((8, 15)));
+    }
+}
 
 #[cfg(test)]
 mod inst_set_tests {
