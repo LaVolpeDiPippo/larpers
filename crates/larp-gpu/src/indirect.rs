@@ -403,8 +403,6 @@ fn validate_layout(
 /// The four parts [`bound_split`] makes cover 262,140 groups in x.
 /// This is enough for the native 4K final-gather workload (32,400 tiles
 /// with up to eight groups per tile), while retaining the D3D12 per-axis limit.
-const splitCapacity: u32 = 4 * 65_535;
-
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
 pub(crate) const SPLIT: u32 = 4;
