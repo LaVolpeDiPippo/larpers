@@ -112,6 +112,11 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency_priority::set_heap(
+        &host.device,
+        &heap,
+        crate::residency_priority::Priority::Elevated,
+    );
     // A heap of buffers in the card's memory: Elevated, as jaxe's
     // `buffer_heap` (`crate::residency_priority`).
     crate::host::name(&heap, || "small host copies, a heap of them".to_owned());
