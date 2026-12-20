@@ -884,7 +884,6 @@ fn sweep() {
     SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
     let ram_pressure = !ram_ok;
     let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
-    HOST_RAM_PRESSURE.store(ram_pressure, Ordering::Relaxed);
     let pressure = ram_pressure || shared_pressure;
     crate::mips::sweep_host_memory(!pressure);
     if pressure && !was_pressure {
