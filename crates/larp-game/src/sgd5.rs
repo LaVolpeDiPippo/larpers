@@ -146,7 +146,7 @@ mod header_tests {
     use super::record_headers;
 
     fn header(at: usize, n: u32, repeated: u32, unpacked: u32) -> Vec<u8> {
-        let mut bytes = vec![0; at + n as usize];
+        let mut bytes = vec![0; at + (n as usize).max(12)];
         bytes[at - 4..at].copy_from_slice(&n.to_le_bytes());
         bytes[at..at + 4].copy_from_slice(&0x000D_DCE7u32.to_le_bytes());
         bytes[at + 4..at + 8].copy_from_slice(&repeated.to_le_bytes());
