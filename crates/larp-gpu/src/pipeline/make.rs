@@ -3328,6 +3328,7 @@ mod tests {
             container: Default::default(),
             container_len: 0,
             catalogued: std::sync::atomic::AtomicBool::new(true),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
