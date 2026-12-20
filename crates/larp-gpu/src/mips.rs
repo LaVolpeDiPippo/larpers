@@ -2086,7 +2086,9 @@ impl Store {
             }
         }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let target = if crate::host::host_memory_pressure() {
+        // This cache is local GPU memory: physical host-RAM pressure
+        // does not imply that the local VRAM target should be lowered.
+        let target = if crate::host::host_ram_pressure() {
             f.target_under_host_pressure()
         } else {
             f.target()
