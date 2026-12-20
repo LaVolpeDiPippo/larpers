@@ -424,7 +424,7 @@ mod sampler {
                     over(g[0], false),
                 ));
                 memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+                if g[1][1] >= 1 << 29 || crate::host::shared_memory_pressure() {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
                         format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
