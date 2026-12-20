@@ -367,6 +367,8 @@ struct Lower<'a> {
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
+    /// Keep a first-lane read visible to AMD's compiler when a VGPR is wave-uniform.
+    uniform_first_lane: bool,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -2173,6 +2175,31 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// `LARP_UNIFORM_FIRST_LANE`: preserve `WaveReadLaneFirst` for values that the
+/// whole-wave analysis proves uniform. AMD's compiler can treat VGPR results
+/// from memory loads as divergent without this explicit scalarization, causing
+/// excessive VGPR and scratch spilling. Enabled by default on native Windows AMD;
+/// `0`/ `1` override it.
+pub fn uniform_first_lane_enabled() -> bool {
+    uniform_first_lane_for(
+        host_is_amd(),
+        super::on_wine(),
+        std::env::var("LARP_UNIFORM_FIRST_LANE").ok().as_deref(),
+    )
+}
+
+pub(super) fn uniform_first_lane_for(
+    is_amd: bool,
+    on_wine: bool,
+    override_val: Option<&str>,
+) -> bool {
+    match override_val.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => is_amd && !on_wine,
+    }
+}
+
 /// Whether dynamic, uniform pixel-shader heap indices are scalarized before the heap clamp.
 /// Windows AMD drivers can miscompile a VGPR descriptor index in `createHandleFromHeap`
 /// (RDNA 2/3/4, including the Tourist Trap pair in #2711); WaveReadLaneFirst keeps the
@@ -2939,6 +2966,17 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        // A compute wave that already maps to one host wave can use the same
+        // uniformity analysis without the split-wave64 exchange path. This
+        // lets generic AMD compute shaders retain scalarization for memory loads.
+        if exchange.is_none()
+            && matches!(x.native.io, StageIo::Cs(_))
+            && (s.wave_size == Some(if p.wave64 { 64 } else { 32 })
+                || !p.wave64 && host_uses_wave32())
+            && insts().any(|i| i.name() == "v_readfirstlane_b32")
+        {
+            alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+        }
         Lower {
             s,
             x,
@@ -3012,7 +3050,14 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
-            alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
+            alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get()
+                || exchange.is_none() && matches!(x.native.io, StageIo::Cs(_))
+            {
+                alike
+            } else {
+                None
+            },
+            uniform_first_lane: uniform_first_lane_enabled(),
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
             own_bits,
@@ -11266,10 +11311,14 @@ impl<'a> Lower<'a> {
                     }),
                     _ => true,
                 };
-                if alike && self.alike.is_some() {
-                    // Every lane of the console wave holds the same there (`alike`), inside
-                    // EXEC or not: the first lane's value is this lane's own. No other lane
-                    // is asked, so it does not matter which lanes the host runs together.
+                if alike && self.alike.is_some() && v.dpp.is_none() && v.sdwa.is_none() {
+                    // Every lane of the console wave holds the same there (`alike`).
+                    // Preserve the scalar read on AMD when requested: otherwise LLVM
+                    // may keep a memory-loaded VGPR divergent and spill it.
+                    if self.uniform_first_lane {
+                        let (first, _) = self.first_lane(a, None);
+                        return int(self, self.helper_reads_own(a, first));
+                    }
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);
@@ -15277,6 +15326,30 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+
+#[cfg(test)]
+mod uniform_first_lane_switch_tests {
+    use super::uniform_first_lane_for;
+
+    #[test]
+    fn defaults_to_native_windows_amd_only() {
+        assert!(uniform_first_lane_for(None, true, false));
+        assert!(!uniform_first_lane_for(None, false, false));
+        assert!(!uniform_first_lane_for(None, true, true));
+    }
+
+    #[test]
+    fn explicit_overrides_take_precedence() {
+        for on_wine in [false, true] {
+            for is_amd in [false, true] {
+                assert!(uniform_first_lane_for(Some(" 1 "), is_amd, on_wine));
+                assert!(!uniform_first_lane_for(Some(" 0 "), is_amd, on_wine));
+            }
+        }
+        assert!(uniform_first_lane_for(Some("invalid"), true, false));
+        assert!(!uniform_first_lane_for(Some("invalid"), false, false));
+    }
+}
 
 #[cfg(test)]
 mod rdna4_switch_tests {
