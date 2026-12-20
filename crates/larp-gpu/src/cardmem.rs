@@ -151,6 +151,9 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Increased at each refreshed sample. A failed allocation can return
+    /// its reservation only to the sample that admitted it.
+    generation: u64,
     /// Card-memory copies admitted since this sample. Kept under LOOK's
     /// mutex so a refresh cannot reset the counter during a placement.
     placed: u64,
@@ -161,6 +164,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     at: None,
     figures: None,
     heaps: 0,
+    generation: 0,
     placed: 0,
 });
 
@@ -184,6 +188,7 @@ fn refresh_look(l: &mut Look) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    l.generation = l.generation.wrapping_add(1);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -264,9 +269,8 @@ fn placement_limit(figures: Figures) -> u64 {
 
 /// Admission limit for a CPU-mapped, GPU-local window. When the DXGI
 /// non-local budget is under pressure, allow these no-staging copies to use
-/// up to 90% of the local budget (still bounded by the layer's target).
-/// This deliberately does not relax ordinary mirrored buffers: those retain
-/// their system-memory staging copy and cannot relieve non-local usage.
+/// up to 90% of the local budget, never below the existing conservative
+/// limit. Ordinary mirrors retain their system-memory staging copy.
 fn mapped_placement_limit(figures: Figures, shared_pressure: bool) -> u64 {
     let normal = placement_limit(figures);
     if shared_pressure {
@@ -276,37 +280,73 @@ fn mapped_placement_limit(figures: Figures, shared_pressure: bool) -> u64 {
     }
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`). Admission and accounting
-/// share LOOK's lock, so a concurrent refresh cannot erase a placement
-/// between the budget check and its increment.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
-    let Some(figures) = look.figures else { return true };
-    let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
-    if used > u128::from(placement_limit(figures)) {
-        return false;
-    }
-    look.placed = look.placed.saturating_add(bytes);
-    true
+/// A temporary reservation in the current budget sample. Failed D3D12
+/// allocations return their reservation; successful ones keep it until the
+/// next DXGI usage sample includes the allocation.
+pub(crate) struct Placement {
+    bytes: u64,
+    generation: u64,
+    committed: bool,
 }
 
-/// Whether a mapped window may live directly in CPU-visible local VRAM
-/// (`GPU_UPLOAD`/BAR) rather than falling back to a second system-memory
-/// buffer. This path can remove one non-local allocation entirely, so it
-/// receives a larger local budget only while that non-local budget is tight.
-pub(crate) fn may_map(bytes: u64) -> bool {
+impl Placement {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if look.generation == self.generation {
+            look.placed = look.placed.saturating_sub(self.bytes);
+        }
+    }
+}
+
+fn reserve(bytes: u64, limit: u64) -> Option<Placement> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    let Some(figures) = look.figures else { return true };
+    let generation = look.generation;
+    let Some(figures) = look.figures else {
+        return Some(Placement { bytes: 0, generation, committed: false });
+    };
+    let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
+    if used > u128::from(limit) {
+        return None;
+    }
+    look.placed = look.placed.saturating_add(bytes);
+    Some(Placement { bytes, generation, committed: false })
+}
+
+/// Reserve local VRAM for the optional device-local side of a mirrored title buffer.
+pub(crate) fn reserve_card(bytes: u64) -> Option<Placement> {
+    let limit = {
+        let look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        look.figures.map_or(u64::MAX, placement_limit)
+    };
+    reserve(bytes, limit)
+}
+
+/// Reserve local VRAM for a CPU-mapped window. It can replace a separate
+/// non-local host allocation, so its limit adapts to DXGI shared-budget pressure.
+pub(crate) fn reserve_mapped(bytes: u64) -> Option<Placement> {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(figures) = look.figures else {
+        return Some(Placement { bytes: 0, generation: look.generation, committed: false });
+    };
+    let generation = look.generation;
     let limit = mapped_placement_limit(figures, crate::host::shared_memory_pressure());
     let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
     if used > u128::from(limit) {
-        return false;
+        return None;
     }
     look.placed = look.placed.saturating_add(bytes);
-    true
+    Some(Placement { bytes, generation, committed: false })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
