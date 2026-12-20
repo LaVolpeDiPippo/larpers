@@ -278,17 +278,17 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !crate::host::host_ram_ok() {
         return None;
     }
-    // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
+    // Reserve local VRAM before making the optional GPU-side copy. The
+    // reservation is rolled back automatically if the cap or D3D12 allocation fails.
+    let placement = crate::cardmem::reserve_card(size)?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
+    if buffer.is_some() {
+        placement.commit();
+    } else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
@@ -379,11 +379,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_map(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    let Some(placement) = crate::cardmem::reserve_mapped(size) else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -392,6 +393,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
+        placement.commit();
     }
     made
 }
