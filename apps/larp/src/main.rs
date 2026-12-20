@@ -18,6 +18,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod preload;
+mod prepare;
 mod record_room;
 mod run;
 mod shader;
@@ -146,6 +147,14 @@ enum Command {
     },
     /// Warm recorded shader translations and D3D12 pipelines offline, without loading the game.
     Preload,
+    /// Scan game files and warm the persistent shader-translation cache (does not build pipelines).
+    #[command(after_help = translate::ENV_HELP)]
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Worker threads (default: at most 2; maximum: 4).
+        #[arg(long)]
+        jobs: Option<std::num::NonZeroUsize>,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -253,6 +262,9 @@ fn main() -> Result<()> {
             )
         }
         Command::Preload => preload::run(),
+        Command::PrepareShaders { paths, jobs } => {
+            prepare::run(paths, jobs.map(std::num::NonZeroUsize::get))
+        },
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]

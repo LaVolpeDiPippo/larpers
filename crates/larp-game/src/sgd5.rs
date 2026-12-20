@@ -86,26 +86,44 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 }
 
 /// Every record in an SGD5 file, in file order.
+/// Record marker offsets and packed record lengths, without borrowing or
+/// inflating the record bodies. Used by the streaming shader discovery pass.
+pub fn record_headers(file: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    memchr::memmem::find_iter(file, &MARKER)
+        .filter_map(|at| header(file, at).map(|(packed, _)| (at, packed)))
+}
+
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
 }
 
-fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+fn header(file: &[u8], at: usize) -> Option<(usize, usize)> {
     let u32_at = |o: usize| {
-        file.get(o..o + 4)
+        let end = o.checked_add(4)?;
+        file.get(o..end)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
-    let n = u32_at(at.checked_sub(4)?)?;
-    let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    if at < 6 {
         return None;
     }
+    let n = u32_at(at.checked_sub(4)?)?;
+    let unpacked_size = u32_at(at.checked_add(8)?)?;
+    if u32_at(at.checked_add(4)?)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+        return None;
+    }
+    Some((n, unpacked_size))
+}
+
+fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+    let (n, unpacked_size) = header(file, at)?;
     let nul = at.checked_sub(6)?;
+    let packed_start = at.checked_add(12)?;
+    let packed_end = at.checked_add(n)?;
     Some(Record {
         offset: at,
         name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
-        packed: file.get(at + 12..at + n)?,
+        packed: file.get(packed_start..packed_end)?,
         unpacked_size,
     })
 }
@@ -120,4 +138,36 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+
+#[cfg(test)]
+mod header_tests {
+    use super::record_headers;
+
+    fn header(at: usize, n: u32, repeated: u32, unpacked: u32) -> Vec<u8> {
+        let mut bytes = vec![0; at + n as usize];
+        bytes[at - 4..at].copy_from_slice(&n.to_le_bytes());
+        bytes[at..at + 4].copy_from_slice(&0x000D_DCE7u32.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&repeated.to_le_bytes());
+        bytes[at + 8..at + 12].copy_from_slice(&unpacked.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn record_headers_read_sizes_without_requiring_payload_decode() {
+        let bytes = header(16, 13, 13, 4096);
+        assert_eq!(record_headers(&bytes).collect::<Vec<_>>(), [(16, 13)]);
+    }
+
+    #[test]
+    fn record_headers_reject_bad_lengths_and_unbounded_output() {
+        for bytes in [
+            header(16, 13, 12, 4096),
+            header(16, 11, 11, 4096),
+            header(16, 13, 13, 64 << 20 | 1),
+        ] {
+            assert!(record_headers(&bytes).next().is_none());
+        }
+    }
 }

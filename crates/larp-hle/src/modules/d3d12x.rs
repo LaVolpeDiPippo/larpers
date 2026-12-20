@@ -42,6 +42,21 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
+/// Warm one container's translated shader entry without creating its pipeline.
+pub fn warm_shader_container(container: &[u8]) -> Result<(), String> {
+    larp_gpu::shader_cache::warm_container(container)
+}
+
+/// Flush translated shader-cache entries before an offline preparation process exits.
+pub fn flush_shader_cache() {
+    larp_gpu::shader_cache::flush();
+}
+
+/// Whether the runtime's persistent translation cache is ready.
+pub fn shader_cache_ready() -> bool {
+    larp_gpu::shader_cache::cache_ready()
+}
+
 pub use larp_gpu::pipeline::{preload_recorded_pipelines, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

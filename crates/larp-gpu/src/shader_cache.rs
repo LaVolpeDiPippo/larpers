@@ -35,6 +35,17 @@ const LEARNED_FILE: &str = "no-live-quads-learned.txt";
 static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps translated shaders in `dir` from now on.
+/// Translate a container through the same persistent cache used by the runtime.
+/// This warms the translation entry only; it does not create a D3D12 pipeline.
+pub fn warm_container(container: &[u8]) -> Result<(), String> {
+    host_shader(container).map(drop)
+}
+
+/// Whether the persistent shader cache was opened successfully.
+pub fn cache_ready() -> bool {
+    CACHE.get().is_some()
+}
+
 pub fn use_shader_cache(dir: PathBuf) {
     let learned_path = dir.join(LEARNED_FILE);
     let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
