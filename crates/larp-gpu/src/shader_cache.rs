@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, NativeSummary, StaticSampler, UserData};
+use larp_shader::native::ResourceType;
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -169,26 +170,39 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// The translation of a console shader container, from the cache when
-/// there is one.
+/// The translated host shader, from the cache when there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    host_shader_with_summary(container).map(|(shader, _)| shader)
+}
+
+/// The translated shader plus native metadata needed by pipeline creation.
+pub(crate) fn host_shader_with_summary(
+    container: &[u8],
+) -> Result<(HostShader, NativeSummary), String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_summary(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
 
-/// The quad mask variant of a pixel program's translation
-/// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
+/// The quad-mask variant, without the native metadata.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    host_shader_quad_masked_with_summary(container).map(|(shader, _)| shader)
+}
+
+/// The quad-mask variant plus its native metadata.
+pub(crate) fn host_shader_quad_masked_with_summary(
+    container: &[u8],
+) -> Result<(HostShader, NativeSummary), String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::translate_quad_masked_with_summary(c).map_err(|e| e.to_string())
+    };
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<(HostShader, NativeSummary), String> + Send + Sync,
+) -> Result<(HostShader, NativeSummary), String> {
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -214,19 +228,19 @@ struct Translate<F> {
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl<F: Fn(&[u8]) -> Result<(HostShader, NativeSummary), String> + Send + Sync> Converter for Translate<F> {
     fn id(&self) -> &'static str {
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3 adds native-program metadata to the translated shader entry.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
+        let (shader, summary) = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        Ok(encode(&shader, &summary))
     }
 }
 
@@ -267,8 +281,8 @@ fn cached(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+    translate: impl Fn(&[u8]) -> Result<(HostShader, NativeSummary), String> + Send + Sync,
+) -> Result<(HostShader, NativeSummary), String> {
     // Only the learned shaders get a different cache key; learning one
     // crash must not invalidate translations for every other program.
     let learned = larp_shader::emit::learned_takes(container);
@@ -303,7 +317,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -339,8 +353,28 @@ fn root_type(code: u32) -> RootType {
     }
 }
 
+fn resource_code(kind: ResourceType) -> u32 {
+    match kind {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(value) => 4 + u32::from(value),
+    }
+}
+
+fn resource_kind(code: u32) -> Option<ResourceType> {
+    Some(match code {
+        0 => ResourceType::Srv,
+        1 => ResourceType::Sampler,
+        2 => ResourceType::Cbv,
+        3 => ResourceType::Uav,
+        value => ResourceType::Other(u8::try_from(value.checked_sub(4)?).ok()?),
+    })
+}
+
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+fn encode(s: &HostShader, summary: &NativeSummary) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -414,10 +448,37 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+
+    let flags = u32::from(summary.stores)
+        | (u32::from(summary.stores_by_address) << 1)
+        | (u32::from(summary.stores_images) << 2)
+        | (u32::from(summary.builder) << 3)
+        | (u32::from(summary.threads.is_some()) << 4);
+    word(&mut out, flags);
+    if let Some([x, y, z]) = summary.threads {
+        for value in [x, y, z] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, summary.used.len() as u32);
+    for used in &summary.used {
+        for value in [
+            resource_code(used.kind),
+            root_code(used.root),
+            used.table_offset_dwords,
+            used.lower_bound,
+            used.stride,
+            u32::from(used.dwords),
+            u32::from(used.user_data),
+            u32::from(used.slot),
+        ] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+fn decode(bytes: &[u8]) -> Option<(HostShader, NativeSummary)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -499,22 +560,57 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-    })
+
+    let flags = r.word()?;
+    let threads = if flags & (1 << 4) != 0 {
+        Some([r.word()?, r.word()?, r.word()?])
+    } else {
+        None
+    };
+    let n = r.word()? as usize;
+    if n > 65_536 {
+        return None;
+    }
+    let mut used = Vec::with_capacity(n);
+    for _ in 0..n {
+        used.push(larp_shader::native::UsedResource {
+            kind: resource_kind(r.word()?)?,
+            root: root_type(r.word()?),
+            table_offset_dwords: r.word()?,
+            lower_bound: r.word()?,
+            stride: r.word()?,
+            dwords: u8::try_from(r.word()?).ok()?,
+            user_data: u8::try_from(r.word()?).ok()?,
+            slot: u8::try_from(r.word()?).ok()?,
+        });
+    }
+    let summary = NativeSummary {
+        used,
+        stores: flags & 1 != 0,
+        stores_by_address: flags & 2 != 0,
+        stores_images: flags & 4 != 0,
+        builder: flags & 8 != 0,
+        threads,
+    };
+    r.0.is_empty().then_some((
+        HostShader {
+            stage,
+            dxil,
+            user_data,
+            samplers,
+            static_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+        },
+        summary,
+    ))
 }
 
 #[cfg(test)]
