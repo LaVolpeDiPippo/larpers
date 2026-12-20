@@ -193,15 +193,29 @@ impl Pending {
         if world_candidate && !world {
             self.world.store(false, Ordering::Relaxed);
         }
+        let offline_preload = OFFLINE_PRELOAD.load(Ordering::Relaxed);
+        let rebuilding_manifest = offline_preload && super::manifest::rebuilding();
+        // When rebuilding an incompatible manifest, only trust entries that
+        // were already rehydrated in an earlier batch. Missing entries must
+        // go through the normal cached-blob load so their actual names can be
+        // recorded before the next process batch starts.
+        let mut expected = if rebuilding_manifest {
+            super::manifest::expected(&self.key)
+        } else {
+            None
+        };
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && !world
-            && (OFFLINE_PRELOAD.load(Ordering::Relaxed)
-                || if self.computes() {
-                    *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
-                } else {
-                    !drawn
-                });
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+            && (if offline_preload {
+                !rebuilding_manifest || expected.is_some()
+            } else if self.computes() {
+                *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
+            } else {
+                !drawn
+            });
+        if warming && expected.is_none() {
+            expected = super::manifest::expected(&self.key);
+        }
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -299,10 +313,14 @@ impl Pending {
             made = describe();
         }
         let compute = made.is_some() && self.computes();
-        if drawn && made.is_some() {
+        if drawn && made.is_some() && !offline_preload {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || world || {
+        // The offline child exits after writing the blob. It has no title
+        // dispatches or draws that require a resident PSO, so release compute
+        // and drawn pipelines too; this bounds memory while rehydrating a
+        // large manifest.
+        let keep = made.is_none() || (!offline_preload && (compute || drawn || world)) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -506,6 +524,10 @@ enum PreloadStop {
 /// work and stop earlier, at 4 GiB, so they cannot consume the game's reserve.
 const PRELOAD_DRAWN_FLOOR: u64 = 2 << 30;
 const PRELOAD_UNSEEN_FLOOR: u64 = 4 << 30;
+// Loading an existing driver blob is lighter than compiling a new PSO. During
+// a manifest rehydration, retain a 2 GiB physical/commit reserve and release
+// every offline PSO after its blob name has been recorded.
+const PRELOAD_REBUILD_FLOOR: u64 = 2 << 30;
 const PRELOAD_CARD_TENTHS: u64 = 6;
 const PRELOAD_SAMPLE_STRIDE: u64 = 32;
 
@@ -606,7 +628,14 @@ static PRELOAD_SKIPPED_MANIFEST: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_SKIPPED_POLICY: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(drawn: bool) -> Result<(), PreloadStop> {
-    let floor = if drawn { PRELOAD_DRAWN_FLOOR } else { PRELOAD_UNSEEN_FLOOR };
+    let rebuilding = OFFLINE_PRELOAD.load(Ordering::Relaxed) && super::manifest::rebuilding();
+    let floor = if rebuilding {
+        PRELOAD_REBUILD_FLOOR
+    } else if drawn {
+        PRELOAD_DRAWN_FLOOR
+    } else {
+        PRELOAD_UNSEEN_FLOOR
+    };
     PRELOAD.allows(
         drawn,
         floor,
@@ -1287,7 +1316,7 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        super::manifest::load();
+        let _ = super::manifest::load(false);
         let list = super::created::list();
         let mut stored = super::created::ListedShaders::load();
         let with_variant = super::created::quads();
@@ -1543,8 +1572,13 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
             "Exhaustive offline preload requires LARP_WARM_MANIFEST=1 so completed batches can be skipped safely. Remove an override that sets it to off or verify, then retry.".to_owned(),
         );
     }
-    super::manifest::load();
+    super::manifest::load(true)
+        .map_err(|error| format!("Could not prepare the offline pipeline manifest: {error}"))?;
     OFFLINE_PRELOAD.store(true, Ordering::Relaxed);
+    tracing::info!(
+        rebuilding_manifest = super::manifest::rebuilding(),
+        "offline preload: manifest state ready"
+    );
     let list = super::created::list();
     if list.is_empty() {
         write_offline_progress("failed", 0, began);
@@ -1691,6 +1725,10 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         policy_excluded,
         PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed),
     );
+    if deferred == 0 && true_failures == 0 {
+        super::manifest::finish_rebuild()
+            .map_err(|error| format!("Could not finish the offline pipeline manifest rebuild: {error}"))?;
+    }
     let final_phase = if deferred > 0 || policy_excluded > 0 || true_failures > 0 {
         "completed_partial"
     } else {
