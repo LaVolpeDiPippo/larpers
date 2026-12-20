@@ -363,6 +363,28 @@ pub(crate) fn share_pool() -> bool {
     })
 }
 
+/// Pack small GPU-side host copies into 256 KiB heaps on AMD cards below
+/// 17 GiB of reported budget. `LARP_PACK_COPIES=1|0` overrides the card rule.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+        }),
+    })
+}
+
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < ALIAS_SHARE_UNDER
+}
+
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
@@ -469,6 +491,15 @@ mod growth_accounting_tests {
         assert!(alias_share_for_budget(16 << 30));
         assert!(!alias_share_for_budget(17 << 30));
         assert_eq!(SHARE_UNDER, 10 << 30);
+    }
+
+    #[test]
+    fn small_copy_packing_is_limited_to_amd_cards_up_to_16_gib() {
+        assert!(packs_on(true, 8 << 30));
+        assert!(packs_on(true, 15 << 30));
+        assert!(packs_on(true, 16 << 30));
+        assert!(!packs_on(true, 17 << 30));
+        assert!(!packs_on(false, 8 << 30));
     }
 
     #[test]
