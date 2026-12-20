@@ -27,8 +27,9 @@
 //! done with it when the use nears the target, in this order:
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
-//! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//! - CPU-mapped windows may use local VRAM instead of a separate system-memory
+//!   copy ([`reserve_mapped`]), while ordinary mirrored buffers use
+//!   ([`reserve_card`]) and retain the conservative local-memory limit;
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
