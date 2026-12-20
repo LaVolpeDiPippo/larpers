@@ -444,7 +444,7 @@ mod growth_accounting_tests {
         let f = figures(16 << 30, 0);
         let normal = placement_limit(f);
         let under_pressure = mapped_placement_limit(f, true);
-        assert_eq!(normal, 12 << 30 | (4 << 29)); // 80% of 16 GiB.
+        assert_eq!(normal, (16u64 << 30) / 10 * 8); // 80% of 16 GiB.
         assert_eq!(under_pressure, (16 << 30) / 10 * 9);
         assert!(under_pressure > normal);
         assert!(under_pressure <= f.target());
@@ -452,7 +452,7 @@ mod growth_accounting_tests {
     }
 
     #[test]
-    fn mapped_window_admission_never_exceeds_the_local_budget_target() {
+    fn mapped_window_limit_remains_bounded_for_small_budgets() {
         let f = figures(512 << 20, 0);
         let limit = mapped_placement_limit(f, true);
         assert!(limit <= f.budget);
