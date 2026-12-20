@@ -2088,6 +2088,16 @@ impl Queue {
         Some((prev == NOT_QUEUED, first_new))
     }
 
+    /// Claims only a pipeline explicitly requested by a draw or dispatch.
+    /// Workers above the background in-world cap use this lane so they can
+    /// unblock a visible frame without draining the whole preload queue.
+    fn pop_requested(&mut self) -> Option<Arc<Pending>> {
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        Some(p)
+    }
+
     fn pop(&mut self) -> Option<Arc<Pending>> {
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -2149,13 +2159,59 @@ fn start(p: &Arc<Pending>, priority: u8) -> bool {
 /// A worker checks its hold role while holding the queue lock. The hold
 /// transition takes the same lock before waking sleepers, so an extra worker
 /// cannot miss the transition and claim one more in-game pipeline.
+/// Bulk compilation is allowed to use the full worker pool while input is
+/// held, render phases are being built, or an offline catalog is rehydrated.
+fn bulk_building() -> bool {
+    HOLD.load(Ordering::Relaxed)
+        || AT_PHASES.load(Ordering::Relaxed)
+        || OFFLINE_PRELOAD.load(Ordering::Relaxed)
+}
+
+/// The background worker cap during gameplay, based on measured CPU compute
+/// rather than the number of logical processors alone.
+fn in_world_worker_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default = larp_core::cpu::tuning().in_world;
+        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|value| value.max(1))
+            .unwrap_or(default);
+        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+        cap
+    })
+}
+
+/// Extra workers may drain requested pipelines, but never background preloads.
+fn in_world_requested_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        larp_core::cpu::tuning().in_world_requested.max(in_world_worker_cap())
+    })
+}
+
 fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let worker = hold_role.map_or_else(
+        || WORKER_SLOT.try_with(|slot| slot.get()).unwrap_or(usize::MAX),
+        |(index, _)| index,
+    );
+    let cap = in_world_worker_cap();
+    let requested_cap = in_world_requested_cap();
     loop {
         if hold_role.is_some_and(|(index, steady)| leaves(index, steady, startup_active())) {
             return None;
         }
-        if let Some(p) = queue.pop() {
+        let popped = if bulk_building() || worker < cap {
+            queue.pop()
+        } else if worker < requested_cap {
+            queue.pop_requested()
+        } else {
+            None
+        };
+        if let Some(p) = popped {
             return Some(p);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2294,8 +2350,8 @@ fn wait_for_commit(worker: usize) {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
-    let env_val = std::env::var("LARP_PRELOAD_THREADS")
+    let env_val = std::env::var("LARP_PIPELINE_WORKERS")
+        .or_else(|_| std::env::var("LARP_PRELOAD_THREADS"))
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
     let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -2308,7 +2364,10 @@ fn worker_count() -> (usize, usize) {
     };
     let (mut workers, mut while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => {
+            let cpu = larp_core::cpu::tuning();
+            (default_workers_for(&cpu, ram_gib), hold_workers_for(&cpu, ram_gib))
+        }
     };
     // AMD's compiler can crash under broad parallel compile load. The hard
     // AMD and memory limits below apply to automatic and explicit requests.
@@ -2356,9 +2415,8 @@ fn total_ram_gib() -> Option<u64> {
 /// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
 /// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
 /// 11.5 GB with 13 GB of the PC's memory still free.
-fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
-    cpu_target.min(memory_cap(ram_gib)).max(2)
+fn default_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_steady.min(memory_cap(ram_gib)).max(2)
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -2378,8 +2436,8 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 /// ([`holding_input`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
-fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+fn hold_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> usize {
+    cpu.compile_burst.min(memory_cap(ram_gib)).max(default_workers_for(cpu, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
