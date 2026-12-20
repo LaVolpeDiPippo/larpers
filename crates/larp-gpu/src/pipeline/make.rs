@@ -3661,6 +3661,11 @@ mod available_ram_worker_tests {
             (4, 4)
         );
         assert_eq!(
+            safe_worker_counts((12, 12), 12, Some(31), Some(24 * GIB), true),
+            (8, 8),
+            "AMD compiler safety remains capped at eight; the in-world scheduler separately limits background work"
+        );
+        assert_eq!(
             safe_worker_counts((1, 1), 12, Some(15), Some(8 * GIB), true),
             (1, 1)
         );
