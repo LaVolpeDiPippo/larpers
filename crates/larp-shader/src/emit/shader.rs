@@ -1144,6 +1144,11 @@ impl Shader {
         if super::join_edges() {
             self.m.skip_empty_edges();
         }
+        // Duplicate side-entered loop tails before latch unification: AMD's
+        // structurizer otherwise carries path state through loop iterations.
+        if super::loop_tails() {
+            self.m.duplicate_loop_tails();
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
