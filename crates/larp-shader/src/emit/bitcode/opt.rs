@@ -41,10 +41,11 @@
 //! the translation and so of the shader cache's key.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, FxHasher, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V,
+    for_each_operand, pred, successors,
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
@@ -111,6 +112,229 @@ enum Key {
     Call(u32, Vec<V>),
     Gep(Ty, V, Vec<V>),
     Load(V),
+}
+
+/*
+ * Value-numbering set used by the dominator walk. Unlike HashMap<Key, V>,
+ * it hashes an instruction in place: calls and GEPs no longer allocate a
+ * cloned Vec<V> for every lookup. Backward-shift deletion keeps the table
+ * tombstone-free when leaving a dominator subtree.
+ */
+const EMPTY_SLOT: u32 = u32::MAX;
+
+#[derive(Debug)]
+enum Lookup {
+    Hit(V),
+    Inserted(u64),
+    Unkeyable,
+}
+
+struct KeyCtx<'a> {
+    insts: &'a [Inst],
+    types: &'a [TypeDef],
+}
+
+#[inline]
+fn inst_key_hash(ctx: &KeyCtx<'_>, i: u32) -> Option<u64> {
+    let inst = &ctx.insts[i as usize];
+    let mut h = FxHasher::default();
+    match &inst.op {
+        Op::Bin(op, a, b) => {
+            let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                && matches!(&ctx.types[inst.ty.0 as usize], TypeDef::Int(_));
+            let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+            h.add(0);
+            h.add(u64::from(*op as u8));
+            a.hash(&mut h);
+            b.hash(&mut h);
+        }
+        Op::Cast(op, v) => {
+            h.add(1);
+            h.add(u64::from(*op as u8));
+            h.add(u64::from(inst.ty.0));
+            v.hash(&mut h);
+        }
+        Op::Cmp(p, a, b) => {
+            h.add(2);
+            h.add(u64::from(*p));
+            a.hash(&mut h);
+            b.hash(&mut h);
+        }
+        Op::Select(c, t, f) => {
+            h.add(3);
+            c.hash(&mut h);
+            t.hash(&mut h);
+            f.hash(&mut h);
+        }
+        Op::Extract(a, n) => {
+            h.add(4);
+            a.hash(&mut h);
+            h.add(u64::from(*n));
+        }
+        Op::Call(f, args) => {
+            h.add(5);
+            h.add(u64::from(*f));
+            h.add(args.len() as u64);
+            for arg in args {
+                arg.hash(&mut h);
+            }
+        }
+        Op::Gep(ty, p, idx) => {
+            h.add(6);
+            h.add(u64::from(ty.0));
+            p.hash(&mut h);
+            h.add(idx.len() as u64);
+            for index in idx {
+                index.hash(&mut h);
+            }
+        }
+        Op::Load(p) => {
+            h.add(7);
+            p.hash(&mut h);
+        }
+        _ => return None,
+    }
+    Some(h.finish())
+}
+
+#[inline]
+fn inst_key_eq(ctx: &KeyCtx<'_>, a_idx: u32, b_idx: u32) -> bool {
+    let a = &ctx.insts[a_idx as usize];
+    let b = &ctx.insts[b_idx as usize];
+    match (&a.op, &b.op) {
+        (Op::Bin(op_a, x_a, y_a), Op::Bin(op_b, x_b, y_b)) => {
+            if op_a != op_b {
+                return false;
+            }
+            let commutes_a = matches!(op_a, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                && matches!(&ctx.types[a.ty.0 as usize], TypeDef::Int(_));
+            let commutes_b = matches!(op_b, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                && matches!(&ctx.types[b.ty.0 as usize], TypeDef::Int(_));
+            let (x_a, y_a) = if commutes_a && y_a < x_a { (*y_a, *x_a) } else { (*x_a, *y_a) };
+            let (x_b, y_b) = if commutes_b && y_b < x_b { (*y_b, *x_b) } else { (*x_b, *y_b) };
+            x_a == x_b && y_a == y_b
+        }
+        (Op::Cast(op_a, v_a), Op::Cast(op_b, v_b)) => {
+            op_a == op_b && a.ty == b.ty && v_a == v_b
+        }
+        (Op::Cmp(p_a, x_a, y_a), Op::Cmp(p_b, x_b, y_b)) => {
+            p_a == p_b && x_a == x_b && y_a == y_b
+        }
+        (Op::Select(c_a, t_a, f_a), Op::Select(c_b, t_b, f_b)) => {
+            c_a == c_b && t_a == t_b && f_a == f_b
+        }
+        (Op::Extract(x_a, n_a), Op::Extract(x_b, n_b)) => x_a == x_b && n_a == n_b,
+        (Op::Call(f_a, args_a), Op::Call(f_b, args_b)) => f_a == f_b && args_a == args_b,
+        (Op::Gep(ty_a, p_a, idx_a), Op::Gep(ty_b, p_b, idx_b)) => {
+            ty_a == ty_b && p_a == p_b && idx_a == idx_b
+        }
+        (Op::Load(p_a), Op::Load(p_b)) => p_a == p_b,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct InstSet {
+    slots: Vec<(u64, u32)>,
+    len: usize,
+}
+
+impl InstSet {
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, EMPTY_SLOT); new_cap];
+        for &(hash, inst) in &self.slots {
+            if inst == EMPTY_SLOT {
+                continue;
+            }
+            let mut slot = (hash as usize) & mask;
+            while next[slot].1 != EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (hash, inst);
+        }
+        self.slots = next;
+    }
+
+    fn get_or_insert(&mut self, ctx: &KeyCtx<'_>, i: u32) -> Lookup {
+        let Some(hash) = inst_key_hash(ctx, i) else {
+            return Lookup::Unkeyable;
+        };
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let (found_hash, found_inst) = self.slots[slot];
+                if found_inst == EMPTY_SLOT {
+                    if (self.len + 1) * 10 < self.slots.len() * 7 {
+                        self.slots[slot] = (hash, i);
+                        self.len += 1;
+                        return Lookup::Inserted(hash);
+                    }
+                    break;
+                }
+                if found_hash == hash && inst_key_eq(ctx, found_inst, i) {
+                    return Lookup::Hit(V::Inst(found_inst));
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        self.grow();
+        let mask = self.slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.slots[slot].1 != EMPTY_SLOT {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot] = (hash, i);
+        self.len += 1;
+        Lookup::Inserted(hash)
+    }
+
+    fn remove(&mut self, hash: u64, inst: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let current = self.slots[slot].1;
+            debug_assert_ne!(current, EMPTY_SLOT, "InstSet::remove of absent entry");
+            if current == EMPTY_SLOT {
+                return;
+            }
+            if current == inst {
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        let mut hole = slot;
+        let mut next = (hole + 1) & mask;
+        loop {
+            let (next_hash, next_inst) = self.slots[next];
+            if next_inst == EMPTY_SLOT {
+                break;
+            }
+            let ideal = (next_hash as usize) & mask;
+            let hole_distance = hole.wrapping_sub(ideal) & mask;
+            let next_distance = next.wrapping_sub(ideal) & mask;
+            if hole_distance < next_distance {
+                self.slots[hole] = (next_hash, next_inst);
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        self.slots[hole] = (0, EMPTY_SLOT);
+        self.len -= 1;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.len > 0 {
+            self.slots.fill((0, EMPTY_SLOT));
+            self.len = 0;
+        }
+    }
 }
 
 /// The blocks reached from the entry, each after the blocks that dominate
@@ -828,23 +1052,23 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known = InstSet::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read = InstSet::default();
         let mut alt_read: HashMap<(Key, u8), V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Vec<(Key, u8)>, Learned),
+            Leave(Vec<(u64, u32)>, Vec<(Key, u8)>, Learned),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, alt_keys, learned) => {
-                    for k in keys {
-                        known.remove(&k);
+                Step::Leave(entries, alt_keys, learned) => {
+                    for (hash, inst) in entries {
+                        known.remove(hash, inst);
                     }
                     for k in alt_keys {
                         alt_known.remove(&k);
@@ -858,7 +1082,7 @@ impl Module {
                     continue;
                 }
             };
-            let mut added = Vec::new();
+            let mut added: Vec<(u64, u32)> = Vec::new();
             let mut alt_added = Vec::new();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
@@ -954,9 +1178,13 @@ impl Module {
                     Effect::Reads => fixed.is_some_and(|every| self.fixed_read(i, every)),
                     _ => false,
                 };
-                if unchanging && let Some(key) = self.key(i) {
-                    if let Some(&first) = known.get(&key) {
-                        if !kinds_apart(&index_kinds, i, first) {
+                if unchanging {
+                    let ctx = KeyCtx {
+                        insts: &self.insts,
+                        types: &self.types,
+                    };
+                    match known.get_or_insert(&ctx, i) {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
                             }
@@ -964,29 +1192,33 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        // The first expression has the other kind. Keep one
-                        // canonical expression for this key and this kind.
-                        let slot = (key.clone(), index_kinds[i as usize]);
-                        if let Some(&same_kind) = alt_known.get(&slot) {
-                            repl[i as usize] = Some(same_kind);
-                            changed = true;
-                            continue;
+                        Lookup::Hit(_) => {
+                            // Keep a second representative only when one
+                            // heap-index kind must not be merged with another.
+                            if let Some(key) = self.key(i) {
+                                let slot = (key, index_kinds[i as usize]);
+                                if let Some(&same_kind) = alt_known.get(&slot) {
+                                    repl[i as usize] = Some(same_kind);
+                                    changed = true;
+                                    continue;
+                                }
+                                alt_known.insert(slot.clone(), V::Inst(i));
+                                alt_added.push(slot);
+                            }
                         }
-                        alt_known.insert(slot.clone(), V::Inst(i));
-                        alt_added.push(slot);
-                    } else {
-                        known.insert(key.clone(), V::Inst(i));
-                        added.push(key);
+                        Lookup::Inserted(hash) => added.push((hash, i)),
+                        Lookup::Unkeyable => {}
                     }
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
-                if passes & LOADS != 0
-                    && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
-                {
-                    if let Some(&first) = read.get(&key) {
-                        if !kinds_apart(&index_kinds, i, first) {
+                if passes & LOADS != 0 && matches!(class, Effect::Reads | Effect::Lanes) {
+                    let ctx = KeyCtx {
+                        insts: &self.insts,
+                        types: &self.types,
+                    };
+                    match read.get_or_insert(&ctx, i) {
+                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
                             }
@@ -994,15 +1226,18 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        let slot = (key.clone(), index_kinds[i as usize]);
-                        if let Some(&same_kind) = alt_read.get(&slot) {
-                            repl[i as usize] = Some(same_kind);
-                            changed = true;
-                            continue;
+                        Lookup::Hit(_) => {
+                            if let Some(key) = self.key(i) {
+                                let slot = (key, index_kinds[i as usize]);
+                                if let Some(&same_kind) = alt_read.get(&slot) {
+                                    repl[i as usize] = Some(same_kind);
+                                    changed = true;
+                                    continue;
+                                }
+                                alt_read.insert(slot, V::Inst(i));
+                            }
                         }
-                        alt_read.insert(slot, V::Inst(i));
-                    } else {
-                        read.insert(key, V::Inst(i));
+                        Lookup::Inserted(_) | Lookup::Unkeyable => {}
                     }
                 }
                 if class == Effect::Writes {
@@ -1355,6 +1590,51 @@ impl Module {
     }
 }
 
+
+#[cfg(test)]
+mod inst_set_tests {
+    use super::*;
+
+    #[test]
+    fn value_numbering_finds_commuted_integer_ops_and_removes_entries() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let left = module.i32(17);
+        let right = module.i32(29);
+        let first = module.bin(block, Bin::Add, left, right);
+        let commuted = module.bin(block, Bin::Add, right, left);
+        let different = module.bin(block, Bin::Sub, left, right);
+        let (V::Inst(first_id), V::Inst(commuted_id), V::Inst(different_id)) =
+            (first, commuted, different)
+        else {
+            panic!("arithmetic instructions must produce SSA values");
+        };
+
+        let context = KeyCtx {
+            insts: &module.insts,
+            types: &module.types,
+        };
+        let mut set = InstSet::default();
+        let hash = match set.get_or_insert(&context, first_id) {
+            Lookup::Inserted(hash) => hash,
+            other => panic!("first insert: {other:?}"),
+        };
+        assert!(matches!(
+            set.get_or_insert(&context, commuted_id),
+            Lookup::Hit(V::Inst(id)) if id == first_id
+        ));
+        assert!(matches!(
+            set.get_or_insert(&context, different_id),
+            Lookup::Inserted(_)
+        ));
+
+        set.remove(hash, first_id);
+        assert!(matches!(
+            set.get_or_insert(&context, commuted_id),
+            Lookup::Inserted(_)
+        ));
+    }
+}
 
 #[cfg(test)]
 mod amd_heap_index_tests {
