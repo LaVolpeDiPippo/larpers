@@ -1943,6 +1943,12 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Retention tier: the lower tier is released first.
+    tier: u8,
+    /// Unseen-eviction deadline, when RX 9000 mip residency is active.
+    deadline: Option<u64>,
+    /// Reuse count: repeated visibility grants a longer unseen grace.
+    reuses: u8,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1952,8 +1958,10 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
-    /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    /// Kept textures ordered by tier, then least-recently kept.
+    kept: BTreeMap<(u8, u64), Name>,
+    /// Fine textures ordered by unseen deadline, then keep sequence.
+    evict_at: BTreeMap<(u64, u64), Name>,
     tick: u64,
     kept_bytes: u64,
     /// Bytes dropped that the system may count still: submissions started
@@ -1985,8 +1993,12 @@ impl Store {
             return None;
         }
         if s.users == 0 {
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.tier, s.since));
+            if let Some(deadline) = s.deadline.take() {
+                self.evict_at.remove(&(deadline, s.since));
+            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            s.reuses = s.reuses.saturating_add(1).min(MAX_REUSE_DOUBLINGS);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2006,11 +2018,27 @@ impl Store {
                 add(NOT_INDEXED, 1);
                 return false;
             }
-            self.kept.remove(&s.since);
+            self.kept.remove(&(s.tier, s.since));
+            if let Some(deadline) = s.deadline {
+                self.evict_at.remove(&(deadline, s.since));
+            }
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(
+            name,
+            Stored {
+                hosted: hosted.clone(),
+                key,
+                users: 1,
+                since: 0,
+                bytes: 0,
+                tier: TIER_FINE,
+                deadline: None,
+                reuses: 0,
+                hashes,
+            },
+        );
         true
     }
 
@@ -2027,9 +2055,22 @@ impl Store {
             self.by_name.remove(&name);
             return;
         };
+        let view = view_residency();
+        let tier = kept_tier(
+            bytes,
+            name.first,
+            view.enabled && is_probe_or_volume(s.hosted.desc()),
+            smart_trim(),
+            view,
+        );
+        let kept_frame = if view.enabled { crate::frame::current() } else { 0 };
+        let deadline = unseen_deadline(kept_frame, tier, s.reuses, view);
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
-        self.kept.insert(self.tick, name);
+        (s.since, s.bytes, s.tier, s.deadline) = (self.tick, bytes, tier, deadline);
+        self.kept.insert((tier, self.tick), name);
+        if let Some(deadline) = deadline {
+            self.evict_at.insert((deadline, self.tick), name);
+        }
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -2046,6 +2087,9 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        if view_residency().enabled {
+            self.evict_unseen(frame);
+        }
         if self.looked == frame {
             // Enforce an explicit cap on every keep, not just the first one
             // in a frame: a frame can release many textures after this check.
@@ -2098,10 +2142,34 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let goal = smart_trim_goal(asked, heaps, smart_trim());
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        while free < goal {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// Drops fine textures whose unseen deadline passed, soonest first.
+    fn evict_unseen(&mut self, frame: u64) {
+        while let Some((&(deadline, since), &name)) = self.evict_at.first_key_value() {
+            if frame < deadline {
+                break;
+            }
+            self.evict_at.pop_first();
+            let tier = self.by_name.get(&name).map_or(TIER_FINE, |s| s.tier);
+            if self.kept.remove(&(tier, since)).is_some()
+                && let Some(s) = self.by_name.remove(&name)
+            {
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(DROPPED, 1);
+                add(DROPPED_BYTES, s.bytes);
+                add(VIEW_EVICTED, 1);
+                add(VIEW_EVICTED_BYTES, s.bytes);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
+                crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+            }
         }
     }
 
@@ -2110,6 +2178,9 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
+        if let Some(deadline) = s.deadline {
+            self.evict_at.remove(&(deadline, s.since));
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -2136,6 +2207,179 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+/// Accepts an explicit on/off value; an unset value leaves the RDNA4 default.
+fn parse_switch(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// RDNA4 keeps trim bursts bounded and drops small cached textures last.
+fn smart_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_switch(std::env::var("LARP_SMART_TRIM").ok().as_deref())
+            .unwrap_or_else(larp_shader::emit::host_is_rdna4);
+        if on {
+            tracing::info!(
+                "kept mip levels: trim goal capped at max(heaps/4, 256 MB), textures <= 256 KB dropped last (LARP_SMART_TRIM)"
+            );
+        }
+        on
+    })
+}
+
+const SMART_TRIM_FLOOR: u64 = 256 << 20;
+const SMALL_KEPT_BYTES: u64 = 256 << 10;
+const TIER_FINE: u8 = 0;
+const TIER_COARSE: u8 = 1;
+const TIER_PROBE: u8 = 2;
+const TIER_SMALL: u8 = 3;
+const STREAM_BANDS: u32 = 4;
+const DEFAULT_VIEW_UNSEEN_FRAMES: u64 = 60;
+const MAX_VIEW_UNSEEN_FRAMES: u64 = 36_000;
+const DEFAULT_VIEW_KEEP_LEVELS: u32 = 2;
+const MAX_REUSE_DOUBLINGS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewResidencyConfig {
+    enabled: bool,
+    unseen_frames: u64,
+    keep_levels: u32,
+}
+
+#[cfg(test)]
+impl ViewResidencyConfig {
+    const OFF: Self = Self {
+        enabled: false,
+        unseen_frames: DEFAULT_VIEW_UNSEEN_FRAMES,
+        keep_levels: DEFAULT_VIEW_KEEP_LEVELS,
+    };
+}
+
+/// RDNA4 drops unused fine 2D textures after a grace period while retaining
+/// coarse mip bands, probe/volume textures, and small interface textures.
+fn view_residency() -> ViewResidencyConfig {
+    static CFG: std::sync::OnceLock<ViewResidencyConfig> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let cfg = parse_view_residency(
+            std::env::var("LARP_VIEW_RESIDENCY").ok().as_deref(),
+            std::env::var("LARP_VIEW_UNSEEN_FRAMES").ok().as_deref(),
+            std::env::var("LARP_VIEW_KEEP_LEVELS").ok().as_deref(),
+        );
+        if cfg.enabled {
+            tracing::info!(
+                unseen_frames = cfg.unseen_frames,
+                keep_levels = cfg.keep_levels,
+                "kept mip levels: unseen fine textures dropped early (LARP_VIEW_RESIDENCY)"
+            );
+        }
+        cfg
+    })
+}
+
+fn parse_view_residency(
+    enabled: Option<&str>,
+    unseen: Option<&str>,
+    keep_levels: Option<&str>,
+) -> ViewResidencyConfig {
+    ViewResidencyConfig {
+        enabled: parse_switch(enabled).unwrap_or_else(larp_shader::emit::host_is_rdna4),
+        unseen_frames: unseen
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_VIEW_UNSEEN_FRAMES, |n| n.clamp(1, MAX_VIEW_UNSEEN_FRAMES)),
+        keep_levels: keep_levels
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(DEFAULT_VIEW_KEEP_LEVELS, |n| n.min(STREAM_BANDS)),
+    }
+}
+
+fn is_probe_or_volume(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || d.DepthOrArraySize > 1
+}
+
+fn kept_tier(
+    bytes: u64,
+    first: u32,
+    probe_or_volume: bool,
+    smart: bool,
+    view: ViewResidencyConfig,
+) -> u8 {
+    if (smart || view.enabled) && bytes <= SMALL_KEPT_BYTES {
+        return TIER_SMALL;
+    }
+    if !view.enabled {
+        return TIER_FINE;
+    }
+    if probe_or_volume {
+        return TIER_PROBE;
+    }
+    if view.keep_levels > 0 && first >= STREAM_BANDS.saturating_sub(view.keep_levels) {
+        return TIER_COARSE;
+    }
+    TIER_FINE
+}
+
+fn smart_trim_goal(asked: u64, heaps: u64, smart: bool) -> u64 {
+    if smart {
+        asked.min((heaps / 4).max(SMART_TRIM_FLOOR))
+    } else {
+        asked
+    }
+}
+
+fn unseen_deadline(
+    kept_frame: u64,
+    tier: u8,
+    reuses: u8,
+    view: ViewResidencyConfig,
+) -> Option<u64> {
+    if !view.enabled || tier != TIER_FINE {
+        return None;
+    }
+    let grace = view.unseen_frames.saturating_mul(1u64 << reuses.min(MAX_REUSE_DOUBLINGS));
+    Some(kept_frame.saturating_add(grace))
+}
+
+#[cfg(test)]
+mod kept_tier_tests {
+    use super::*;
+
+    #[test]
+    fn small_textures_are_preserved_last_and_trim_is_capped() {
+        let off = ViewResidencyConfig::OFF;
+        assert_eq!(kept_tier(SMALL_KEPT_BYTES, 0, false, true, off), TIER_SMALL);
+        assert_eq!(kept_tier(SMALL_KEPT_BYTES + 1, 0, false, true, off), TIER_FINE);
+        assert_eq!(smart_trim_goal(4 << 30, 8 << 30, true), 2 << 30);
+        assert_eq!(smart_trim_goal(4 << 30, 64 << 20, true), SMART_TRIM_FLOOR);
+        assert_eq!(smart_trim_goal(64 << 20, 8 << 30, true), 64 << 20);
+    }
+
+    #[test]
+    fn unseen_fine_textures_age_but_coarse_and_probe_textures_do_not() {
+        let cfg = parse_view_residency(Some("1"), None, None);
+        assert!(cfg.enabled);
+        assert_eq!(kept_tier(4 << 20, 0, false, false, cfg), TIER_FINE);
+        assert_eq!(kept_tier(4 << 20, 2, false, false, cfg), TIER_COARSE);
+        assert_eq!(kept_tier(4 << 20, 0, true, false, cfg), TIER_PROBE);
+        assert_eq!(unseen_deadline(100, TIER_FINE, 0, cfg), Some(160));
+        assert_eq!(unseen_deadline(100, TIER_FINE, 1, cfg), Some(220));
+        assert_eq!(unseen_deadline(100, TIER_FINE, 9, cfg), Some(340));
+        assert_eq!(unseen_deadline(100, TIER_COARSE, 0, cfg), None);
+    }
+
+    #[test]
+    fn explicit_switches_override_the_rdna4_default() {
+        assert_eq!(parse_switch(Some("1")), Some(true));
+        assert_eq!(parse_switch(Some("off")), Some(false));
+        assert_eq!(parse_switch(Some("auto")), None);
+        assert!(!parse_view_residency(Some("0"), None, None).enabled);
+        assert!(parse_view_residency(Some("1"), None, None).enabled);
+    }
 }
 
 #[cfg(test)]
@@ -3112,7 +3356,9 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const VIEW_EVICTED: usize = 44;
+const VIEW_EVICTED_BYTES: usize = 45;
+const COUNTS: usize = 46;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3207,9 +3453,9 @@ pub(crate) fn line(frames: f64) {
             tracing::debug!(
                 "kept mip textures per frame: changes answered from a shown texture {:.2}, from a kept one {:.2}, not \
                  found {:.2}; reads not made {:.2}, {:.2} MB; textures kept {:.2}, dropped for the limit {:.2} ({:.2} \
-                 MB), kept ones replaced by a new texture of their name {:.2}, new textures of a name shown elsewhere \
-                 (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} (expected 0), with nothing to \
-                 compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
+                 MB; unseen {:.2}, {:.2} MB), kept ones replaced by a new texture of their name {:.2}, new textures of \
+                 a name shown elsewhere (not indexed) {:.2}; the check: pieces compared {:.1}, different {:.2} \
+                 (expected 0), with nothing to compare {:.1}; now {kept} kept textures, {:.1} MB, {} shown; the card: {card}",
                 c[FROM_SHOWN],
                 c[FROM_KEPT],
                 c[NOT_FOUND],
@@ -3218,6 +3464,8 @@ pub(crate) fn line(frames: f64) {
                 c[KEPT_ENTERED],
                 c[DROPPED],
                 mb(DROPPED_BYTES),
+                c[VIEW_EVICTED],
+                mb(VIEW_EVICTED_BYTES),
                 c[SUPERSEDED],
                 c[NOT_INDEXED],
                 c[CHECK_COMPARED],
