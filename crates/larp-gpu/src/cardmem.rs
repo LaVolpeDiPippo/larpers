@@ -307,7 +307,8 @@ impl Drop for Placement {
     }
 }
 
-fn reserve(bytes: u64, limit: u64) -> Option<Placement> {
+/// Reserve local VRAM for the optional device-local side of a mirrored title buffer.
+pub(crate) fn reserve_card(bytes: u64) -> Option<Placement> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let generation = look.generation;
@@ -315,20 +316,11 @@ fn reserve(bytes: u64, limit: u64) -> Option<Placement> {
         return Some(Placement { bytes: 0, generation, committed: false });
     };
     let used = u128::from(figures.used) + u128::from(look.placed) + u128::from(bytes);
-    if used > u128::from(limit) {
+    if used > u128::from(placement_limit(figures)) {
         return None;
     }
     look.placed = look.placed.saturating_add(bytes);
     Some(Placement { bytes, generation, committed: false })
-}
-
-/// Reserve local VRAM for the optional device-local side of a mirrored title buffer.
-pub(crate) fn reserve_card(bytes: u64) -> Option<Placement> {
-    let limit = {
-        let look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        look.figures.map_or(u64::MAX, placement_limit)
-    };
-    reserve(bytes, limit)
 }
 
 /// Reserve local VRAM for a CPU-mapped window. It can replace a separate
