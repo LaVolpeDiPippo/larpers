@@ -11317,7 +11317,8 @@ impl<'a> Lower<'a> {
                     // may keep a memory-loaded VGPR divergent and spill it.
                     if self.uniform_first_lane {
                         let (first, _) = self.first_lane(a, None);
-                        return int(self, self.helper_reads_own(a, first));
+                        let first = self.helper_reads_own(a, first);
+                        return int(self, first);
                     }
                     return int(self, a);
                 }
