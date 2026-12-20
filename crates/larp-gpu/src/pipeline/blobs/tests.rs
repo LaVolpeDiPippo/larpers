@@ -5,6 +5,32 @@ use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
 use super::*;
 
+#[test]
+fn pipeline_blob_pack_keys_round_trip_and_reject_bad_names() {
+    let name = "0123456789abcdef0123456789abcdef";
+    let key = blob_key(name).expect("a 32 digit pipeline identity");
+    assert_eq!(&key[..16], &[0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef]);
+    assert!(key[16..].iter().all(|&byte| byte == 0));
+    assert_eq!(loose_blob_key("01", "23456789abcdef0123456789abcdef"), Some(key));
+    assert_eq!(blob_key("not-a-pipeline-key"), None);
+    assert_eq!(loose_blob_key("zz", "23456789abcdef0123456789abcdef"), None);
+}
+
+#[test]
+fn pipeline_blob_payload_validation_preserves_the_legacy_header() {
+    let payload = b"native d3d12 pipeline blob";
+    let bytes = [header(payload).as_slice(), payload].concat();
+    assert_eq!(validated_payload(&bytes), Some(payload.as_slice()));
+
+    let mut damaged = bytes.clone();
+    damaged[HEADER] ^= 0x80;
+    assert_eq!(validated_payload(&damaged), None);
+    assert_eq!(validated_payload(&bytes[..HEADER - 1]), None);
+    let mut wrong_len = bytes;
+    wrong_len[8] ^= 1;
+    assert_eq!(validated_payload(&wrong_len), None);
+}
+
 const PSO: &str = "0123456789abcdef0123456789abcdef";
 const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
