@@ -499,6 +499,7 @@ impl Module {
             self.drop_dead();
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+            self.merge_repeated_raw_reads();
             self.coalesce_constant_raw_reads();
             self.narrow_raw_loads();
         }
@@ -626,6 +627,119 @@ impl Module {
         }
     }
 
+    /// Raw reads used only by in-range component extracts can be replaced
+    /// by another read; aggregate, status, phi, and control-flow uses cannot.
+    fn raw_reads_unmergeable(&self, reached: &[bool]) -> Vec<bool> {
+        let mut unmergeable = vec![false; self.insts.len()];
+        for (block, data) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            for &phi in &data.phis {
+                for_each_operand(&self.insts[phi as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        unmergeable[source as usize] = true;
+                    }
+                });
+            }
+            for &id in &data.body {
+                if let Op::Extract(V::Inst(source), lane @ 0..=3) = self.insts[id as usize].op
+                    && self
+                        .raw_read_width(V::Inst(source))
+                        .is_some_and(|width| lane < width)
+                {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |value| {
+                    if let V::Inst(source) = value {
+                        unmergeable[source as usize] = true;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(source), _, _)) = data.term {
+                unmergeable[source as usize] = true;
+            }
+        }
+        unmergeable
+    }
+
+    /// Merge raw-buffer reads of the same handle, address expression,
+    /// element, and alignment within a block. Their component masks may
+    /// differ: the first read is widened to the union (a prefix mask), and
+    /// extracts of later reads use that first result. Any write-like effect
+    /// ends the lookup window, and reads observed as aggregates or status
+    /// values are deliberately left alone.
+    fn merge_repeated_raw_reads(&mut self) -> bool {
+        let reached = self.reached();
+        let unmergeable = self.raw_reads_unmergeable(&reached);
+        let effects = self.effects();
+        let mut replacements = vec![None; self.insts.len()];
+        let mut widened = vec![None; self.insts.len()];
+        let mut changed = false;
+
+        for (block, data) in self.blocks.iter().enumerate() {
+            if !reached[block] {
+                continue;
+            }
+            let mut seen: HashMap<(u32, V, V, V, V), (u32, u32)> = HashMap::new();
+            for &id in &data.body {
+                if self.class(&effects, id) == Effect::Writes {
+                    seen.clear();
+                    continue;
+                }
+                if unmergeable[id as usize] {
+                    continue;
+                }
+                let Some(width) = self.raw_read_width(V::Inst(id)) else {
+                    continue;
+                };
+                let Op::Call(function, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let [_, handle, address, element, _, align] = args.as_slice() else {
+                    continue;
+                };
+                let key = (*function, *handle, *address, *element, *align);
+                if let Some(&(first, first_width)) = seen.get(&key) {
+                    if width > first_width {
+                        seen.insert(key, (first, width));
+                        widened[first as usize] = Some(width);
+                    }
+                    replacements[id as usize] = Some(first);
+                    changed = true;
+                } else {
+                    seen.insert(key, (id, width));
+                }
+            }
+        }
+
+        if !changed {
+            return false;
+        }
+
+        for (id, width) in widened.into_iter().enumerate() {
+            if let Some(width) = width {
+                let mask = self.i8(((1u32 << width) - 1) as u8);
+                if let Op::Call(_, args) = &mut self.insts[id].op {
+                    args[4] = mask;
+                }
+            }
+        }
+        for block in &mut self.blocks {
+            block.body.retain(|&id| replacements[id as usize].is_none());
+        }
+        for block in &self.blocks {
+            for &id in &block.body {
+                if let Op::Extract(V::Inst(source), _) = &mut self.insts[id as usize].op
+                    && let Some(first) = replacements[*source as usize]
+                {
+                    *source = first;
+                }
+            }
+        }
+        true
+    }
+
     /// Describes a small raw load that can be joined with another load
     /// at the immediately following constant byte offset.
     fn constant_raw_read(&self, id: u32) -> Option<RawRead> {
@@ -658,37 +772,7 @@ impl Module {
     /// intrinsic types, alignments, and checked contiguous byte offsets match.
     fn coalesce_constant_raw_reads(&mut self) -> bool {
         let reached = self.reached();
-        let mut unmergeable = vec![false; self.insts.len()];
-        for (block, data) in self.blocks.iter().enumerate() {
-            if !reached[block] {
-                continue;
-            }
-            for &phi in &data.phis {
-                for_each_operand(&self.insts[phi as usize].op, |value| {
-                    if let V::Inst(source) = value {
-                        unmergeable[source as usize] = true;
-                    }
-                });
-            }
-            for &id in &data.body {
-                if let Op::Extract(V::Inst(source), lane @ 0..=3) = self.insts[id as usize].op
-                    && self
-                        .raw_read_width(V::Inst(source))
-                        .is_some_and(|width| lane < width)
-                {
-                    continue;
-                }
-                for_each_operand(&self.insts[id as usize].op, |value| {
-                    if let V::Inst(source) = value {
-                        unmergeable[source as usize] = true;
-                    }
-                });
-            }
-            if let Some(Term::CondBr(V::Inst(source), _, _)) = data.term {
-                unmergeable[source as usize] = true;
-            }
-        }
-
+        let unmergeable = self.raw_reads_unmergeable(&reached);
         let effects = self.effects();
         let mut lanes = vec![None; self.insts.len()];
         let mut pending = Vec::<RawRead>::with_capacity(4);
@@ -2199,6 +2283,92 @@ mod narrow_raw_load_tests {
         let V::Inst(id) = read else { panic!() };
         let Op::Call(_, args) = &module.insts[id as usize].op else { panic!() };
         assert_eq!(module.int_k(args[4]), Some((8, 15)));
+    }
+}
+
+#[cfg(test)]
+mod repeated_raw_read_tests {
+    use super::*;
+
+    fn pair(with_write: bool) -> (Module, V, V, V) {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let void = module.void();
+        let i32_ty = module.int(32);
+        let i8_ty = module.int(8);
+        let f32_ty = module.float();
+        let result_ty = module.named_struct(
+            "dx.types.ResRet.f32",
+            vec![f32_ty, f32_ty, f32_ty, f32_ty, i32_ty],
+        );
+        let raw_ty = module.func_ty(
+            result_ty,
+            vec![i32_ty, i32_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+        );
+        module.ptr(raw_ty);
+        let raw = module.function(
+            "dx.op.rawBufferLoad.f32",
+            raw_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let zero = module.i32(0);
+        let address = module.i32(16);
+        let element = module.undef(i32_ty);
+        let align = module.i32(4);
+        let first = module.call(
+            block,
+            raw,
+            vec![zero, zero, address, element, module.i8(1), align],
+        );
+        module.extract(block, first, 0);
+
+        if with_write {
+            let write_ty = module.func_ty(void, vec![]);
+            module.ptr(write_ty);
+            let write = module.function("test.write", write_ty, None, false);
+            module.call(block, write, vec![]);
+        }
+
+        let second = module.call(
+            block,
+            raw,
+            vec![zero, zero, address, element, module.i8(3), align],
+        );
+        let second_lane = module.extract(block, second, 1);
+        module.terminate(block, Term::Ret);
+        (module, first, second, second_lane)
+    }
+
+    #[test]
+    fn merges_same_address_reads_and_widens_the_first_mask() {
+        let (mut module, first, second, second_lane) = pair(false);
+        let (V::Inst(first_id), V::Inst(second_id), V::Inst(extract_id)) =
+            (first, second, second_lane)
+        else {
+            panic!("raw reads and extracts must be SSA instructions");
+        };
+
+        assert!(module.merge_repeated_raw_reads());
+        assert!(!module.blocks[0].body.contains(&second_id));
+        let Op::Call(_, args) = &module.insts[first_id as usize].op else {
+            panic!("the representative must remain a raw-buffer call");
+        };
+        assert_eq!(module.int_k(args[4]), Some((8, 3)));
+        assert!(matches!(
+            module.insts[extract_id as usize].op,
+            Op::Extract(V::Inst(source), 1) if source == first_id
+        ));
+    }
+
+    #[test]
+    fn does_not_merge_reads_across_a_write_like_effect() {
+        let (mut module, _, second, _) = pair(true);
+        let V::Inst(second_id) = second else {
+            panic!("the duplicate must be an SSA instruction");
+        };
+        assert!(!module.merge_repeated_raw_reads());
+        assert!(module.blocks[0].body.contains(&second_id));
     }
 }
 
