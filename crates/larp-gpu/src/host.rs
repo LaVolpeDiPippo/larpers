@@ -791,10 +791,6 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
-pub(crate) fn host_ram_ok() -> bool {
-    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
-}
-
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;
@@ -817,8 +813,8 @@ mod host_ram_floor_tests {
         assert!(!shared_budget_pressure_for(8 * gib, 7 * gib, false));
         assert!(shared_budget_pressure_for(8 * gib, (7 * gib) + 1, false));
         // Once active, do not clear until the larger 20% reserve is restored.
-        assert!(shared_budget_pressure_for(8 * gib, 6 * gib, true));
-        assert!(!shared_budget_pressure_for(8 * gib, 6 * gib - 1, true));
+        assert!(shared_budget_pressure_for(8 * gib, (6 * gib) + (gib / 2), true));
+        assert!(!shared_budget_pressure_for(8 * gib, (8 * gib) - ((8 * gib) / 5), true));
         // A missing budget is not interpreted as an exhausted one.
         assert!(!shared_budget_pressure_for(0, u64::MAX, false));
         // Usage beyond the budget must always trigger pressure.
