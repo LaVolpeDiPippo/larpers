@@ -212,10 +212,73 @@ fn store() -> Option<&'static Store> {
         }
         store
     });
-    start_pack_workers();
+    start_pack_workers(store);
     Some(store)
 }
 
+/// Starts the pack migration and durability workers once the scoped store exists.
+fn start_pack_workers(store: &'static Store) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    let (Some(pack), Some(dir)) = (&store.pack, &store.entries) else { return };
+    if !pack.writable() {
+        return;
+    }
+    STARTED.get_or_init(|| {
+        if !pack.imported() {
+            let spawned = std::thread::Builder::new()
+                .name("larp-blob-import".into())
+                .spawn(import_loose);
+            if let Err(error) = spawned {
+                tracing::warn!(error = %error, "pipeline blobs: loose-entry import worker did not start");
+            }
+        }
+        let spawned = std::thread::Builder::new()
+            .name("larp-blob-flush".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let Some(store) = store() else { return };
+                let Some(pack) = &store.pack else { return };
+                if pack.flush_due()
+                    && let Err(error) = pack.flush()
+                {
+                    tracing::warn!(error = %error, "pipeline blobs: pack flush failed");
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(error = %error, "pipeline blobs: pack flush worker did not start; entries are flushed at shutdown");
+        }
+        let _ = dir;
+    });
+}
+
+/// Imports old loose pipeline blobs in the background without deleting them.
+fn import_loose() {
+    let Some(store) = store() else { return };
+    let (Some(pack), Some(dir)) = (&store.pack, &store.entries) else { return };
+    let began = Instant::now();
+    match pack.import_loose(dir, loose_blob_key, |bytes| {
+        validated_payload(&bytes).map(|payload| payload.to_vec())
+    }) {
+        Ok(result) => tracing::info!(
+            taken = result.taken,
+            mb = result.bytes >> 20,
+            present = result.present,
+            left_out = result.left_out,
+            ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: loose entries imported into cache-v06"
+        ),
+        Err(error) => tracing::warn!(error = %error, "pipeline blobs: loose-entry import failed; reads continue on demand"),
+    }
+}
+
+/// Flushes pending index records so packed blobs survive process exit.
+fn flush_pack() {
+    if let Some(pack) = store().and_then(|store| store.pack.as_ref())
+        && let Err(error) = pack.flush()
+    {
+        tracing::warn!(error = %error, "pipeline blobs: pending pack entries were not made durable");
+    }
+}
 /// Whether compiled pipelines are kept on disk and loaded from there
 /// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
 /// without a blob and none is kept, while the lists of the title's
@@ -526,18 +589,35 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    let key = blob_key(name);
+    if let (Some(pack), Some(key)) = (&store.pack, key.as_ref()) {
+        match pack.get(key) {
+            PackFound::Entry(blob) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(Arc::from(blob));
+            }
+            PackFound::Damaged => {
+                let _ = pack.remove(key);
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            PackFound::Absent if pack.imported() => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Absent;
+            }
+            PackFound::Absent => {}
+        }
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
-        }
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload))),
     };
+    if let (Some(pack), Some(key), Found::Blob(blob)) = (&store.pack, key.as_ref(), &found) {
+        let _ = pack.put(key, blob);
+    }
     COUNTS.read.add(began.elapsed());
     found
 }
@@ -825,10 +905,36 @@ fn send(job: Job) -> bool {
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
+    let began = Instant::now();
+    if let Some(pack) = store().and_then(|store| store.pack.as_ref()) {
+        let result = blob_key(name)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid pipeline blob key"))
+            .and_then(|key| {
+                pack.put(&key, blob).and_then(|written| {
+                    if written {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "pipeline pack is read-only or blob is too large"))
+                    }
+                })
+            });
+        COUNTS.write.add(began.elapsed());
+        match result {
+            Ok(()) => {
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add(blob.len() as u64, Relaxed);
+            }
+            Err(error) => {
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %error, "pipeline blobs: a packed entry was not written");
+                }
+            }
+        }
+        return;
+    }
     if !replace && path.is_file() {
         return;
     }
-    let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
@@ -882,6 +988,7 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    flush_pack();
     say("the end");
 }
 
