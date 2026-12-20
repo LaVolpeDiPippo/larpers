@@ -17,7 +17,7 @@ impl CacheKey {
     }
 
     /// Hashes a logically concatenated prefix and input without allocating it.
-    fn with_prefix(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
+    pub fn with_prefix(converter: &dyn Converter, prefix: &[u8], input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
@@ -29,6 +29,11 @@ impl CacheKey {
 
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
+    }
+
+    /// The content key's raw bytes, suitable for an append-only pack store.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
     }
 }
 
