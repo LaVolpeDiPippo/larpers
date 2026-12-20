@@ -21,7 +21,7 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-const RUNTIME_ONLY: [&str; 34] = [
+const RUNTIME_ONLY: [&str; 43] = [
     "LARP_PRELOAD",
     "LARP_COPY_SLAB",
     "LARP_TEXEVENT_THREADS",
@@ -56,7 +56,25 @@ const RUNTIME_ONLY: [&str; 34] = [
     "LARP_TRIM_LIST_BUFFERS",
     "LARP_GROW_COUNTS_COPIES",
     "LARP_INFLATE",
+    // The launcher adds these only for gameplay. They do not change DXIL,
+    // replacements, pipeline descriptions, or the driver's cached blob.
+    "LARP_GAME_DIR",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_FSR_FG_PROXY",
+    "LARP_PIPELINE_HOLD",
+    "LARP_ANTILAG2",
+    "LARP_D3D12_DRED",
+    "LARP_SDL_PATH",
 ];
+
+fn identity_environment_variable(key: &str) -> bool {
+    (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
+        && !RUNTIME_ONLY.contains(&key)
+        && !key.starts_with("LARP_LOG_")
+        && !key.starts_with("LARP_PRELOAD_")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -160,13 +178,7 @@ fn identity(dir: &Path) -> Option<[u8; IDENTITY]> {
     part(&crate::shader_replace::identity());
 
     let mut vars: Vec<_> = std::env::vars_os()
-        .filter(|(key, _)| {
-            let Some(key) = key.to_str() else { return false };
-            (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-                && !RUNTIME_ONLY.contains(&key)
-                && !key.starts_with("LARP_LOG_")
-                && !key.starts_with("LARP_PRELOAD_")
-        })
+        .filter(|(key, _)| key.to_str().is_some_and(identity_environment_variable))
         .collect();
     vars.sort_by(|a, b| a.0.cmp(&b.0));
     for (key, value) in vars {
@@ -317,6 +329,32 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launcher_gameplay_flags_do_not_invalidate_the_offline_manifest() {
+        for key in [
+            "LARP_GAME_DIR",
+            "LARP_CONTROLS",
+            "LARP_PROMPTS",
+            "LARP_DESCRIPTOR_STRIPES",
+            "LARP_FSR_FG_PROXY",
+            "LARP_PIPELINE_HOLD",
+            "LARP_ANTILAG2",
+            "LARP_D3D12_DRED",
+            "LARP_SDL_PATH",
+            "LARP_LOG_FILE",
+            "LARP_PRELOAD_THREADS",
+        ] {
+            assert!(!identity_environment_variable(key), "{key} must be runtime-only");
+        }
+    }
+
+    #[test]
+    fn shader_and_vkd3d_environment_switches_remain_in_the_manifest_identity() {
+        assert!(identity_environment_variable("LARP_NO_LIVE_QUADS"));
+        assert!(identity_environment_variable("VKD3D_CONFIG"));
+        assert!(!identity_environment_variable("PATH"));
+    }
 
     #[test]
     fn manifest_round_trip_and_torn_tail() {
