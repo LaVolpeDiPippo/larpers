@@ -271,9 +271,9 @@ fn placement_limit(figures: Figures) -> u64 {
 /// or the DXGI non-local budget is under pressure, allow these no-staging
 /// copies to use up to 90% of the local budget, never below the existing
 /// conservative limit. Ordinary mirrors retain their system-memory staging copy.
-fn mapped_placement_limit(figures: Figures, shared_pressure: bool) -> u64 {
+fn mapped_placement_limit(figures: Figures, memory_pressure: bool) -> u64 {
     let normal = placement_limit(figures);
-    if shared_pressure {
+    if memory_pressure {
         normal.max(figures.target().min(figures.budget / 10 * 9))
     } else {
         normal
@@ -324,7 +324,7 @@ pub(crate) fn reserve_card(bytes: u64) -> Option<Placement> {
 }
 
 /// Reserve local VRAM for a CPU-mapped window. It can replace a separate
-/// non-local host allocation, so its limit adapts to DXGI shared-budget pressure.
+/// non-local host allocation, so its limit adapts to combined host-memory pressure.
 pub(crate) fn reserve_mapped(bytes: u64) -> Option<Placement> {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
