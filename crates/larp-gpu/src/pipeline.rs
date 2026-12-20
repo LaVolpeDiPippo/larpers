@@ -1298,6 +1298,7 @@ mod source_container_tests {
             container: Mutex::new(Some(Arc::clone(&bytes))),
             container_len: len,
             catalogued: std::sync::atomic::AtomicBool::new(false),
+            builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         };
