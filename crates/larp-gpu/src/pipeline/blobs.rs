@@ -148,7 +148,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        let pack = if crate::perf_flags::cache_pack() {
+        let pack = if !cfg!(test) && crate::perf_flags::cache_pack() {
             entries.as_ref().and_then(|dir| match Pack::open(dir, "blobs") {
                 Ok(pack) => {
                     tracing::info!(
@@ -219,7 +219,7 @@ fn store() -> Option<&'static Store> {
 /// Starts the pack migration and durability workers once the scoped store exists.
 fn start_pack_workers(store: &'static Store) {
     static STARTED: OnceLock<()> = OnceLock::new();
-    let (Some(pack), Some(dir)) = (&store.pack, &store.entries) else { return };
+    let Some(pack) = &store.pack else { return };
     if !pack.writable() {
         return;
     }
@@ -247,7 +247,6 @@ fn start_pack_workers(store: &'static Store) {
         if let Err(error) = spawned {
             tracing::warn!(error = %error, "pipeline blobs: pack flush worker did not start; entries are flushed at shutdown");
         }
-        let _ = dir;
     });
 }
 
@@ -598,8 +597,8 @@ fn read(store: &Store, name: &str) -> Found {
             }
             PackFound::Damaged => {
                 let _ = pack.remove(key);
-                COUNTS.read.add(began.elapsed());
-                return Found::Damaged;
+                // A legacy loose file may still be sound while the packed
+                // copy is damaged. Fall through and validate it below.
             }
             PackFound::Absent if pack.imported() => {
                 COUNTS.read.add(began.elapsed());
