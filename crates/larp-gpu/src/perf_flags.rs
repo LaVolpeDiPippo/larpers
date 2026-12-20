@@ -102,6 +102,13 @@ pub(crate) fn async_resident() -> bool {
     env_bool(&ON, "LARP_ASYNC_RESIDENT", "asynchronous residency of read-only textures")
 }
 
+/// Keep translated shaders and D3D12 pipeline blobs in compact append-only
+/// packfiles instead of tens of thousands of individual files.
+pub(crate) fn cache_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_CACHE_PACK", "cache-v06 packfiles for shader and pipeline caches")
+}
+
 /// Allow FSR interpolation to overlap the next title frame on AMD's
 /// asynchronous workload path. This stays opt-in: a sibling native-Windows
 /// RDNA4 VODKA build reported device removal with asynchronous compute on an
