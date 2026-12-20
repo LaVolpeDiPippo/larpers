@@ -1099,7 +1099,92 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
+    /// Exact reductions for DXIL min/max intrinsics. These are kept separate
+    /// from arithmetic folding because DXIL encodes them as pure calls.
+    fn simplify_intrinsic(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let (function, opcode_value, a, b) = match &self.insts[i as usize].op {
+            Op::Call(function, args) if args.len() == 3 => (*function, args[0], args[1], args[2]),
+            _ => return None,
+        };
+        let (is_float_minmax, is_integer_minmax, read_none) = {
+            let function = &self.funcs[function as usize];
+            (
+                function.name == "dx.op.binary.f32",
+                function.name == "dx.op.binary.i32",
+                function.attr == Some(Attr::ReadNone),
+            )
+        };
+        if !read_none {
+            return None;
+        }
+        let Some((32, opcode)) = self.int_k(opcode_value) else {
+            return None;
+        };
+
+        // DXIL min/max with the same operand is that operand.
+        if is_float_minmax && matches!(opcode, 35 | 36) && a == b {
+            return Some(a);
+        }
+        // DXIL integer min/max: 39 = UMax, 40 = UMin.
+        if !is_integer_minmax || !matches!(opcode, 39 | 40) {
+            return None;
+        }
+
+        let with_constant = |this: &Self, left: V, right: V| {
+            if let Some((32, constant)) = this.int_k(right) {
+                Some((left, constant as u32))
+            } else if let Some((32, constant)) = this.int_k(left) {
+                Some((right, constant as u32))
+            } else {
+                None
+            }
+        };
+        let Some((outer_value, outer_constant)) = with_constant(self, a, b) else {
+            return None;
+        };
+        let V::Inst(inner_id) = outer_value else {
+            return None;
+        };
+        let inner = match &self.insts[inner_id as usize].op {
+            Op::Call(inner_function, args)
+                if *inner_function == function && args.len() == 3 =>
+            {
+                Some((args[0], args[1], args[2]))
+            }
+            _ => None,
+        };
+        let Some((inner_opcode, inner_a, inner_b)) = inner else {
+            return None;
+        };
+        if self.int_k(inner_opcode) != Some((32, opcode)) {
+            return None;
+        }
+        let Some((inner_input, inner_constant)) = with_constant(self, inner_a, inner_b) else {
+            return None;
+        };
+
+        let combined = if opcode == 39 {
+            inner_constant.max(outer_constant)
+        } else {
+            inner_constant.min(outer_constant)
+        };
+        if combined == inner_constant {
+            return Some(outer_value);
+        }
+
+        let combined = self.i32(combined);
+        if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+            args[1] = inner_input;
+            args[2] = combined;
+        }
+        *changed = true;
+        None
+    }
+
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        if let Some(value) = self.simplify_intrinsic(i, changed) {
+            return Some(value);
+        }
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -1127,6 +1212,37 @@ impl Module {
                         _ => return None,
                     };
                     return Some(self.k(ty, bits, r));
+                }
+                // Strength-reduce 32-bit arithmetic with power-of-two constants.
+                // These operations are modulo 2^32, so multiplication is an exact shift;
+                // unsigned division and remainder are exact shifts and masks.
+                if bits == 32 {
+                    let power_b = kb.and_then(|value| {
+                        let value = value as u32;
+                        (value > 1 && value.is_power_of_two()).then_some(value)
+                    });
+                    let power_a = ka.and_then(|value| {
+                        let value = value as u32;
+                        (value > 1 && value.is_power_of_two()).then_some(value)
+                    });
+                    let replacement: Option<(Bin, V, u32)> = match op {
+                        Bin::Mul => power_b
+                            .map(|value| (Bin::Shl, a, value.trailing_zeros()))
+                            .or_else(|| power_a.map(|value| (Bin::Shl, b, value.trailing_zeros()))),
+                        Bin::UDiv => power_b.map(|value| (Bin::LShr, a, value.trailing_zeros())),
+                        Bin::URem => kb.and_then(|value| {
+                            let value = value as u32;
+                            (value != 0 && value.is_power_of_two())
+                                .then_some((Bin::And, a, value - 1))
+                        }),
+                        _ => None,
+                    };
+                    if let Some((replacement_op, value, immediate)) = replacement {
+                        let immediate = self.i32(immediate);
+                        self.insts[i as usize].op = Op::Bin(replacement_op, value, immediate);
+                        *changed = true;
+                        return None;
+                    }
                 }
                 match (op, ka, kb) {
                     (
@@ -2371,6 +2487,99 @@ mod repeated_raw_read_tests {
         };
         assert!(!module.merge_repeated_raw_reads());
         assert!(module.blocks[0].body.contains(&second_id));
+    }
+}
+
+#[cfg(test)]
+mod nextgen_integer_tests {
+    use super::*;
+
+    #[test]
+    fn strength_reduces_power_of_two_mul_udiv_and_urem() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i32_ty = module.int(32);
+        let source_ptr = module.global("source", i32_ty, 3);
+        let mul_ptr = module.global("mul_result", i32_ty, 3);
+        let div_ptr = module.global("div_result", i32_ty, 3);
+        let rem_ptr = module.global("rem_result", i32_ty, 3);
+        let value = module.load(block, source_ptr);
+        let factor = module.i32(128);
+        let divisor = module.i32(8);
+        let multiply = module.bin(block, Bin::Mul, factor, value);
+        let divide = module.bin(block, Bin::UDiv, value, divisor);
+        let remainder = module.bin(block, Bin::URem, value, divisor);
+        module.store(block, mul_ptr, multiply);
+        module.store(block, div_ptr, divide);
+        module.store(block, rem_ptr, remainder);
+        module.terminate(block, Term::Ret);
+
+        module.optimise(FOLD | DEAD);
+
+        let V::Inst(multiply_id) = multiply else { panic!("multiply must be an instruction") };
+        let V::Inst(divide_id) = divide else { panic!("divide must be an instruction") };
+        let V::Inst(remainder_id) = remainder else { panic!("remainder must be an instruction") };
+        assert!(matches!(
+            module.insts[multiply_id as usize].op,
+            Op::Bin(Bin::Shl, source, shift)
+                if source == value && module.int_k(shift) == Some((32, 7))
+        ));
+        assert!(matches!(
+            module.insts[divide_id as usize].op,
+            Op::Bin(Bin::LShr, source, shift)
+                if source == value && module.int_k(shift) == Some((32, 3))
+        ));
+        assert!(matches!(
+            module.insts[remainder_id as usize].op,
+            Op::Bin(Bin::And, source, mask)
+                if source == value && module.int_k(mask) == Some((32, 7))
+        ));
+    }
+
+    #[test]
+    fn combines_nested_unsigned_minmax_instructions() {
+        let mut module = Module::default();
+        let block = module.new_block();
+        let i32_ty = module.int(32);
+        let binary_ty = module.func_ty(i32_ty, vec![i32_ty; 3]);
+        let binary = module.function(
+            "dx.op.binary.i32",
+            binary_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let source_ptr = module.global("source", i32_ty, 3);
+        let max_ptr = module.global("max_result", i32_ty, 3);
+        let min_ptr = module.global("min_result", i32_ty, 3);
+        let value = module.load(block, source_ptr);
+        let umax = module.i32(39);
+        let umin = module.i32(40);
+        let five = module.i32(5);
+        let nine = module.i32(9);
+        let thirteen = module.i32(13);
+        let seven = module.i32(7);
+        let max_inner = module.call(block, binary, vec![umax, value, five]);
+        let max_outer = module.call(block, binary, vec![umax, max_inner, nine]);
+        let min_inner = module.call(block, binary, vec![umin, value, thirteen]);
+        let min_outer = module.call(block, binary, vec![umin, min_inner, seven]);
+        module.store(block, max_ptr, max_outer);
+        module.store(block, min_ptr, min_outer);
+        module.terminate(block, Term::Ret);
+
+        module.optimise(FOLD | DEAD);
+
+        let V::Inst(max_id) = max_outer else { panic!("outer max must be an instruction") };
+        let V::Inst(min_id) = min_outer else { panic!("outer min must be an instruction") };
+        assert!(matches!(
+            &module.insts[max_id as usize].op,
+            Op::Call(_, args)
+                if args[1] == value && module.int_k(args[2]) == Some((32, 9))
+        ));
+        assert!(matches!(
+            &module.insts[min_id as usize].op,
+            Op::Call(_, args)
+                if args[1] == value && module.int_k(args[2]) == Some((32, 7))
+        ));
     }
 }
 
