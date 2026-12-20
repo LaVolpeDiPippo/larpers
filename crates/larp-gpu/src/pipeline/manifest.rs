@@ -160,12 +160,34 @@ pub(crate) fn load() {
     }
 }
 
-/// Include every input which can change the DXIL or its replacement, plus
-/// the executable and the driver-scoped cache location. False mismatches
-/// merely do extra warm-up; stale identities are never used to skip work.
+/// Source identity for the code which determines a pipeline key, its
+/// translated host description and the driver's cached-blob name. Hashing
+/// the whole executable made unrelated launcher, logging or UI changes throw
+/// away a valid manifest; these inputs are the narrower PSO compatibility
+/// boundary. Shader translation and replacement sources have their own
+/// identities below.
+fn pipeline_schema_identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in [
+        include_str!("make.rs"),
+        include_str!("host.rs"),
+        include_str!("blobs.rs"),
+        include_str!("created.rs"),
+        include_str!("../pipeline.rs"),
+        include_str!("../resource.rs"),
+        include_str!("../descriptor/host.rs"),
+    ] {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Include every input which can change translated shader code, replacement
+/// bytecode, pipeline keys, the host PSO description or blob identity, plus
+/// the adapter-scoped cache location. Other executable changes do not
+/// invalidate reusable PSO blobs.
 fn identity(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = std::env::current_exe().ok()?;
-    let exe_bytes = std::fs::read(&exe).ok()?;
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
@@ -173,7 +195,7 @@ fn identity(dir: &Path) -> Option<[u8; IDENTITY]> {
     };
     part(b"larpers-warm-manifest-v1");
     part(dir.to_string_lossy().as_bytes());
-    part(&exe_bytes);
+    part(&pipeline_schema_identity());
     part(&crate::shader_cache::identity());
     part(&crate::shader_replace::identity());
 
