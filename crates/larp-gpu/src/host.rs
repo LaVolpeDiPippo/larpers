@@ -777,9 +777,20 @@ fn shared_budget_pressure_for(budget: u64, used: u64, was_pressure: bool) -> boo
     headroom < reserve
 }
 
-/// Whether the system is under host-memory pressure (physical RAM or the
-/// GPU's non-local/shared-memory budget), sampled by the once-per-second sweep.
+/// Whether the system is under physical-RAM pressure, sampled by the sweep.
+static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// Whether the GPU's non-local/shared-memory budget is tight.
+static SHARED_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// Combined pressure signal for cache-retention decisions.
 static HOST_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn host_ram_pressure() -> bool {
+    HOST_RAM_PRESSURE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn shared_memory_pressure() -> bool {
+    SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed)
+}
 
 pub(crate) fn host_memory_pressure() -> bool {
     HOST_MEMORY_PRESSURE.load(Ordering::Relaxed)
@@ -873,11 +884,15 @@ fn sweep() {
     let available = available_physical_ram();
     let ram_ok = host_ram_ok_for(available, host_ram_floor_mb());
     let shared = host().and_then(|h| h.video_memory()).map(|[_, _, budget, used]| (budget, used));
-    let was_pressure = HOST_MEMORY_PRESSURE.load(Ordering::Relaxed);
+    let shared_was_pressure = SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed);
     let shared_pressure = shared
-        .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, was_pressure));
-    let pressure = !ram_ok || shared_pressure;
-    HOST_MEMORY_PRESSURE.store(pressure, Ordering::Relaxed);
+        .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, shared_was_pressure));
+    let shared_pressure = shared_pressure && shared.is_some();
+    SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
+    let ram_pressure = !ram_ok;
+    let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
+    HOST_RAM_PRESSURE.store(ram_pressure, Ordering::Relaxed);
+    let pressure = ram_pressure || shared_pressure;
     crate::mips::sweep_host_memory(!pressure);
     if pressure && !was_pressure {
         tracing::warn!(
