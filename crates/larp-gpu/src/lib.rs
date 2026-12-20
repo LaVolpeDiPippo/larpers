@@ -114,6 +114,7 @@ pub mod sharpen;
 mod memory;
 mod ownedslab;
 mod copyheaps;
+mod residency_priority;
 mod shadow;
 mod safecopy;
 mod staging;
