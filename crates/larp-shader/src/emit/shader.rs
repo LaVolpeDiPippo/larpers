@@ -805,6 +805,16 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// Whether this pixel shader can safely ask the host to run depth/stencil tests before
+    /// executing it. Stores, ROVs, discard, and depth/coverage exports all forbid this.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -817,6 +827,7 @@ impl Shader {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -827,6 +838,12 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         let mut resources = None;
@@ -1280,6 +1297,77 @@ impl Shader {
     }
 }
 
+
+fn early_depth_recover_for(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| early_depth_recover_for(std::env::var("LARP_EARLY_DEPTH_RECOVER").ok().as_deref()))
+}
+
+#[cfg(test)]
+mod early_depth_recover_tests {
+    use super::*;
+    use super::super::bitcode::opt::Usage;
+
+    #[test]
+    fn only_a_clean_pixel_shader_can_recover_early_depth() {
+        let clean = Shader::new(true);
+        assert!(clean.can_recover_early_depth(&Usage::default()));
+
+        let compute = Shader::new(false);
+        assert!(!compute.can_recover_early_depth(&Usage::default()));
+
+        let mut used = Usage::default();
+        used.discard = true;
+        assert!(!clean.can_recover_early_depth(&used));
+
+        used = Usage::default();
+        used.uav_writes = true;
+        assert!(!clean.can_recover_early_depth(&used));
+
+        used = Usage::default();
+        used.rovs = true;
+        assert!(!clean.can_recover_early_depth(&used));
+    }
+
+    #[test]
+    fn depth_stencil_coverage_and_stencil_reference_outputs_are_excluded() {
+        for kind in [14u8, 17, 18, 19, 20] {
+            let mut shader = Shader::new(true);
+            shader.outputs.push(SigElement {
+                name: "SV_Depth".into(),
+                index: 0,
+                kind,
+                cols: 1,
+                row: Some(0),
+                col: 0,
+                interp: 0,
+                comp: 3,
+                usage: 1,
+                half: false,
+            });
+            assert!(
+                !shader.can_recover_early_depth(&Usage::default()),
+                "output kind {kind} must keep late depth"
+            );
+        }
+    }
+
+    #[test]
+    fn early_depth_recovery_is_explicitly_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("invalid")] {
+            assert!(!early_depth_recover_for(value), "{value:?}");
+        }
+        for value in [Some("1"), Some(" on "), Some("TRUE")] {
+            assert!(early_depth_recover_for(value), "{value:?}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod heap_first_lane_tests {
