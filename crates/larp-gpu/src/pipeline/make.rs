@@ -2167,6 +2167,23 @@ fn bulk_building() -> bool {
         || OFFLINE_PRELOAD.load(Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLane {
+    All,
+    RequestedOnly,
+    Wait,
+}
+
+fn worker_lane(worker: usize, background_cap: usize, requested_cap: usize, bulk: bool) -> WorkerLane {
+    if bulk || worker < background_cap {
+        WorkerLane::All
+    } else if worker < requested_cap {
+        WorkerLane::RequestedOnly
+    } else {
+        WorkerLane::Wait
+    }
+}
+
 /// The background worker cap during gameplay, based on measured CPU compute
 /// rather than the number of logical processors alone.
 fn in_world_worker_cap() -> usize {
@@ -2204,12 +2221,10 @@ fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
         if hold_role.is_some_and(|(index, steady)| leaves(index, steady, startup_active())) {
             return None;
         }
-        let popped = if bulk_building() || worker < cap {
-            queue.pop()
-        } else if worker < requested_cap {
-            queue.pop_requested()
-        } else {
-            None
+        let popped = match worker_lane(worker, cap, requested_cap, bulk_building()) {
+            WorkerLane::All => queue.pop(),
+            WorkerLane::RequestedOnly => queue.pop_requested(),
+            WorkerLane::Wait => None,
         };
         if let Some(p) = popped {
             return Some(p);
@@ -2268,7 +2283,7 @@ fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, us
 /// both automatic and explicit worker requests.
 fn safe_worker_counts(
     counts: (usize, usize),
-    logical: usize,
+    _logical: usize,
     ram_gib: Option<u64>,
     available: Option<u64>,
     amd: bool,
@@ -2276,7 +2291,10 @@ fn safe_worker_counts(
     let installed_cap = memory_cap(ram_gib);
     let mut safe = (counts.0.min(installed_cap), counts.1.min(installed_cap));
     if amd {
-        safe.0 = safe.0.min(amd_gameplay_worker_cap(logical));
+        // Keep the driver's hard safety ceiling, but let additional workers
+        // stay parked in REQUESTED_ONLY during gameplay. The background cap
+        // is applied by next(), not by shrinking the worker pool itself.
+        safe.0 = safe.0.min(8);
         safe.1 = safe.1.min(8);
     }
     fit_to_free_ram(safe, available)
@@ -3360,22 +3378,32 @@ mod tests {
     }
 
     #[test]
-    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
-        // Never fewer than 2, and memory never raises the count.
-        assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+    fn cpu_profile_worker_counts_are_capped_by_memory() {
+        let generic = larp_core::cpu::Tuning::generic;
+        assert_eq!(default_workers_for(&generic(12), Some(31)), 9);
+        assert_eq!(default_workers_for(&generic(12), Some(32)), 9);
+        assert_eq!(default_workers_for(&generic(24), Some(31)), 12);
+        assert_eq!(default_workers_for(&generic(12), Some(15)), 4);
+        assert_eq!(default_workers_for(&generic(12), Some(23)), 6);
+        assert_eq!(default_workers_for(&generic(12), Some(63)), 9);
+        assert_eq!(default_workers_for(&generic(12), None), 8);
+        assert_eq!(default_workers_for(&generic(32), Some(63)), 16);
+        assert_eq!(default_workers_for(&generic(32), Some(127)), 24);
+        assert_eq!(default_workers_for(&generic(64), Some(255)), 24);
+        assert_eq!(default_workers_for(&generic(1), Some(7)), 2);
+        assert_eq!(default_workers_for(&generic(4), Some(127)), 3);
+
+        // A Zen 5 6C/12T profile requests 9 compile workers, but a 16 GiB
+        // machine keeps the pool at four to avoid pagefile pressure.
+        let zen5 = larp_core::cpu::Tuning {
+            compile_steady: 9,
+            compile_burst: 12,
+            in_world: 2,
+            in_world_requested: 3,
+            offline: 12,
+        };
+        assert_eq!(default_workers_for(&zen5, Some(15)), 4);
+        assert_eq!(hold_workers_for(&zen5, Some(15)), 4);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3456,22 +3484,49 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
-        assert_eq!(hold_workers_for(12, Some(15)), 4);
-        assert_eq!(hold_workers_for(12, Some(23)), 6);
-        assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
-        assert_eq!(hold_workers_for(1, None), 2);
+    fn the_hold_uses_cpu_burst_tuning_within_the_memory_cap() {
+        let generic = larp_core::cpu::Tuning::generic;
+        assert_eq!(hold_workers_for(&generic(12), Some(31)), 12);
+        assert_eq!(hold_workers_for(&generic(12), Some(15)), 4);
+        assert_eq!(hold_workers_for(&generic(12), Some(23)), 6);
+        assert_eq!(hold_workers_for(&generic(16), Some(31)), 12);
+        assert_eq!(hold_workers_for(&generic(32), Some(63)), 16);
+        assert_eq!(hold_workers_for(&generic(64), Some(255)), 24);
+        assert_eq!(hold_workers_for(&generic(1), None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
-            assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
+            let cpu = generic(logical);
+            assert!(hold_workers_for(&cpu, ram) >= default_workers_for(&cpu, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn in_world_worker_lanes_keep_background_work_bounded_and_draws_responsive() {
+        use WorkerLane::{All, RequestedOnly, Wait};
+        assert_eq!(worker_lane(0, 2, 3, false), All);
+        assert_eq!(worker_lane(1, 2, 3, false), All);
+        assert_eq!(worker_lane(2, 2, 3, false), RequestedOnly);
+        assert_eq!(worker_lane(3, 2, 3, false), Wait);
+        assert_eq!(worker_lane(3, 2, 3, true), All);
+        assert_eq!(worker_lane(3, 2, 4, false), RequestedOnly);
+    }
+
+    #[test]
+    fn requested_only_workers_do_not_drain_background_preloads() {
+        let mut queue = Queue::new();
+        let [background, requested] = [
+            pending("vertex", "background"),
+            pending("vertex", "requested"),
+        ];
+        queue.push(&background, QUEUED, false);
+        queue.push(&requested, REQUESTED, false);
+        assert!(Arc::ptr_eq(&queue.pop_requested().unwrap(), &requested));
+        assert_eq!(requested.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(queue.pop_requested().is_none(), true);
+        assert_eq!(queue.pop().unwrap().shaders[0].hash, "background");
     }
 
     #[test]
@@ -3562,31 +3617,6 @@ mod leave_out_tests {
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
 }
-
-/// Automatic AMD worker count that remains after the menu hold.
-/// Use one worker per six logical processors, up to three: on a 6-core /
-/// 12-thread CPU this leaves two background PSO compilers during gameplay,
-/// rather than letting six compete with the title. The menu pool is unchanged.
-fn amd_gameplay_worker_cap(logical: usize) -> usize {
-    (logical / 6).clamp(1, 3)
-}
-
-#[cfg(test)]
-mod amd_worker_count_tests {
-    use super::amd_gameplay_worker_cap;
-
-    #[test]
-    fn gameplay_workers_scale_conservatively_for_six_core_cpus() {
-        assert_eq!(amd_gameplay_worker_cap(4), 1);
-        assert_eq!(amd_gameplay_worker_cap(8), 1);
-        assert_eq!(amd_gameplay_worker_cap(11), 1);
-        assert_eq!(amd_gameplay_worker_cap(12), 2);
-        assert_eq!(amd_gameplay_worker_cap(18), 3);
-        assert_eq!(amd_gameplay_worker_cap(24), 3);
-        assert_eq!(amd_gameplay_worker_cap(32), 3);
-    }
-}
-
 
 #[cfg(test)]
 mod available_ram_worker_tests {
