@@ -60,11 +60,6 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
     /// Queued in the first lane for a drawn hold and not finished yet.
     first: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
@@ -91,7 +86,6 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             first: AtomicBool::new(false),
             world: AtomicBool::new(false),
             base: None,
@@ -112,7 +106,6 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             first: AtomicBool::new(false),
             world: AtomicBool::new(false),
             base: Some(base.clone()),
@@ -727,17 +720,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
-            && let Some(budget) = pipeline_wait_budget()
-        {
+        if !p.lasting() && let Some(budget) = pipeline_wait_budget() {
+            // Keep the frame bound on every attempt. A non-lasting graphics
+            // draw may be omitted until its worker finishes; making the
+            // title thread wait for the full driver compile would turn the
+            // same pipeline miss into a visible hitch on the next frame.
             wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
-            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -765,17 +753,31 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+fn pipeline_wait_budget_for(raw: Option<&str>, amd: bool) -> Option<Duration> {
+    match raw {
+        Some(value) => parse_wait_budget(Some(value)),
+        None if amd => Some(Duration::from_millis(8)),
+        None => None,
+    }
+}
+
+/// A per-frame wait bound (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
+/// graphics pipelines. Native AMD defaults to 8 ms; other hosts retain the
+/// full wait path unless explicitly configured. Set 0 to disable the bound.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let default_for_amd = raw.is_none() && amd_host();
+        let budget = pipeline_wait_budget_for(raw.as_deref(), default_for_amd);
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                default_for_amd,
+                "pipelines: non-lasting graphics draws are bounded per frame while their PSO is made"
             );
+        } else if raw.is_some() {
+            tracing::info!("pipelines: per-frame graphics pipeline wait budget disabled (LARP_PIPELINE_WAIT_MS)");
         }
         budget
     })
@@ -3367,6 +3369,20 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn amd_graphics_pipeline_wait_defaults_to_eight_ms_and_is_overridable() {
+        assert_eq!(
+            pipeline_wait_budget_for(None, true),
+            Some(Duration::from_millis(8))
+        );
+        assert_eq!(pipeline_wait_budget_for(None, false), None);
+        assert_eq!(pipeline_wait_budget_for(Some("0"), true), None);
+        assert_eq!(
+            pipeline_wait_budget_for(Some("12"), true),
+            Some(Duration::from_millis(12))
+        );
     }
 
     #[test]
