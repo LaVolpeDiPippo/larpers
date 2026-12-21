@@ -87,6 +87,8 @@ The offline preloader still uses RAM for shader containers, translations and sim
 
 When you start the game or the offline preloader from the launcher, it captures both process streams automatically. Choose the **Logs** mode in the launcher:
 
+For a short AMD gameplay capture, start **`Start-Larp-GPU-Profile.bat`** instead of `Start-Larp.bat`. It sets `LARP_CARD_TIMES=1` (GPU timestamps around draws, dispatches and queue gaps), keeps DRED on for device-removal breadcrumbs/page faults, and keeps the once-per-minute session watch enabled. The desktop launcher deliberately passes these diagnostic overrides through to `larp.exe`. Reproduce the hitch in a normal gameplay session, close the game cleanly, then use **Crea ZIP log**. Return to `Start-Larp.bat` for ordinary play: GPU timestamp profiling adds measurement work. This wrapper does **not** enable the D3D12 debug layer, GPU-based validation, or synchronous `LARP_GPU_TIMING` mode.
+
 - **Disattivati** sets `LARP_LOG_MODE=off` and disables runtime tracing. Crash reports and captured process output remain available.
 - **Normali** sets `LARP_LOG_MODE=normal` and writes runtime output to `logs\log-<timestamp>.log`.
 - **Ultimate** sets `LARP_LOG_MODE=ultimate`, enables every instrumented TRACE event without intentional queue drops, and writes runtime output to `logs\ulog-<timestamp>.log` (the leading `u` distinguishes it from normal logs).
