@@ -503,6 +503,78 @@ impl Module {
             self.coalesce_constant_raw_reads();
             self.narrow_raw_loads();
         }
+        if passes & REUSE != 0 {
+            self.sink_single_use_pure();
+        }
+    }
+
+    /// Move a cheap, side-effect-free value to immediately before its sole
+    /// same-block consumer. This shortens its live interval without changing
+    /// memory, control-flow, or lane-sensitive operations. Values with more
+    /// than one use, cross-block uses, loads, and calls are left in place.
+    fn sink_single_use_pure(&mut self) -> bool {
+        let mut uses = vec![0usize; self.insts.len()];
+        let mut sole_user: Vec<Option<(usize, u32)>> = vec![None; self.insts.len()];
+
+        for (block_id, block) in self.blocks.iter().enumerate() {
+            let mut note = |value: V, user: Option<u32>| {
+                let V::Inst(id) = value else { return };
+                let slot = &mut uses[id as usize];
+                *slot += 1;
+                sole_user[id as usize] = user.map(|u| (block_id, u));
+            };
+            for &id in &block.phis {
+                for_each_operand(&self.insts[id as usize].op, |v| note(v, None));
+            }
+            for &id in &block.body {
+                for_each_operand(&self.insts[id as usize].op, |v| note(v, Some(id)));
+            }
+            if let Some(Term::CondBr(condition, ..)) = block.term {
+                note(condition, None);
+            }
+        }
+
+        let movable = |op: &Op| match op {
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+            | Op::Extract(..) | Op::Gep(..) => true,
+            // Calls are deliberately excluded, even ReadNone intrinsics:
+            // DXIL may attach convergence or target-specific constraints.
+            Op::Call(..) | Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..)
+            | Op::CmpXchg(..) | Op::Phi(..) => false,
+        };
+
+        let mut changed = false;
+        for block_id in 0..self.blocks.len() {
+            let consumers = self.blocks[block_id].body.clone();
+            for consumer in consumers {
+                let mut operands = Vec::new();
+                for_each_operand(&self.insts[consumer as usize].op, |v| operands.push(v));
+                for value in operands {
+                    let V::Inst(producer) = value else { continue };
+                    if uses[producer as usize] != 1
+                        || sole_user[producer as usize] != Some((block_id, consumer))
+                        || !movable(&self.insts[producer as usize].op)
+                    {
+                        continue;
+                    }
+                    let body = &mut self.blocks[block_id].body;
+                    let Some(from) = body.iter().position(|&id| id == producer) else {
+                        continue;
+                    };
+                    let Some(to) = body.iter().position(|&id| id == consumer) else {
+                        continue;
+                    };
+                    if from >= to || from + 1 == to {
+                        continue;
+                    }
+                    let id = body.remove(from);
+                    let to = body.iter().position(|&id| id == consumer).unwrap();
+                    body.insert(to, id);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Matches exact 32-bit bitfield extraction idioms that DXIL's
@@ -2714,6 +2786,64 @@ mod nextgen_integer_tests {
             Op::Call(_, args)
                 if args[1] == value && module.int_k(args[2]) == Some((32, 7))
         ));
+    }
+}
+
+#[cfg(test)]
+mod live_range_scheduling_tests {
+    use super::*;
+
+    #[test]
+    fn sinks_single_use_integer_ops_to_their_consumer() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let source_ptr = m.global("source", i32t, 3);
+        let result_ptr = m.global("result", i32t, 3);
+        let source = m.load(b, source_ptr);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let early = m.bin(b, Bin::Add, source, one);
+        let middle = m.bin(b, Bin::Mul, source, two);
+        let result = m.bin(b, Bin::Xor, early, middle);
+        m.store(b, result_ptr, result);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.sink_single_use_pure());
+        let body = &m.blocks[b].body;
+        let result_id = match result { V::Inst(i) => i, _ => panic!() };
+        let early_id = match early { V::Inst(i) => i, _ => panic!() };
+        let middle_id = match middle { V::Inst(i) => i, _ => panic!() };
+        let result_pos = body.iter().position(|&i| i == result_id).unwrap();
+        assert_eq!(body[result_pos - 2], early_id);
+        assert_eq!(body[result_pos - 1], middle_id);
+    }
+
+    #[test]
+    fn does_not_sink_values_used_by_multiple_instructions() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i32t = m.int(32);
+        let source_ptr = m.global("source", i32t, 3);
+        let result_ptr = m.global("result", i32t, 3);
+        let source = m.load(b, source_ptr);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let shared = m.bin(b, Bin::Add, source, one);
+        let first = m.bin(b, Bin::Mul, shared, two);
+        let second = m.bin(b, Bin::Xor, shared, two);
+        let result = m.bin(b, Bin::Or, first, second);
+        m.store(b, result_ptr, result);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.sink_single_use_pure());
+        let body = &m.blocks[b].body;
+        let shared_id = match shared { V::Inst(i) => i, _ => panic!() };
+        let first_id = match first { V::Inst(i) => i, _ => panic!() };
+        let second_id = match second { V::Inst(i) => i, _ => panic!() };
+        let shared_pos = body.iter().position(|&i| i == shared_id).unwrap();
+        assert!(shared_pos < body.iter().position(|&i| i == first_id).unwrap());
+        assert!(shared_pos < body.iter().position(|&i| i == second_id).unwrap());
     }
 }
 
