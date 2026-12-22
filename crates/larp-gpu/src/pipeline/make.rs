@@ -188,10 +188,11 @@ impl Pending {
         }
         let offline_preload = OFFLINE_PRELOAD.load(Ordering::Relaxed);
         let rebuilding_manifest = offline_preload && super::manifest::rebuilding();
-        // When rebuilding an incompatible manifest, only trust entries that
-        // were already rehydrated in an earlier batch. Missing entries must
-        // go through the normal cached-blob load so their actual names can be
-        // recorded before the next process batch starts.
+        // During offline preload, also treat a manifest rebuild as warm-only.
+        // blobs::pipeline derives the blob name before checking the on-disk cache,
+        // so an existing blob can be mapped into the rebuilt manifest without
+        // materializing the D3D12 PSO. Missing blobs still take the normal create
+        // path, and runtime use still validates the blob with the driver.
         let mut expected = if rebuilding_manifest {
             super::manifest::expected(&self.key)
         } else {
@@ -200,7 +201,7 @@ impl Pending {
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && !world
             && (if offline_preload {
-                !rebuilding_manifest || expected.is_some()
+                true
             } else if self.computes() {
                 *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
             } else {
@@ -1600,6 +1601,9 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     let with_variant = super::created::quads();
     let [mut resolved, mut variants, mut without_shader] = [0u64; 3];
     let mut scheduled = 0u64;
+    // Workers start as soon as the first item is queued; include that work in
+    // elapsed time so initial throughput and ETA do not start from a false zero.
+    let compile_started = Instant::now();
     for listed in &list {
         let shaders: Option<Vec<Arc<Shader>>> = listed
             .shaders
@@ -1647,7 +1651,6 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     // Count only unique items actually inserted into the worker queue.
     // Duplicate catalogue records share one Pending and therefore one unit of work.
     let total = scheduled;
-    let compile_started = Instant::now();
     let mut last_report = Instant::now();
     write_offline_progress("compiling", total, compile_started);
     while WAITING.load(Ordering::Relaxed) > 0 {
