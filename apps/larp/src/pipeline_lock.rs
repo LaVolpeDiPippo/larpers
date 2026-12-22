@@ -6,7 +6,11 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_ABANDONED: u32 = 0x0000_0080;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +29,7 @@ fn pipeline_cache_directory() -> Result<PathBuf> {
     match larp_core::config::pipelines_override(override_path.as_deref(), None) {
         Some((dir, _)) => larp_core::config::cache_dir_at(&dir)
             .with_context(|| format!("using pipeline cache {}", dir.display())),
-        None => cfg.cache_subdir("pipelines").map_err(Into::into),
+        None => cfg.cache_subdir("pipelines"),
     }
 }
 
