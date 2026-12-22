@@ -1729,10 +1729,12 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     let created = super::blobs::MADE.load(Ordering::Relaxed);
     let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
     let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let library_cached = super::blobs::compute_library_loaded_count();
     let true_failures = preload_failed_count(
         FINISHED.load(Ordering::Relaxed),
         created,
         loaded,
+        library_cached,
         cached,
         deferred_ram,
         deferred_gpu,
@@ -1760,6 +1762,7 @@ fn preload_failed_count(
     processed: u64,
     created: u64,
     loaded: u64,
+    library_cached: u64,
     cached: u64,
     deferred_ram: u64,
     deferred_gpu: u64,
@@ -1771,6 +1774,7 @@ fn preload_failed_count(
         .saturating_sub(
             created
                 .saturating_add(loaded)
+                .saturating_add(library_cached)
                 .saturating_add(cached)
                 .saturating_add(deferred_ram)
                 .saturating_add(deferred_gpu)
@@ -1785,6 +1789,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let remaining = total.saturating_sub(processed);
     let created = super::blobs::MADE.load(Ordering::Relaxed);
     let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+    let library_cached = super::blobs::compute_library_loaded_count();
     let cached = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
     let missing_shaders = PRELOAD_MISSING_SHADERS.load(Ordering::Relaxed);
     let deferred_ram = PRELOAD_DEFERRED_RAM.load(Ordering::Relaxed);
@@ -1792,7 +1797,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
     let manifest_cached = PRELOAD_SKIPPED_MANIFEST.load(Ordering::Relaxed);
     let skipped_policy = PRELOAD_SKIPPED_POLICY.load(Ordering::Relaxed);
     let failed = preload_failed_count(
-        processed, created, loaded, cached, deferred_ram, deferred_gpu,
+        processed, created, loaded, library_cached, cached, deferred_ram, deferred_gpu,
         manifest_cached, skipped_policy, missing_shaders,
     );
     let pending_writes = super::blobs::queued_writes();
@@ -1817,6 +1822,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         eta_s,
         created,
         loaded_with_blob = loaded,
+        loaded_from_compute_library = library_cached,
         skipped_with_cached_blob = cached,
         deferred_for_system_memory = deferred_ram,
         deferred_for_gpu_memory = deferred_gpu,
@@ -1836,7 +1842,7 @@ fn write_offline_progress(phase: &str, total: u64, started: Instant) {
         let _ = std::fs::create_dir_all(parent);
     }
     let contents = format!(
-        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\ncached={cached}\ndeferred_ram={deferred_ram}\ndeferred_gpu={deferred_gpu}\nmanifest_cached={manifest_cached}\nskipped_policy={skipped_policy}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
+        "phase={phase}\nprocessed={processed}\ntotal={total}\nremaining={remaining}\nrate_pps={rate:.2}\neta_s={eta_s}\ncreated={created}\nloaded={loaded}\nlibrary_cached={library_cached}\ncached={cached}\ndeferred_ram={deferred_ram}\ndeferred_gpu={deferred_gpu}\nmanifest_cached={manifest_cached}\nskipped_policy={skipped_policy}\nfailed={failed}\npending_writes={pending_writes}\nmissing_shaders={missing_shaders}\nelapsed_ms={}\n",
         elapsed.as_millis()
     );
     let temporary = path.with_extension("tmp");
