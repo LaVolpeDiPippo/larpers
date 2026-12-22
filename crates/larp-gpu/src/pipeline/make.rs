@@ -2287,10 +2287,12 @@ fn end_hold() {
 /// LARP_PRELOAD_THREADS (or legacy LARP_PRELOAD_CPU) requests one count
 /// for both pools (low, medium, high, max or a number). The request never
 /// bypasses installed/free-RAM or AMD compiler safety caps.
-/// Free physical RAM budgeted to each concurrent pipeline compile.
-/// Translation and the D3D12 driver compiler can use several hundred MiB
-/// apiece while the game itself continues allocating memory.
-const PHYS_PER_WORKER: u64 = 3 << 29;
+/// Keep a fixed 2 GiB physical-RAM reserve, then budget 768 MiB per
+/// concurrent pipeline compiler. This matches the measured 400–600 MiB
+/// working set with a margin, while allowing a fifth worker on a 16 GiB PC
+/// when at least about 5.75 GiB is free at startup.
+const PHYS_RESERVE: u64 = 2 << 30;
+const PHYS_PER_WORKER: u64 = 3 << 28;
 
 /// Fit the worker pool to currently free physical RAM. Keep at least one
 /// compiler moving, but never raise the requested counts to meet that floor.
@@ -2299,7 +2301,8 @@ fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, us
     let Some(available) = available else {
         return counts;
     };
-    let cap = usize::try_from(available / PHYS_PER_WORKER)
+    let usable = available.saturating_sub(PHYS_RESERVE);
+    let cap = usize::try_from(usable / PHYS_PER_WORKER)
         .unwrap_or(usize::MAX)
         .max(1);
     (steady.min(cap), while_held.min(cap))
@@ -2426,13 +2429,24 @@ fn worker_count() -> (usize, usize) {
             before_held = before.1,
             installed_ram_cap = memory_cap(ram_gib),
             physical_available_mb = ?available.map(|bytes| bytes >> 20),
+            physical_reserve_mb = PHYS_RESERVE >> 20,
+            per_worker_budget_mb = PHYS_PER_WORKER >> 20,
             amd,
             workers,
             while_held,
             "host pipeline worker request clamped by installed/free RAM and AMD safety limits"
         );
     }
-    tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
+    tracing::info!(
+        workers,
+        while_held,
+        logical,
+        ram_gib = ?ram_gib,
+        physical_available_mb = ?available.map(|bytes| bytes >> 20),
+        physical_reserve_mb = PHYS_RESERVE >> 20,
+        per_worker_budget_mb = PHYS_PER_WORKER >> 20,
+        "host pipeline workers: started"
+    );
     (workers, while_held)
 }
 
@@ -2467,7 +2481,7 @@ fn default_workers_for(cpu: &larp_core::cpu::Tuning, ram_gib: Option<u64>) -> us
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     // (A PC sold with n GiB reports a little under it: 31 for 32.)
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 16 => 5,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
@@ -3423,7 +3437,7 @@ mod tests {
         assert_eq!(default_workers_for(&generic(12), Some(31)), 9);
         assert_eq!(default_workers_for(&generic(12), Some(32)), 9);
         assert_eq!(default_workers_for(&generic(24), Some(31)), 12);
-        assert_eq!(default_workers_for(&generic(12), Some(15)), 4);
+        assert_eq!(default_workers_for(&generic(12), Some(15)), 5);
         assert_eq!(default_workers_for(&generic(12), Some(23)), 6);
         assert_eq!(default_workers_for(&generic(12), Some(63)), 9);
         assert_eq!(default_workers_for(&generic(12), None), 8);
@@ -3433,8 +3447,8 @@ mod tests {
         assert_eq!(default_workers_for(&generic(1), Some(7)), 2);
         assert_eq!(default_workers_for(&generic(4), Some(127)), 3);
 
-        // A Zen 5 6C/12T profile requests 9 compile workers, but a 16 GiB
-        // machine keeps the pool at four to avoid pagefile pressure.
+        // A Zen 5 6C/12T profile requests 9 compile workers. A 16 GiB
+        // machine may use five when the 2 GiB reserve and per-worker budget fit.
         let zen5 = larp_core::cpu::Tuning {
             compile_steady: 9,
             compile_burst: 12,
@@ -3442,8 +3456,8 @@ mod tests {
             in_world_requested: 3,
             offline: 12,
         };
-        assert_eq!(default_workers_for(&zen5, Some(15)), 4);
-        assert_eq!(hold_workers_for(&zen5, Some(15)), 4);
+        assert_eq!(default_workers_for(&zen5, Some(15)), 5);
+        assert_eq!(hold_workers_for(&zen5, Some(15)), 5);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -3527,7 +3541,7 @@ mod tests {
     fn the_hold_uses_cpu_burst_tuning_within_the_memory_cap() {
         let generic = larp_core::cpu::Tuning::generic;
         assert_eq!(hold_workers_for(&generic(12), Some(31)), 12);
-        assert_eq!(hold_workers_for(&generic(12), Some(15)), 4);
+        assert_eq!(hold_workers_for(&generic(12), Some(15)), 5);
         assert_eq!(hold_workers_for(&generic(12), Some(23)), 6);
         assert_eq!(hold_workers_for(&generic(16), Some(31)), 12);
         assert_eq!(hold_workers_for(&generic(32), Some(63)), 16);
@@ -3671,8 +3685,14 @@ mod available_ram_worker_tests {
         assert_eq!(fit_to_free_ram((8, 12), None), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(24 * GIB)), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 8));
-        assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (4, 4));
-        assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (2, 2));
+        assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (5, 5));
+        assert_eq!(
+            safe_worker_counts((12, 12), 12, Some(15), Some(6_158 << 20), true),
+            (5, 5),
+            "the uploaded RX 9060 XT preload log had 6,158 MiB available at worker startup"
+        );
+        assert_eq!(fit_to_free_ram((8, 12), Some(5 * GIB)), (4, 4));
+        assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (1, 1));
         assert_eq!(fit_to_free_ram((8, 12), Some(GIB)), (1, 1));
         assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 1));
     }
@@ -3690,15 +3710,15 @@ mod available_ram_worker_tests {
     fn explicit_worker_requests_cannot_bypass_ram_or_amd_safety_caps() {
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(15), Some(8 * GIB), true),
-            (4, 4)
+            (5, 5)
         );
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(15), Some(3 * GIB), true),
-            (2, 2)
+            (1, 1)
         );
         assert_eq!(
             safe_worker_counts((32, 32), 12, Some(15), Some(8 * GIB), false),
-            (4, 4)
+            (5, 5)
         );
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(31), Some(24 * GIB), true),
