@@ -149,7 +149,14 @@ pub(crate) fn load(offline_preload: bool) -> io::Result<()> {
         return Ok(());
     };
     let path = dir.join(FILE);
-    let bytes = std::fs::read(&path).unwrap_or_default();
+    let (bytes, existed) = match std::fs::read(&path) {
+        Ok(bytes) => (bytes, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(error) => return Err(error),
+    };
+    let has_header = bytes.len() >= HEADER;
+    let magic_matches = has_header && &bytes[..MAGIC.len()] == MAGIC;
+    let identity_matches = magic_matches && bytes[MAGIC.len()..HEADER] == identity[..];
     let decoded = decode(&bytes, &identity);
     let marker = dir.join(REBUILD_FILE);
     let marker_exists = marker.is_file();
@@ -159,6 +166,23 @@ pub(crate) fn load(offline_preload: bool) -> io::Result<()> {
         file.write_all(b"pipeline manifest rebuild pending")?;
         file.sync_data()?;
     }
+    let file_state = if !existed {
+        "missing"
+    } else if !has_header {
+        "truncated"
+    } else if !magic_matches {
+        "bad_magic"
+    } else if !identity_matches {
+        "identity_mismatch"
+    } else {
+        "compatible"
+    };
+    let previous_identity = if magic_matches {
+        identity_tag(&bytes[MAGIC.len()..HEADER])
+    } else {
+        "none".to_owned()
+    };
+    let current_identity = identity_tag(&identity);
     let entries = decoded.unwrap_or_default();
     let count = entries.len();
     REBUILDING.store(rebuilding, Ordering::Release);
@@ -172,13 +196,29 @@ pub(crate) fn load(offline_preload: bool) -> io::Result<()> {
         if rebuilding {
             tracing::warn!(
                 entries = count,
-                "pipeline warm manifest: rebuilding missing entries from cached driver blobs; completed batches remain resumable"
+                file_state,
+                marker_exists,
+                file_bytes = bytes.len(),
+                previous_identity = %previous_identity,
+                current_identity = %current_identity,
+                "pipeline warm manifest: rebuilding entries from cached driver blobs; checkpoints are resumable"
             );
         } else {
-            tracing::info!(entries = count, mode = ?mode, "pipeline warm manifest: loaded for this build and adapter");
+            tracing::info!(
+                entries = count,
+                file_state,
+                marker_exists,
+                current_identity = %current_identity,
+                mode = ?mode,
+                "pipeline warm manifest: loaded for this build and adapter"
+            );
         }
     }
     Ok(())
+}
+
+fn identity_tag(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn rebuild_needed(compatible: bool, marker_exists: bool, offline_preload: bool) -> bool {
