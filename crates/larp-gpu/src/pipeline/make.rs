@@ -1705,9 +1705,12 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     );
     // The compute-only D3D12 library is the fast-load cache consumed by the
     // game process. Persist it before this bounded preload child exits.
-    super::blobs::flush_compute_library().map_err(|error| {
-        format!("Could not persist the native compute pipeline library: {error}")
-    })?;
+    if let Err(error) = super::blobs::flush_compute_library() {
+        write_offline_progress("failed", total, compile_started);
+        return Err(format!(
+            "Could not persist the native compute pipeline library: {error}"
+        ));
+    }
 
     if without_shader > 0 {
         write_offline_progress("failed", total, compile_started);
