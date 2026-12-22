@@ -201,7 +201,12 @@ impl Pending {
         let warming = self.asked.load(Ordering::Relaxed) == u64::MAX
             && !world
             && (if offline_preload {
-                true
+                // A native compute pipeline library is populated by the offline
+                // process itself. Those PSOs must be materialized from their
+                // cached blobs once, then serialized for fast in-game loads.
+                // Graphics pipelines continue to use the lightweight blob-only
+                // warm-up and are not materialized here.
+                !self.computes() || !super::blobs::compute_library_available()
             } else if self.computes() {
                 *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()
             } else {
