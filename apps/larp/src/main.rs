@@ -17,6 +17,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+#[cfg(windows)]
+mod pipeline_lock;
 mod preload;
 mod prepare;
 mod record_room;
@@ -241,6 +243,22 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Serialize cache access: the controller lock blocks another
+            // launcher, while the runtime lock also protects against a
+            // preload child that outlives its parent launcher.
+            #[cfg(windows)]
+            let _controller_lock = if execute {
+                Some(pipeline_lock::acquire(pipeline_lock::LockKind::Controller)?)
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            let _runtime_lock = if execute {
+                Some(pipeline_lock::acquire(pipeline_lock::LockKind::Runtime)?)
+            } else {
+                None
+            };
+
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
@@ -261,7 +279,17 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Preload => preload::run(),
+        Command::Preload => {
+            #[cfg(windows)]
+            let _cache_lock = if std::env::var("LARP_PRELOAD_BATCH_CHILD").as_deref() == Ok("1") {
+                // The parent holds the controller lock across every batch.
+                // Each child owns the runtime lock for as long as it touches D3D12.
+                pipeline_lock::acquire(pipeline_lock::LockKind::Runtime)?
+            } else {
+                pipeline_lock::acquire(pipeline_lock::LockKind::Controller)?
+            };
+            preload::run()
+        }
         Command::PrepareShaders { paths, jobs } => {
             prepare::run(paths, jobs.map(std::num::NonZeroUsize::get))
         },
