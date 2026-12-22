@@ -106,6 +106,9 @@ struct State {
 static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 static FLUSHING: Mutex<()> = Mutex::new(());
 static REBUILDING: AtomicBool = AtomicBool::new(false);
+/// Number of newly mapped pipeline keys during a manifest rebuild.
+static REBUILD_CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
+const REBUILD_CHECKPOINT_EVERY: u64 = 512;
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -306,9 +309,38 @@ pub(crate) fn note(key: &str, name: Option<String>) {
     let (Some(loaded), Some(key), Some(name)) = (MANIFEST.get(), hex16(key), name.and_then(|n| hex16(&n))) else {
         return;
     };
-    let mut state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.entries.insert(key, name) != Some(name) {
-        state.dirty = true;
+    let changed = {
+        let mut state = loaded.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.entries.insert(key, name) != Some(name) {
+            state.dirty = true;
+            true
+        } else {
+            false
+        }
+    };
+    if !changed || !REBUILDING.load(Ordering::Acquire) {
+        return;
+    }
+
+    let checkpoint = REBUILD_CHECKPOINTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if checkpoint % REBUILD_CHECKPOINT_EVERY != 0 {
+        return;
+    }
+    // Persist partial mappings during a long offline rebuild. The blob writer
+    // may still be draining; the next process validates on_disk before it
+    // skips a manifest entry, so an early checkpoint cannot bless a missing blob.
+    match flush() {
+        Some(Ok(entries)) => tracing::info!(
+            entries,
+            checkpoint,
+            "pipeline warm manifest: resumable checkpoint saved"
+        ),
+        Some(Err(error)) => tracing::warn!(
+            %error,
+            checkpoint,
+            "pipeline warm manifest: checkpoint failed; some completed mappings may need to be rebuilt"
+        ),
+        None => {}
     }
 }
 
