@@ -1248,7 +1248,6 @@ mod frame_validation_tests {
     }
 
     #[test]
-    #[test]
     fn callback_count_respects_requested_and_available_outputs() {
         use super::callback_generation_count;
         assert_eq!(callback_generation_count(1, 1), 1);
@@ -1260,6 +1259,7 @@ mod frame_validation_tests {
         assert_eq!(callback_generation_count(0, 3), 0);
     }
 
+    #[test]
     fn frames_must_fit_the_context_and_backing_textures() {
         let (size, render) = ([2560, 1440], [1712, 960]);
         assert_eq!(unfit_frame(size, render, size, render, render, render, &[size]), None);
