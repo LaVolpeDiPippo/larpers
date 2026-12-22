@@ -691,14 +691,19 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     unsafe { list.CopyResource(output, current) };
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
     if let (Some(interface), Some(views)) = (interface, callback_views(host)) {
-        to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        last = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        let Some(target) = views.target(host, output) else {
-            to(output, last, output_state);
-            to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
-            return OK;
-        };
-        let _keep_heap_alive = &views.heap;
+        if let Some(target) = views.target(host, output) {
+            if last != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                // SAFETY: the runtime supplied an open list and a live output.
+                unsafe {
+                    list.ResourceBarrier(&[crate::host::transition(
+                        output,
+                        last,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                }
+            }
+            last = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            let _keep_heap_alive = &views.heap;
         let mut composed = 0u32;
         for (index, (plane, viewed)) in interface.planes.iter().enumerate() {
             if crate::planes::record_to_with_alpha(
@@ -741,6 +746,17 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
                 output_size = format_args!("{}x{}", output_size[0], output_size[1]),
                 "FSR frame generation: first successful UI-plane composition"
             );
+        }
+        } else {
+            static RTV_CACHE_FULL: AtomicU64 = AtomicU64::new(0);
+            let n = RTV_CACHE_FULL.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::warn!(
+                    frame = p.frame,
+                    output = output.as_raw() as usize,
+                    "FSR frame generation: no stable RTV slot for this swap-chain buffer; this output has no UI composition"
+                );
+            }
         }
     }
     let mut after = Vec::with_capacity(2);
