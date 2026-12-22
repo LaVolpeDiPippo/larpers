@@ -3620,7 +3620,8 @@ mod tests {
         assert_eq!(preload_failed_count(100, 20, 10, 0, 5, 50, 5, 0, 5, 2), 7);
         // Verified manifest and native compute-library hits are both completed work.
         assert_eq!(preload_failed_count(100, 20, 10, 0, 5, 50, 5, 5, 5, 0), 0);
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 5, 50, 5, 0, 0, 0), 0);
+        // 20 created + 10 blob-loaded + 5 library-loaded = 35 completed.
+        assert_eq!(preload_failed_count(35, 20, 10, 5, 0, 0, 0, 0, 0, 0), 0);
     }
 
     #[test]
