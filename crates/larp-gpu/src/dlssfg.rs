@@ -123,9 +123,10 @@ const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOU
 /// run.
 const FAILURES_TO_GIVE_UP: u32 = 8;
 
-/// The frames FSR generates to one of the title's: the one between two of
-/// them (`frame-interpolation.md`).
-const FSR_MOST: u32 = 1;
+/// AMD FSR Frame Generation supports up to three generated outputs (4x).
+const FSR_MOST: u32 = 3;
+/// DittoSR currently exposes only one generated output (2x).
+const DITTO_MOST: u32 = 1;
 
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,7 +490,7 @@ fn available_ditto() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    Ok(FSR_MOST)
+    Ok(DITTO_MOST)
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -1735,7 +1736,11 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
+                            outputs: if context.library() == crate::ffx::Library::Amd {
+                                &pictures.generated
+                            } else {
+                                &pictures.generated[..1]
+                            },
                             size,
                             format,
                             render: inputs.render,
