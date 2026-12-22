@@ -1080,16 +1080,27 @@ impl Context {
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         };
-        let mut planes = Vec::with_capacity(f.ui_planes.len());
+        let requested_planes = f.ui_planes.len();
+        let mut planes = Vec::with_capacity(requested_planes);
+        let mut plane_descs = Vec::with_capacity(requested_planes);
         for (source, viewed) in f.ui_planes {
             // The source is dlssfg's frame-local plane copy in PIXEL_SHADER_RESOURCE.
             // Make a distinct texture for this AMD frame so a later menu/map
             // update cannot overwrite pixels still queued for presentation.
             let mut desc = unsafe { source.GetDesc() };
+            plane_descs.push((desc.Width, desc.Height, desc.Format.0, viewed.0));
             desc.Alignment = 0;
             desc.Flags = D3D12_RESOURCE_FLAG_NONE;
             let Some(snapshot) = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) else {
-                tracing::warn!(frame, "FSR frame generation: could not allocate a per-frame UI snapshot");
+                tracing::warn!(
+                    frame,
+                    requested_planes,
+                    copied_planes = planes.len(),
+                    width = desc.Width,
+                    height = desc.Height,
+                    format = desc.Format.0,
+                    "FSR frame generation: could not allocate a per-frame UI snapshot"
+                );
                 continue;
             };
             // SAFETY: this is the open title-frame list; both resources are
@@ -1106,6 +1117,25 @@ impl Context {
                 ]);
             }
             planes.push((snapshot, *viewed));
+        }
+        static REPORTED: AtomicBool = AtomicBool::new(false);
+        if !REPORTED.swap(true, Relaxed) {
+            tracing::info!(
+                frame,
+                requested_planes,
+                copied_planes = planes.len(),
+                ui_size = format_args!("{}x{}", f.ui_size[0], f.ui_size[1]),
+                ui_format = f.ui_format.0,
+                plane_descs = ?plane_descs,
+                "FSR frame generation: first frame-local UI snapshot recorded"
+            );
+        }
+        if requested_planes > 0 && planes.is_empty() {
+            tracing::warn!(
+                frame,
+                requested_planes,
+                "FSR frame generation: every UI plane snapshot allocation failed"
+            );
         }
         set_interface(frame, UiPlanes { planes, size: f.ui_size, format: f.ui_format });
     }
