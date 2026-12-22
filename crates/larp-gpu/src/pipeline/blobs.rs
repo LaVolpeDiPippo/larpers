@@ -602,6 +602,9 @@ pub(crate) fn save_created() {
     if let Some(Err(error)) = super::manifest::flush() {
         tracing::warn!(error = %error, "pipeline warm manifest: could not be saved");
     }
+    if let Err(error) = flush_compute_library() {
+        tracing::warn!(%error, "compute pipeline library: could not be saved at shutdown; per-PSO blobs remain available");
+    }
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
