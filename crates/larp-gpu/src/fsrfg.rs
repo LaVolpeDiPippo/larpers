@@ -377,6 +377,9 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
         .count();
     let actual = callback_generation_count(requested, supplied);
     if actual == 0 {
+        if requested == 0 {
+            return OK;
+        }
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::error!(
@@ -480,7 +483,7 @@ fn callback_premultiplied_alpha(header: &Header) -> Option<bool> {
 /// Clamp to the three generated outputs supported by the FFX dispatch, and
 /// never request more than the AMD swap-chain callback actually supplied.
 fn callback_generation_count(requested: u32, supplied: usize) -> u32 {
-    requested.clamp(1, 3).min(supplied.min(3) as u32)
+    requested.min(3).min(supplied.min(3) as u32)
 }
 
 const _: () = {
@@ -1252,6 +1255,7 @@ mod frame_validation_tests {
         assert_eq!(callback_generation_count(4, 4), 3);
         assert_eq!(callback_generation_count(3, 1), 1);
         assert_eq!(callback_generation_count(2, 0), 0);
+        assert_eq!(callback_generation_count(0, 3), 0);
     }
 
     fn frames_must_fit_the_context_and_backing_textures() {
