@@ -337,16 +337,27 @@ pub(crate) fn compute_pipeline(
         if let Some(library) = compute_library() {
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let began = Instant::now();
-            let loaded = unsafe {
-                library.library.LoadComputePipeline::<_, ID3D12PipelineState>(
-                    PCWSTR(wide.as_ptr()),
-                    desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
-                )
+            let loaded = {
+                // Keep the pipeline in the device-removal report while the
+                // driver resolves this library entry.
+                let _call = call("load", name);
+                unsafe {
+                    library.library.LoadComputePipeline::<_, ID3D12PipelineState>(
+                        PCWSTR(wide.as_ptr()),
+                        desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+                    )
+                }
             };
-            COMPUTE_LIBRARY_LOAD_US.fetch_add(
-                began.elapsed().as_micros() as u64,
-                Relaxed,
-            );
+            let elapsed = began.elapsed();
+            COMPUTE_LIBRARY_LOAD_US.fetch_add(elapsed.as_micros() as u64, Relaxed);
+            if elapsed >= Duration::from_millis(250) {
+                tracing::warn!(
+                    pipeline = %name,
+                    kind = "compute",
+                    driver_library_load_ms = elapsed.as_secs_f64() * 1e3,
+                    "D3D12 compute pipeline-library load exceeded the slow-call threshold"
+                );
+            }
             match loaded {
                 Ok(pso) => {
                     COMPUTE_LIBRARY_LOADED.fetch_add(1, Relaxed);
@@ -395,6 +406,16 @@ pub(crate) fn compute_pipeline(
 pub(crate) fn flush_compute_library() -> std::io::Result<()> {
     let Some(library) = compute_library() else { return Ok(()) };
     if !library.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let loaded = COMPUTE_LIBRARY_LOADED.load(Relaxed);
+        let missed = COMPUTE_LIBRARY_MISSED.load(Relaxed);
+        if loaded > 0 || missed > 0 {
+            tracing::info!(
+                entries_loaded = loaded,
+                entries_missed = missed,
+                load_ms = COMPUTE_LIBRARY_LOAD_US.load(Relaxed) as f64 / 1e3,
+                "compute pipeline library: session summary (no serialization required)"
+            );
+        }
         return Ok(());
     }
     let began = Instant::now();
