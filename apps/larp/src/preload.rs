@@ -22,6 +22,7 @@ struct BatchProgress {
     deferred_ram: u64,
     deferred_gpu: u64,
     manifest_cached: u64,
+    library_cached: u64,
     skipped_policy: u64,
     failed: u64,
     missing_shaders: u64,
@@ -37,6 +38,7 @@ impl BatchProgress {
     fn newly_completed(&self) -> u64 {
         self.created
             .saturating_add(self.loaded)
+            .saturating_add(self.library_cached)
             .saturating_add(self.cached)
     }
 }
@@ -57,6 +59,7 @@ fn parse_progress(contents: &str) -> Option<BatchProgress> {
             "deferred_ram" => progress.deferred_ram = value.trim().parse().ok()?,
             "deferred_gpu" => progress.deferred_gpu = value.trim().parse().ok()?,
             "manifest_cached" => progress.manifest_cached = value.trim().parse().ok()?,
+            "library_cached" => progress.library_cached = value.trim().parse().ok()?,
             "skipped_policy" => progress.skipped_policy = value.trim().parse().ok()?,
             "failed" => progress.failed = value.trim().parse().ok()?,
             "missing_shaders" => progress.missing_shaders = value.trim().parse().ok()?,
@@ -100,6 +103,7 @@ fn run_batches(pipelines: &Path) -> Result<()> {
     let mut total_created = 0u64;
     let mut total_loaded = 0u64;
     let mut total_cached = 0u64;
+    let mut total_library_cached = 0u64;
     let mut total_manifest_hits = 0u64;
     let mut final_progress = BatchProgress::default();
 
@@ -159,6 +163,7 @@ fn run_batches(pipelines: &Path) -> Result<()> {
         total_created = total_created.saturating_add(progress.created);
         total_loaded = total_loaded.saturating_add(progress.loaded);
         total_cached = total_cached.saturating_add(progress.cached);
+        total_library_cached = total_library_cached.saturating_add(progress.library_cached);
         total_manifest_hits = total_manifest_hits.saturating_add(progress.manifest_cached);
         final_progress = progress;
 
@@ -178,7 +183,7 @@ fn run_batches(pipelines: &Path) -> Result<()> {
     }
 
     println!(
-        "offline preload finished after {batches} batch(es): created={total_created},          loaded={total_loaded}, reused_existing_blobs={total_cached},          reused_manifest_entries={total_manifest_hits}"
+        "offline preload finished after {batches} batch(es): created={total_created},          loaded_from_blobs={total_loaded}, reused_compute_library={total_library_cached},          reused_existing_blobs={total_cached}, reused_manifest_entries={total_manifest_hits}"
     );
     if final_progress.skipped_policy > 0 || final_progress.failed > 0 {
         println!(
