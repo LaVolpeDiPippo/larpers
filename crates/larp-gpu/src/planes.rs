@@ -115,10 +115,10 @@ pub fn exposure_status() -> String {
 
 /// Views of planes, in a heap of ours used as a ring. The AMD FSR
 /// present callback can queue several command lists asynchronously; a small
-/// 64-entry ring could overwrite an SRV while an older list still references
-/// it. Keep a much wider bounded window (16,384 descriptors) for in-flight
-/// real and generated pictures without allocating per frame.
-const VIEWS: u32 = 16_384;
+/// ring could overwrite an SRV while an older list still references it.
+/// 65,536 descriptors reserve about 2 MiB on common D3D12 drivers and keep
+/// several minutes of 4x output history before a slot can be reused.
+const VIEWS: u32 = 65_536;
 
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
