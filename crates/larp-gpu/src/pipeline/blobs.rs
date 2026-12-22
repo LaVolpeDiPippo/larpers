@@ -650,6 +650,8 @@ impl Timed {
 
 /// The kinds of pipeline [`pipeline`] is given.
 const KINDS: [&str; 3] = ["compute", "graphics", "mesh"];
+/// A driver call slower than this is worth identifying by its stable blob key.
+const SLOW_PSO_CREATE: Duration = Duration::from_millis(250);
 
 struct Counts {
     /// Pipelines whose entry was not on disk, was damaged, or was refused
@@ -725,8 +727,10 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    let lookup_started = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            let lookup_elapsed = lookup_started.elapsed();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -734,9 +738,21 @@ fn pipeline_in<T>(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let driver_elapsed = created.elapsed();
+                    COUNTS.with_blob[kind].add(driver_elapsed);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    if driver_elapsed >= SLOW_PSO_CREATE {
+                        tracing::warn!(
+                            pipeline = %name,
+                            kind = KINDS[kind],
+                            cache = "driver_blob",
+                            lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
+                            driver_create_ms = driver_elapsed.as_secs_f64() * 1e3,
+                            blob_kb = blob.len() as f64 / 1024.0,
+                            "pipeline PSO restoration exceeded the slow-call threshold"
+                        );
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -774,12 +790,24 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    let lookup_elapsed = lookup_started.elapsed();
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
         create(None)?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let driver_elapsed = created.elapsed();
+    COUNTS.without[kind].add(driver_elapsed);
+    if driver_elapsed >= SLOW_PSO_CREATE {
+        tracing::warn!(
+            pipeline = %name,
+            kind = KINDS[kind],
+            cache = %found,
+            lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
+            driver_create_ms = driver_elapsed.as_secs_f64() * 1e3,
+            "pipeline PSO creation exceeded the slow-call threshold"
+        );
+    }
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
