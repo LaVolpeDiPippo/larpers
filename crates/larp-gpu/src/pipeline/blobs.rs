@@ -43,7 +43,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use larp_pipeline::pack::{Found as PackFound, Key as PackKey};
 use larp_pipeline::Pack;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::{Interface, PCWSTR};
 
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
@@ -214,6 +215,237 @@ fn store() -> Option<&'static Store> {
     });
     start_pack_workers(store);
     Some(store)
+}
+
+/// A native D3D12 pipeline library for compute PSOs. AMD recommends this
+/// path over feeding individual cached blobs back through Create*PipelineState:
+/// the driver can use its library fast path. The file is scoped beneath the
+/// already adapter/driver-specific blob directory.
+const COMPUTE_LIBRARY_FILE: &str = "compute-library-v1.bin";
+
+struct ComputeLibrary {
+    library: ID3D12PipelineLibrary,
+    path: PathBuf,
+    dirty: AtomicBool,
+}
+
+// SAFETY: D3D12 pipeline libraries are documented as thread-safe. The one
+// exception is concurrent loads of the same name; Pending::shared ensures a
+// title pipeline has one creator, so a name is loaded at most once at a time.
+unsafe impl Send for ComputeLibrary {}
+unsafe impl Sync for ComputeLibrary {}
+
+static COMPUTE_LIBRARY: OnceLock<Option<ComputeLibrary>> = OnceLock::new();
+static COMPUTE_LIBRARY_LOADED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_LIBRARY_MISSED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_LIBRARY_STORED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_LIBRARY_LOAD_US: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_LIBRARY_STORE_US: AtomicU64 = AtomicU64::new(0);
+
+fn compute_library_policy(amd: bool, wine: bool, value: Option<&str>) -> bool {
+    if wine {
+        return false;
+    }
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => amd,
+    }
+}
+
+/// Whether the native compute library is requested and supported by this
+/// device. Failure to create/load it is non-fatal: per-PSO driver blobs remain
+/// the fallback path.
+fn compute_library() -> Option<&'static ComputeLibrary> {
+    if !compute_library_policy(
+        crate::host::host().is_some_and(|host| host.is_amd()),
+        crate::host::on_wine(),
+        std::env::var("LARP_PIPELINE_LIBRARY").ok().as_deref(),
+    ) {
+        return None;
+    }
+    COMPUTE_LIBRARY.get_or_init(|| {
+        let store = store()?;
+        let directory = store.entries.as_ref()?;
+        let path = directory.join(COMPUTE_LIBRARY_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(),
+                    "compute pipeline library: existing file could not be read; using per-PSO blobs");
+                return None;
+            }
+        };
+        let host = crate::host::host()?;
+        let device = match host.device.cast::<ID3D12Device1>() {
+            Ok(device) => device,
+            Err(error) => {
+                tracing::info!(%error, "compute pipeline library: ID3D12Device1 is unavailable; using per-PSO blobs");
+                return None;
+            }
+        };
+        let loaded = unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&bytes) };
+        let library = match loaded {
+            Ok(library) => library,
+            Err(error) if !bytes.is_empty() => {
+                tracing::warn!(%error, bytes = bytes.len(),
+                    "compute pipeline library: serialized library rejected by this driver; rebuilding it");
+                match unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(&[]) } {
+                    Ok(library) => library,
+                    Err(error) => {
+                        tracing::warn!(%error, "compute pipeline library: driver does not support a new library; using per-PSO blobs");
+                        return None;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::info!(%error,
+                    "compute pipeline library: driver does not support the library fast path; using per-PSO blobs");
+                return None;
+            }
+        };
+        tracing::info!(
+            path = %path.display(),
+            existing_bytes = bytes.len(),
+            "compute pipeline library: opened"
+        );
+        Some(ComputeLibrary { library, path, dirty: AtomicBool::new(false) })
+    }).as_ref()
+}
+
+/// Offline preload creates compute PSOs only when this persistent library is
+/// available; graphics PSOs continue using the lighter per-PSO blob warm-up.
+pub(crate) fn compute_library_available() -> bool {
+    compute_library().is_some()
+}
+
+/// Load a compute PSO from the native library first. A miss falls back to the
+/// existing per-PSO cached-blob path, then stores the resulting PSO in the
+/// library for the next process.
+pub(crate) fn compute_pipeline(
+    name: &str,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    if !WARMING.get().0 {
+        if let Some(library) = compute_library() {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let began = Instant::now();
+            let loaded = unsafe {
+                library.library.LoadComputePipeline::<_, ID3D12PipelineState>(
+                    PCWSTR(wide.as_ptr()),
+                    desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+                )
+            };
+            COMPUTE_LIBRARY_LOAD_US.fetch_add(
+                began.elapsed().as_micros() as u64,
+                Relaxed,
+            );
+            match loaded {
+                Ok(pso) => {
+                    COMPUTE_LIBRARY_LOADED.fetch_add(1, Relaxed);
+                    return Ok(pso);
+                }
+                Err(error) if error.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    COMPUTE_LIBRARY_MISSED.fetch_add(1, Relaxed);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, pipeline = %name,
+                        "compute pipeline library: load failed; falling back to the cached blob");
+                }
+            }
+        }
+    }
+
+    let pso = pipeline(name, "compute", create)?;
+    if let Some(library) = compute_library() {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let began = Instant::now();
+        let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
+        COMPUTE_LIBRARY_STORE_US.fetch_add(
+            began.elapsed().as_micros() as u64,
+            Relaxed,
+        );
+        match stored {
+            Ok(()) => {
+                library.dirty.store(true, std::sync::atomic::Ordering::Release);
+                COMPUTE_LIBRARY_STORED.fetch_add(1, Relaxed);
+            }
+            Err(error) if error.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                // A concurrent/earlier store already owns this name. Loading
+                // the same name is serialized by the shared Pending key.
+            }
+            Err(error) => {
+                tracing::warn!(%error, pipeline = %name,
+                    "compute pipeline library: store failed; the per-PSO blob remains available");
+            }
+        }
+    }
+    Ok(pso)
+}
+
+/// Serialize the compute library at preload completion and at normal cache
+/// save. The per-PSO blobs remain a durable fallback if serialization fails.
+pub(crate) fn flush_compute_library() -> std::io::Result<()> {
+    let Some(library) = compute_library() else { return Ok(()) };
+    if !library.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Ok(());
+    }
+    let began = Instant::now();
+    let size = unsafe { library.library.GetSerializedSize() };
+    let mut bytes = Vec::new();
+    if let Err(error) = bytes.try_reserve_exact(size) {
+        library.dirty.store(true, std::sync::atomic::Ordering::Release);
+        return Err(std::io::Error::other(format!("allocating {size} bytes for the compute pipeline library: {error}")));
+    }
+    bytes.resize(size, 0);
+    if let Err(error) = unsafe { library.library.Serialize(&mut bytes) } {
+        library.dirty.store(true, std::sync::atomic::Ordering::Release);
+        return Err(std::io::Error::other(format!("serializing the compute pipeline library: {error}")));
+    }
+    let result = write_compute_library(&library.path, &bytes);
+    if let Err(error) = result {
+        library.dirty.store(true, std::sync::atomic::Ordering::Release);
+        return Err(error);
+    }
+    tracing::info!(
+        entries_loaded = COMPUTE_LIBRARY_LOADED.load(Relaxed),
+        entries_missed = COMPUTE_LIBRARY_MISSED.load(Relaxed),
+        entries_stored = COMPUTE_LIBRARY_STORED.load(Relaxed),
+        size_mb = format_args!("{:.1}", bytes.len() as f64 / 1e6),
+        load_ms = COMPUTE_LIBRARY_LOAD_US.load(Relaxed) as f64 / 1e3,
+        store_ms = COMPUTE_LIBRARY_STORE_US.load(Relaxed) as f64 / 1e3,
+        save_ms = began.elapsed().as_secs_f64() * 1e3,
+        "compute pipeline library: saved"
+    );
+    Ok(())
+}
+
+fn write_compute_library(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("bin.tmp");
+    let result = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        // Windows rename does not replace an existing destination.
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Starts the pack migration and durability workers once the scoped store exists.
