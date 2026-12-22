@@ -371,12 +371,11 @@ unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_vo
     // It supplies one output resource per generated frame. Ask for the
     // selected multiplier, but never let the SDK read a null output slot.
     let dispatch = unsafe { &mut *params.cast::<Generate>() };
-    let requested = crate::dlssfg::generated_each().clamp(1, 3);
+    let requested = crate::dlssfg::generated_each();
     let supplied = dispatch.outputs.iter()
         .take_while(|output| !output.resource.is_null())
-        .count()
-        .min(3) as u32;
-    let actual = requested.min(supplied);
+        .count();
+    let actual = callback_generation_count(requested, supplied);
     if actual == 0 {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -417,7 +416,7 @@ pub(crate) struct UiPlanes {
 /// The swap chain may still be presenting earlier frames while the
 /// title records newer ones. Keep the current frame and three preceding
 /// snapshots as a small safety margin for the asynchronous callback queue.
-const UI_FRAMES_RETAINED: u64 = 3;
+const UI_FRAMES_RETAINED: u64 = 8;
 static INTERFACES: std::sync::Mutex<BTreeMap<u64, Arc<UiPlanes>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
@@ -467,13 +466,21 @@ fn callback_premultiplied_alpha(header: &Header) -> Option<bool> {
         if next.is_null() {
             break;
         }
+        // SAFETY: FFX supplies a live pNext chain for the duration of this callback.
         let extension = unsafe { &*next };
         if extension.kind == CALLBACK_PRESENT_PREMUL_ALPHA {
+            // SAFETY: the extension kind identifies this exact SDK structure.
             return Some(unsafe { &*next.cast::<PresentPremulAlpha>() }.use_premul_alpha);
         }
         next = extension.next;
     }
     None
+}
+
+/// Clamp to the three generated outputs supported by the FFX dispatch, and
+/// never request more than the AMD swap-chain callback actually supplied.
+fn callback_generation_count(requested: u32, supplied: usize) -> u32 {
+    requested.clamp(1, 3).min(supplied.min(3) as u32)
 }
 
 const _: () = {
@@ -509,7 +516,7 @@ struct CallbackViews {
     next: AtomicUsize,
 }
 
-const CALLBACK_VIEW_RING: usize = 16;
+const CALLBACK_VIEW_RING: usize = 256;
 
 fn callback_views(host: &crate::host::Host) -> Option<&'static CallbackViews> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -577,10 +584,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         )
     }) else { return ffx::ERROR };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    // FFX exposes this as a pNext extension. Our title sends its display
-    // planes through this same composition callback; keep the game's
-    // documented premultiplied convention when the provider omits it.
-    let premultiplied_alpha = callback_premultiplied_alpha(&p.header).unwrap_or(true);
+    // FFX's pNext alpha flag describes its optional currentUI input. It does
+    // not describe our copied title display planes: those are already
+    // premultiplied by the title's display-plane contract and must use ONE.
+    let sdk_current_ui_premultiplied_alpha = callback_premultiplied_alpha(&p.header);
     // The callback may run after newer title frames have already been
     // recorded. Match the UI snapshot to AMD's frame ID; falling back to
     // the most recently written UI would freeze menu transitions or pair a
@@ -624,14 +631,19 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         }
         true
     });
-    let to = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-        if from != next {
-            // SAFETY: the runtime supplied an open list and its live resources.
-            unsafe { list.ResourceBarrier(&[crate::host::transition(resource, from, next)]) };
-        }
+    let barrier = |resource: &ID3D12Resource, from: D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+        (from != next).then(|| crate::host::transition(resource, from, next))
     };
-    to(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    to(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    // Batch the source/output transitions into one call. This callback runs
+    // for every real and generated output, so avoid several tiny barrier
+    // submissions per picture on the RDNA4 present path.
+    let mut before = Vec::with_capacity(2);
+    if let Some(b) = barrier(current, current_state, D3D12_RESOURCE_STATE_COPY_SOURCE) { before.push(b); }
+    if let Some(b) = barrier(output, output_state, D3D12_RESOURCE_STATE_COPY_DEST) { before.push(b); }
+    if !before.is_empty() {
+        // SAFETY: the runtime supplied an open list and both resources are live.
+        unsafe { list.ResourceBarrier(&before) };
+    }
     // SAFETY: the callback's list and resources are live until it returns.
     unsafe { list.CopyResource(output, current) };
     let mut last = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -654,7 +666,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
                 plane,
                 *viewed,
                 true,
-                premultiplied_alpha,
+                true,
             ) {
                 composed += 1;
             } else {
@@ -666,7 +678,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
                         index,
                         plane_format = viewed.0,
                         output_format = p.output.description.format,
-                        premultiplied_alpha,
+                        source_alpha = "premultiplied",
                         "FSR frame generation: a display plane was not composited into the AMD output"
                     );
                 }
@@ -679,15 +691,21 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
                 frame = p.frame,
                 ui_planes = interface.planes.len(),
                 composed,
-                premultiplied_alpha,
+                source_alpha = "premultiplied",
+                sdk_current_ui_premultiplied_alpha,
                 current_ui_resource = !p.current_ui.resource.is_null(),
                 output_size = format_args!("{}x{}", output_size[0], output_size[1]),
                 "FSR frame generation: first successful UI-plane composition"
             );
         }
     }
-    to(output, last, output_state);
-    to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+    let mut after = Vec::with_capacity(2);
+    if let Some(b) = barrier(output, last, output_state) { after.push(b); }
+    if let Some(b) = barrier(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state) { after.push(b); }
+    if !after.is_empty() {
+        // SAFETY: the runtime supplied an open list and both resources are live.
+        unsafe { list.ResourceBarrier(&after) };
+    }
     // FSR's proxy presents both the title's real picture and its generated
     // pictures through this callback. Count every picture after its output
     // copy/composite was successfully recorded; separately mark generated
@@ -1165,6 +1183,17 @@ mod frame_validation_tests {
     }
 
     #[test]
+    #[test]
+    fn callback_count_respects_requested_and_available_outputs() {
+        use super::callback_generation_count;
+        assert_eq!(callback_generation_count(1, 1), 1);
+        assert_eq!(callback_generation_count(2, 2), 2);
+        assert_eq!(callback_generation_count(3, 3), 3);
+        assert_eq!(callback_generation_count(4, 4), 3);
+        assert_eq!(callback_generation_count(3, 1), 1);
+        assert_eq!(callback_generation_count(2, 0), 0);
+    }
+
     fn frames_must_fit_the_context_and_backing_textures() {
         let (size, render) = ([2560, 1440], [1712, 960]);
         assert_eq!(unfit_frame(size, render, size, render, render, render, &[size]), None);
