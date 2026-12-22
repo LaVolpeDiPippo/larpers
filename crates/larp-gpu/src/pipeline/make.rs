@@ -3615,11 +3615,12 @@ mod tests {
 
     #[test]
     fn preload_failure_count_excludes_expected_memory_deferrals_and_policy_skips() {
-        assert_eq!(preload_failed_count(60_619, 2_464, 2_686, 2_208, 53_259, 0, 0, 2, 0), 0);
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 0, 5, 0), 5);
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 0, 5, 2), 7);
-        // A verified manifest hit is accounted as cached, not as a failure.
-        assert_eq!(preload_failed_count(100, 20, 10, 5, 50, 5, 5, 5, 0), 0);
+        assert_eq!(preload_failed_count(60_619, 2_464, 2_686, 0, 2_208, 53_259, 0, 0, 2, 0), 0);
+        assert_eq!(preload_failed_count(100, 20, 10, 0, 5, 50, 5, 0, 5, 0), 5);
+        assert_eq!(preload_failed_count(100, 20, 10, 0, 5, 50, 5, 0, 5, 2), 7);
+        // Verified manifest and native compute-library hits are both completed work.
+        assert_eq!(preload_failed_count(100, 20, 10, 0, 5, 50, 5, 5, 5, 0), 0);
+        assert_eq!(preload_failed_count(100, 20, 10, 5, 5, 50, 5, 0, 0, 0), 0);
     }
 
     #[test]
