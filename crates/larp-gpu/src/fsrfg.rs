@@ -364,6 +364,42 @@ pub(crate) fn wrap(
 /// AMD's swap chain records generation on its own thread.
 unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
     let Some(api) = ffx::api(ffx::Library::Amd) else { return ffx::ERROR };
+    if params.is_null() {
+        return ffx::ERROR;
+    }
+    // AMD's swap-chain callback receives ffxDispatchDescFrameGeneration.
+    // It supplies one output resource per generated frame. Ask for the
+    // selected multiplier, but never let the SDK read a null output slot.
+    let dispatch = unsafe { &mut *params.cast::<Generate>() };
+    let requested = crate::dlssfg::generated_each().clamp(1, 3);
+    let supplied = dispatch.outputs.iter()
+        .take_while(|output| !output.resource.is_null())
+        .count()
+        .min(3) as u32;
+    let actual = requested.min(supplied);
+    if actual == 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::error!(
+                requested,
+                supplied,
+                "FSR frame generation: the AMD swap-chain callback supplied no output textures"
+            );
+        }
+        return ffx::ERROR;
+    }
+    if actual != requested {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                requested,
+                supplied,
+                actual,
+                "FSR frame generation: the AMD swap-chain supplied fewer output textures than requested; using the safe lower multiplier"
+            );
+        }
+    }
+    dispatch.count = actual;
     let mut handle: ffx::Context = context;
     // SAFETY: the runtime supplies a live dispatch description and context.
     unsafe { (api.dispatch)(&mut handle, params) }
@@ -627,14 +663,20 @@ fn unfit_frame(
     depth: [u32; 2],
     vectors: [u32; 2],
     picture: [u32; 2],
-    output: [u32; 2],
+    outputs: &[[u32; 2]],
 ) -> Option<String> {
     let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
     let text = |dimensions: [u32; 2]| format!("{}x{}", dimensions[0], dimensions[1]);
-    if frame != size || picture != size || output != size {
+    if outputs.is_empty() || outputs.len() > 3 || outputs.iter().any(|&output| output != size) {
         return Some(format!(
-            "pictures of {} (ours {} and {}) given to a context made for {}",
-            text(frame), text(picture), text(output), text(size)
+            "{} generated output(s) (expected one to three matching {}); frame {}, picture {}",
+            outputs.len(), text(size), text(frame), text(picture)
+        ));
+    }
+    if frame != size || picture != size {
+        return Some(format!(
+            "frame {} and picture {} given to a context made for {}",
+            text(frame), text(picture), text(size)
         ));
     }
     if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
@@ -740,10 +782,10 @@ pub(crate) struct Frame<'a> {
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated one's
+    /// The title's picture, in the same state; and each generated output
     /// texture, in the state of unordered access. Each is left as it was.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -933,7 +975,7 @@ impl Context {
             dims(f.depth),
             dims(f.vectors),
             dims(f.picture),
-            dims(f.output),
+            &f.outputs.iter().map(dims).collect::<Vec<_>>(),
         ) {
             return Err(format!("the frame is not given to the context: {why}"));
         }
@@ -1009,15 +1051,20 @@ impl Context {
         if onto {
             return Ok(());
         }
+        if f.outputs.is_empty() || f.outputs.len() > 3 {
+            return Err(format!("the dispatch has {} output textures; expected one to three", f.outputs.len()));
+        }
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+        for (slot, output) in f.outputs.iter().enumerate() {
+            outputs[slot] = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+        }
         let hdr = hdr(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
-            count: 1,
+            count: f.outputs.len() as u32,
             reset: f.reset,
             // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
             // as they are in the runtime's linear colour.
@@ -1053,15 +1100,16 @@ mod frame_validation_tests {
     #[test]
     fn frames_must_fit_the_context_and_backing_textures() {
         let (size, render) = ([2560, 1440], [1712, 960]);
-        assert_eq!(unfit_frame(size, render, size, render, render, render, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, size, size), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, size), None);
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, [3840, 2160], size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, size, render).is_some());
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, size).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, size).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, size).is_some());
+        assert_eq!(unfit_frame(size, render, size, render, render, render, &[size]), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, &[size, size, size]), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, &[size, size]), None);
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, &[]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, &[size, render]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, &[size; 4]).is_some());
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], &[size]).is_some());
     }
 }
