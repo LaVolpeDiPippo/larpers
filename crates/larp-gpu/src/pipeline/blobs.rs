@@ -320,6 +320,10 @@ pub(crate) fn compute_library_available() -> bool {
     compute_library().is_some()
 }
 
+pub(crate) fn compute_library_loaded_count() -> u64 {
+    COMPUTE_LIBRARY_LOADED.load(Relaxed)
+}
+
 /// Load a compute PSO from the native library first. A miss falls back to the
 /// existing per-PSO cached-blob path, then stores the resulting PSO in the
 /// library for the next process.
