@@ -22,7 +22,7 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-const RUNTIME_ONLY: [&str; 43] = [
+const RUNTIME_ONLY: [&str; 53] = [
     "LARP_PRELOAD",
     "LARP_COPY_SLAB",
     "LARP_TEXEVENT_THREADS",
@@ -68,6 +68,20 @@ const RUNTIME_ONLY: [&str; 43] = [
     "LARP_ANTILAG2",
     "LARP_D3D12_DRED",
     "LARP_SDL_PATH",
+    // Worker scheduling, first-use retention and compiler-guard switches do
+    // not change translated shader code or the PSO description. In particular,
+    // the offline preloader and game may intentionally use different worker
+    // counts; that must not invalidate their shared PSO manifest.
+    "LARP_PIPELINE_WORKERS",
+    "LARP_IN_WORLD_PIPELINE_WORKERS",
+    "LARP_DEFER_CACHED_COMPUTE",
+    "LARP_COMPILER_GUARD",
+    "LARP_KEEP_DRAWN",
+    "LARP_LEAVE_OUT",
+    "LARP_AMD_LEAVE_OUT",
+    "LARP_AMD_GLASS_PREPASS",
+    "LARP_WARM_BAD",
+    "LARP_PIPELINE_LIBRARY",
 ];
 
 fn identity_environment_variable(key: &str) -> bool {
@@ -479,6 +493,16 @@ mod tests {
             "LARP_ANTILAG2",
             "LARP_D3D12_DRED",
             "LARP_SDL_PATH",
+            "LARP_PIPELINE_WORKERS",
+            "LARP_IN_WORLD_PIPELINE_WORKERS",
+            "LARP_DEFER_CACHED_COMPUTE",
+            "LARP_COMPILER_GUARD",
+            "LARP_KEEP_DRAWN",
+            "LARP_LEAVE_OUT",
+            "LARP_AMD_LEAVE_OUT",
+            "LARP_AMD_GLASS_PREPASS",
+            "LARP_WARM_BAD",
+            "LARP_PIPELINE_LIBRARY",
             "LARP_LOG_FILE",
             "LARP_PRELOAD_THREADS",
         ] {
