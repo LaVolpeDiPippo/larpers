@@ -9,51 +9,94 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PIPELINE_STATE_STREAM_DESC, ID3D12Device, ID3D12Device2,
     ID3D12PipelineState,
 };
+use std::time::{Duration, Instant};
+
 use windows::core::Result;
+
+const SLOW_PSO_CREATE: Duration = Duration::from_millis(250);
+
+fn report_slow_creation(name: &str, mode: &str, began: Instant) {
+    let elapsed = began.elapsed();
+    if elapsed >= SLOW_PSO_CREATE {
+        tracing::warn!(
+            pipeline = %name,
+            kind = mode,
+            driver_call_ms = elapsed.as_secs_f64() * 1e3,
+            "D3D12 pipeline-state creation exceeded the slow-call threshold"
+        );
+    }
+}
 
 pub(crate) unsafe fn compute(
     device: &ID3D12Device,
     desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    _name: &str,
-    _mode: &str,
+    name: &str,
+    mode: &str,
 ) -> Result<ID3D12PipelineState> {
+    let began = Instant::now();
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    if native::enabled() {
+    let result = if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-        return unsafe { native::compute(device, desc, _name, _mode) };
-    }
-    // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-    unsafe { device.CreateComputePipelineState(desc) }
+        unsafe { native::compute(device, desc, name, mode) }
+    } else {
+        // SAFETY: the caller keeps the descriptor and its shader bytes alive.
+        unsafe { device.CreateComputePipelineState(desc) }
+    };
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    let result = {
+        // SAFETY: the caller keeps the descriptor and its shader bytes alive.
+        unsafe { device.CreateComputePipelineState(desc) }
+    };
+    report_slow_creation(name, mode, began);
+    result
 }
 
 pub(crate) unsafe fn graphics(
     device: &ID3D12Device,
     desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    _name: &str,
-    _mode: &str,
+    name: &str,
+    mode: &str,
 ) -> Result<ID3D12PipelineState> {
+    let began = Instant::now();
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    if native::enabled() {
+    let result = if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-        return unsafe { native::graphics(device, desc, _name, _mode) };
-    }
-    // SAFETY: the caller keeps the descriptor and its shader bytes alive.
-    unsafe { device.CreateGraphicsPipelineState(desc) }
+        unsafe { native::graphics(device, desc, name, mode) }
+    } else {
+        // SAFETY: the caller keeps the descriptor and its shader bytes alive.
+        unsafe { device.CreateGraphicsPipelineState(desc) }
+    };
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    let result = {
+        // SAFETY: the caller keeps the descriptor and its shader bytes alive.
+        unsafe { device.CreateGraphicsPipelineState(desc) }
+    };
+    report_slow_creation(name, mode, began);
+    result
 }
 
 pub(crate) unsafe fn stream(
     device: &ID3D12Device2,
     desc: &D3D12_PIPELINE_STATE_STREAM_DESC,
-    _name: &str,
-    _mode: &str,
+    name: &str,
+    mode: &str,
 ) -> Result<ID3D12PipelineState> {
+    let began = Instant::now();
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    if native::enabled() {
+    let result = if native::enabled() {
         // SAFETY: the caller keeps the descriptor and its subobjects alive.
-        return unsafe { native::stream(device, desc, _name, _mode) };
-    }
-    // SAFETY: the caller keeps the descriptor and its subobjects alive.
-    unsafe { device.CreatePipelineState(desc) }
+        unsafe { native::stream(device, desc, name, mode) }
+    } else {
+        // SAFETY: the caller keeps the descriptor and its subobjects alive.
+        unsafe { device.CreatePipelineState(desc) }
+    };
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+    let result = {
+        // SAFETY: the caller keeps the descriptor and its subobjects alive.
+        unsafe { device.CreatePipelineState(desc) }
+    };
+    report_slow_creation(name, mode, began);
+    result
 }
 
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
