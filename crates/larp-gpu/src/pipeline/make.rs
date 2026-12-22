@@ -1703,6 +1703,11 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
         ms = flush_started.elapsed().as_millis() as u64,
         "offline preload: pipeline blob writer finished"
     );
+    // The compute-only D3D12 library is the fast-load cache consumed by the
+    // game process. Persist it before this bounded preload child exits.
+    super::blobs::flush_compute_library().map_err(|error| {
+        format!("Could not persist the native compute pipeline library: {error}")
+    })?;
 
     if without_shader > 0 {
         write_offline_progress("failed", total, compile_started);
