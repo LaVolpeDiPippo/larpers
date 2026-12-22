@@ -81,6 +81,8 @@ During this operation, the launcher shows a live counter (`processed / total`), 
 
 **Important first-use requirement:** LARP cannot invent every title pipeline in advance. Start the game normally at least once, let it reach the menu/world so LARP can observe the real pipeline creations, then close it normally so the catalog is saved. From the next start onward, run **Precarica offline shader + pipeline** before **Avvia LARP**. It warms only the variants recorded by earlier runs; a pipeline never seen before can still be compiled by the normal runtime later.
 
+On `mainv2`, the offline preloader checkpoints the warm manifest every 512 completed pipeline items. An interrupted preload can therefore resume from completed mappings instead of rebuilding the whole manifest. A manifest entry is still skipped only when its corresponding driver blob is present, so a checkpoint made just before a blob write finishes is safe. LARP also takes per-cache Windows mutexes: a game run and an offline preload using the same pipeline cache cannot overlap, and a second concurrent operation is rejected with a clear message.
+
 The offline preloader still uses RAM for shader containers, translations and simultaneous driver compiles, but it does not load the game's executable/assets/working set. The optional thread selector sets `LARP_PRELOAD_THREADS`; use **low** or **medium** to reduce compile concurrency and memory pressure, or **Automatico** to let LARP choose based on CPU and system RAM.
 
 ## Runtime logs and diagnostic ZIP
@@ -88,6 +90,8 @@ The offline preloader still uses RAM for shader containers, translations and sim
 When you start the game or the offline preloader from the launcher, it captures both process streams automatically. Choose the **Logs** mode in the launcher:
 
 For a short AMD gameplay capture, start **`Start-Larp-GPU-Profile.bat`** instead of `Start-Larp.bat`. It sets `LARP_CARD_TIMES=1` (GPU timestamps around draws, dispatches and queue gaps), keeps DRED on for device-removal breadcrumbs/page faults, and keeps the once-per-minute session watch enabled. The desktop launcher deliberately passes these diagnostic overrides through to `larp.exe`. Reproduce the hitch in a normal gameplay session, close the game cleanly, then use **Crea ZIP log**. Return to `Start-Larp.bat` for ordinary play: GPU timestamp profiling adds measurement work. This wrapper does **not** enable the D3D12 debug layer, GPU-based validation, or synchronous `LARP_GPU_TIMING` mode.
+
+The runtime also emits a warning for any individual D3D12 pipeline-state creation or restoration that takes at least 250 ms. The line includes the stable pipeline key, pipeline kind, whether a cached driver blob was used, cache-lookup time and time spent in the driver call. These warnings help separate slow driver restoration from cache I/O or a missing/refused blob; they are diagnostic evidence, not an automatic workaround.
 
 - **Disattivati** sets `LARP_LOG_MODE=off` and disables runtime tracing. Crash reports and captured process output remain available.
 - **Normali** sets `LARP_LOG_MODE=normal` and writes runtime output to `logs\log-<timestamp>.log`.
