@@ -227,6 +227,9 @@ struct ComputeLibrary {
     library: ID3D12PipelineLibrary,
     path: PathBuf,
     dirty: AtomicBool,
+    /// Keep StorePipeline and Serialize mutually exclusive. Loads remain
+    /// concurrent; the D3D12 library/runtime owns their synchronization.
+    store_flush: Mutex<()>,
 }
 
 // SAFETY: D3D12 pipeline libraries are documented as thread-safe. The one
@@ -310,7 +313,12 @@ fn compute_library() -> Option<&'static ComputeLibrary> {
             existing_bytes = bytes.len(),
             "compute pipeline library: opened"
         );
-        Some(ComputeLibrary { library, path, dirty: AtomicBool::new(false) })
+        Some(ComputeLibrary {
+            library,
+            path,
+            dirty: AtomicBool::new(false),
+            store_flush: Mutex::new(()),
+        })
     }).as_ref()
 }
 
@@ -377,6 +385,8 @@ pub(crate) fn compute_pipeline(
     let pso = pipeline(name, "compute", create)?;
     if let Some(library) = compute_library() {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // Do not serialize concurrently with a new library entry being stored.
+        let _store_flush = library.store_flush.lock().unwrap_or_else(|e| e.into_inner());
         let began = Instant::now();
         let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
         COMPUTE_LIBRARY_STORE_US.fetch_add(
@@ -405,6 +415,7 @@ pub(crate) fn compute_pipeline(
 /// save. The per-PSO blobs remain a durable fallback if serialization fails.
 pub(crate) fn flush_compute_library() -> std::io::Result<()> {
     let Some(library) = compute_library() else { return Ok(()) };
+    let _store_flush = library.store_flush.lock().unwrap_or_else(|e| e.into_inner());
     if !library.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
         let loaded = COMPUTE_LIBRARY_LOADED.load(Relaxed);
         let missed = COMPUTE_LIBRARY_MISSED.load(Relaxed);
