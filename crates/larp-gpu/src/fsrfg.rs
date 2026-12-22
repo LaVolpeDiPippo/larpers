@@ -436,7 +436,17 @@ fn clear_interfaces() {
     INTERFACES.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// FidelityFX present-callback description (192 bytes on x64).
+/// Optional FFX callback extension that describes the UI alpha convention.
+const CALLBACK_PRESENT_PREMUL_ALPHA: u64 = 0x0002_000D;
+
+#[repr(C)]
+struct PresentPremulAlpha {
+    header: Header,
+    use_premul_alpha: bool,
+}
+
+/// FidelityFX present-callback description (192 bytes on x64). The alpha
+/// convention is a versioned pNext extension, not an inline field.
 #[repr(C)]
 struct PresentParams {
     header: Header,
@@ -446,13 +456,31 @@ struct PresentParams {
     current_ui: Resource,
     output: Resource,
     generated: bool,
-    use_premul_alpha: bool,
     frame: u64,
+}
+
+fn callback_premultiplied_alpha(header: &Header) -> Option<bool> {
+    let mut next = header.next;
+    // The FFX runtime owns this versioned extension chain. Bound traversal
+    // defensively in case a malformed chain is returned by a provider.
+    for _ in 0..8 {
+        if next.is_null() {
+            break;
+        }
+        let extension = unsafe { &*next };
+        if extension.kind == CALLBACK_PRESENT_PREMUL_ALPHA {
+            return Some(unsafe { &*next.cast::<PresentPremulAlpha>() }.use_premul_alpha);
+        }
+        next = extension.next;
+    }
+    None
 }
 
 const _: () = {
     assert!(std::mem::size_of::<PresentParams>() == 192);
+    assert!(std::mem::offset_of!(PresentParams, generated) == 176);
     assert!(std::mem::offset_of!(PresentParams, frame) == 184);
+    assert!(std::mem::size_of::<PresentPremulAlpha>() == 24);
 };
 
 fn d3d12_state(state: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES {
@@ -549,10 +577,10 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         )
     }) else { return ffx::ERROR };
     let (current_state, output_state) = (d3d12_state(p.current.state), d3d12_state(p.output.state));
-    // The AMD callback ABI includes a separate alpha-mode flag for an
-    // optional SDK-registered currentUI resource. The title display planes
-    // below already use the game's premultiplied composition convention.
-    let _sdk_ui_uses_premultiplied_alpha = p.use_premul_alpha;
+    // FFX exposes this as a pNext extension. Our title sends its display
+    // planes through this same composition callback; keep the game's
+    // documented premultiplied convention when the provider omits it.
+    let premultiplied_alpha = callback_premultiplied_alpha(&p.header).unwrap_or(true);
     // The callback may run after newer title frames have already been
     // recorded. Match the UI snapshot to AMD's frame ID; falling back to
     // the most recently written UI would freeze menu transitions or pair a
@@ -615,8 +643,47 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         // SAFETY: a private slot and the callback's live output texture.
         unsafe { host.device.CreateRenderTargetView(output, None, target) };
         let _keep_heap_alive = &views.heap;
-        for (plane, viewed) in &interface.planes {
-            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true);
+        let mut composed = 0u32;
+        for (index, (plane, viewed)) in interface.planes.iter().enumerate() {
+            if crate::planes::record_to_with_alpha(
+                host,
+                list,
+                target,
+                interface.size,
+                interface.format,
+                plane,
+                *viewed,
+                true,
+                premultiplied_alpha,
+            ) {
+                composed += 1;
+            } else {
+                static FAILED: AtomicU64 = AtomicU64::new(0);
+                let n = FAILED.fetch_add(1, Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::warn!(
+                        frame = p.frame,
+                        index,
+                        plane_format = viewed.0,
+                        output_format = p.output.description.format,
+                        premultiplied_alpha,
+                        "FSR frame generation: a display plane was not composited into the AMD output"
+                    );
+                }
+            }
+        }
+        static COMPOSED: AtomicU64 = AtomicU64::new(0);
+        let total = COMPOSED.fetch_add(u64::from(composed), Relaxed) + u64::from(composed);
+        if total == u64::from(composed) {
+            tracing::info!(
+                frame = p.frame,
+                ui_planes = interface.planes.len(),
+                composed,
+                premultiplied_alpha,
+                current_ui_resource = !p.current_ui.resource.is_null(),
+                output_size = format_args!("{}x{}", output_size[0], output_size[1]),
+                "FSR frame generation: first successful UI-plane composition"
+            );
         }
     }
     to(output, last, output_state);
