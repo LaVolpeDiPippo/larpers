@@ -127,7 +127,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, bool, bool, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -224,24 +224,46 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+    /// (`blend`) or not. A blended pipeline also keys whether source RGB is
+    /// already premultiplied by alpha.
+    fn pipeline(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        premultiplied_alpha: bool,
+    ) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| {
+            (m.0, m.1, m.2) == (format.0, blend, blend && premultiplied_alpha)
+        }) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, blend) {
+        let premultiplied_alpha = blend && premultiplied_alpha;
+        let pipeline = match self.make(device, format, blend, premultiplied_alpha) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
+                tracing::warn!(
+                    error = %e,
+                    format = format.0,
+                    blend,
+                    premultiplied_alpha,
+                    "present planes: no pipeline to draw one, it is not shown"
+                );
                 None
             }
         };
-        made.push((format.0, blend, pipeline.clone()));
+        made.push((format.0, blend, premultiplied_alpha, pipeline.clone()));
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        premultiplied_alpha: bool,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
@@ -249,7 +271,7 @@ impl Pass {
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
             BlendEnable: blend.into(),
-            SrcBlend: D3D12_BLEND_ONE,
+            SrcBlend: if premultiplied_alpha { D3D12_BLEND_ONE } else { D3D12_BLEND_SRC_ALPHA },
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
             SrcBlendAlpha: D3D12_BLEND_ONE,
@@ -363,8 +385,25 @@ pub(crate) fn record_to(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
+    record_to_with_alpha(host, list, target, size, format, plane, viewed, blend, true)
+}
+
+/// Draw a plane with an explicit source-alpha convention. A premultiplied
+/// source uses ONE; a straight-alpha source uses SRC_ALPHA for RGB.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_to_with_alpha(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    premultiplied_alpha: bool,
+) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, format, blend, premultiplied_alpha) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
