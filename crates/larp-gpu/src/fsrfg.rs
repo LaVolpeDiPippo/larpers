@@ -37,7 +37,7 @@
 //! so the same description is passed with the first's type, and the camera's
 //! axes after them are not read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -514,9 +514,46 @@ struct CallbackViews {
     start: usize,
     step: usize,
     next: AtomicUsize,
+    /// RTV descriptors are immutable per swap-chain resource. Reusing the
+    /// same slot for a different back buffer while an AMD callback list is
+    /// in flight can redirect an older list to the newer output.
+    targets: std::sync::Mutex<HashMap<usize, usize>>,
 }
 
 const CALLBACK_VIEW_RING: usize = 256;
+
+impl CallbackViews {
+    fn target(
+        &self,
+        host: &crate::host::Host,
+        output: &ID3D12Resource,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let key = output.as_raw() as usize;
+        let mut targets = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = if let Some(&slot) = targets.get(&key) {
+            slot
+        } else {
+            let slot = self.next.fetch_add(1, Relaxed);
+            if slot >= CALLBACK_VIEW_RING {
+                tracing::warn!(
+                    unique_outputs = targets.len(),
+                    capacity = CALLBACK_VIEW_RING,
+                    "FSR frame generation: callback RTV cache is full; this output will be copied without the UI"
+                );
+                return None;
+            }
+            let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + slot * self.step };
+            // SAFETY: this descriptor slot is assigned once to this live
+            // output resource and is not rewritten while command lists can
+            // still refer to it.
+            unsafe { host.device.CreateRenderTargetView(output, None, target) };
+            targets.insert(key, slot);
+            slot
+        };
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + slot * self.step })
+    }
+}
 
 fn callback_views(host: &crate::host::Host) -> Option<&'static CallbackViews> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -533,7 +570,13 @@ fn callback_views(host: &crate::host::Host) -> Option<&'static CallbackViews> {
         // SAFETY: getters on the live heap/device.
         let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
-        Some(CallbackViews { heap, start, step, next: AtomicUsize::new(0) })
+        Some(CallbackViews {
+            heap,
+            start,
+            step,
+            next: AtomicUsize::new(0),
+            targets: std::sync::Mutex::new(HashMap::new()),
+        })
     }).as_ref()
 }
 
@@ -650,10 +693,11 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
     if let (Some(interface), Some(views)) = (interface, callback_views(host)) {
         to(output, last, D3D12_RESOURCE_STATE_RENDER_TARGET);
         last = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        let slot = views.next.fetch_add(1, Relaxed) % CALLBACK_VIEW_RING;
-        let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
-        // SAFETY: a private slot and the callback's live output texture.
-        unsafe { host.device.CreateRenderTargetView(output, None, target) };
+        let Some(target) = views.target(host, output) else {
+            to(output, last, output_state);
+            to(current, D3D12_RESOURCE_STATE_COPY_SOURCE, current_state);
+            return OK;
+        };
         let _keep_heap_alive = &views.heap;
         let mut composed = 0u32;
         for (index, (plane, viewed)) in interface.planes.iter().enumerate() {
