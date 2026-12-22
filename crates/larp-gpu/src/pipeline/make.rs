@@ -1649,8 +1649,31 @@ pub(crate) fn preload_recorded() -> Result<(), String> {
     let total = scheduled;
     let compile_started = Instant::now();
     let mut last_report = Instant::now();
+    let mut next_manifest_checkpoint = PRELOAD_MANIFEST_CHECKPOINT;
     write_offline_progress("compiling", total, compile_started);
     while WAITING.load(Ordering::Relaxed) > 0 {
+        let processed = FINISHED.load(Ordering::Relaxed);
+        if processed >= next_manifest_checkpoint {
+            // Checkpoint the key->blob map while the preload is still running.
+            // A checkpoint can precede a writer flush; the next process still
+            // checks that each referenced blob is actually on disk before
+            // skipping it, so an unfinished blob is never treated as warmed.
+            if let Some(result) = super::manifest::flush() {
+                match result {
+                    Ok(entries) => tracing::info!(
+                        entries,
+                        processed,
+                        "pipeline warm manifest: resumable checkpoint saved"
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        processed,
+                        "pipeline warm manifest: checkpoint failed; completed work may need to be repeated"
+                    ),
+                }
+            }
+            next_manifest_checkpoint = processed.saturating_add(PRELOAD_MANIFEST_CHECKPOINT);
+        }
         if last_report.elapsed() >= Duration::from_secs(1) {
             write_offline_progress("compiling", total, compile_started);
             last_report = Instant::now();
@@ -3296,6 +3319,8 @@ fn preload_done(made: u64) {
     std::process::exit(0);
 }
 
+/// Persist partial manifest progress so an interrupted long preload can resume.
+const PRELOAD_MANIFEST_CHECKPOINT: u64 = 512;
 const PRELOAD_FLUSH_S: u64 = 120;
 
 /// Whether a preload run leaves: the blob writer has none queued (and had
