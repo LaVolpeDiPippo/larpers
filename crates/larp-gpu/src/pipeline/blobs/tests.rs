@@ -315,3 +315,20 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn compute_library_policy_defaults_to_native_amd_and_respects_overrides() {
+    assert!(compute_library_policy(true, false, None));
+    assert!(!compute_library_policy(false, false, None));
+    assert!(!compute_library_policy(true, true, None));
+
+    assert!(!compute_library_policy(true, false, Some("0")));
+    assert!(!compute_library_policy(true, false, Some(" OFF ")));
+    assert!(!compute_library_policy(true, false, Some("false")));
+    assert!(compute_library_policy(false, false, Some("1")));
+    assert!(compute_library_policy(false, false, Some(" ON ")));
+    assert!(compute_library_policy(false, false, Some("yes")));
+
+    // Wine/vkd3d-proton keeps its existing cache path regardless of override.
+    assert!(!compute_library_policy(true, true, Some("1")));
+}
