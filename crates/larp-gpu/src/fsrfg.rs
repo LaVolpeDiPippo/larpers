@@ -42,7 +42,9 @@ use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
