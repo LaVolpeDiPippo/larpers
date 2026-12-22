@@ -747,7 +747,7 @@ fn pipeline_in<T>(
                             pipeline = %name,
                             kind = KINDS[kind],
                             cache = "driver_blob",
-                            lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
+                            cache_cache_lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
                             driver_create_ms = driver_elapsed.as_secs_f64() * 1e3,
                             blob_kb = blob.len() as f64 / 1024.0,
                             "pipeline PSO restoration exceeded the slow-call threshold"
@@ -803,7 +803,7 @@ fn pipeline_in<T>(
             pipeline = %name,
             kind = KINDS[kind],
             cache = %found,
-            lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
+            cache_cache_lookup_ms = lookup_elapsed.as_secs_f64() * 1e3,
             driver_create_ms = driver_elapsed.as_secs_f64() * 1e3,
             "pipeline PSO creation exceeded the slow-call threshold"
         );
