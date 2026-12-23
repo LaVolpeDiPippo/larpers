@@ -12,12 +12,13 @@ permissions:
   contents: write
 
 concurrency:
-  group: port-vodka-091-mainv2-fast
+  group: port-vodka-091-mainv2-serial-test
   cancel-in-progress: false
 
 jobs:
   import-and-test:
     name: Import 0.9.1 UI, adapt LARP and test
+    timeout-minutes: 35
     runs-on: windows-latest
     steps:
       - name: Checkout mainv2
@@ -88,7 +89,7 @@ jobs:
 
       - name: Run Tauri backend tests
         working-directory: launcher
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast -- --test-threads=1 --nocapture
 
       - name: Verify the imported identity and legacy entry points
         shell: pwsh
