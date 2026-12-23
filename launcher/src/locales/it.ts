@@ -921,7 +921,7 @@ export default {
   "Shader cache path changed. Existing cached shaders remain in \"{0}\" and were not moved.": "Percorso della cache shader modificato. Gli shader già presenti sono rimasti in \"{0}\" e non sono stati spostati.",
   "Pipeline cache path changed. Existing cached pipelines remain in \"{0}\" and were not moved.": "Percorso della cache pipeline modificato. Le pipeline già presenti sono rimaste in \"{0}\" e non sono state spostate.",
   "FSR 3×/4× requires a supported AMD Radeon GPU.": "FSR 3×/4× richiede una GPU AMD Radeon compatibile.",
-  "Enable AMD Proprietary FSR Swap Chain in Settings → Upscaling to use FSR 3×/4×.": "Attiva Swapchain FSR proprietaria AMD in Impostazioni → Upscaling per usare FSR 3×/4×."
+  "Enable AMD Proprietary FSR Swap Chain in Settings → Upscaling to use FSR 3×/4×.": "Attiva Swapchain FSR proprietaria AMD in Impostazioni → Upscaling per usare FSR 3×/4×.",
   "AMD FSR Frame Generation adds one generated frame (2×). On supported Radeon GPUs, enable AMD's proprietary swap chain for 3×/4×.": "AMD FSR Frame Generation aggiunge un fotogramma generato (2×). Sulle Radeon compatibili, attiva la swapchain proprietaria AMD per usare 3×/4×.",
-  "AMD FSR 4.x can generate up to three extra frames (4×) on supported Radeon GPUs when the proprietary swap chain is enabled.": "AMD FSR 4.x può generare fino a tre fotogrammi aggiuntivi (4×) sulle Radeon compatibili quando è attiva la swapchain proprietaria.",
+  "AMD FSR 4.x can generate up to three extra frames (4×) on supported Radeon GPUs when the proprietary swap chain is enabled.": "AMD FSR 4.x può generare fino a tre fotogrammi aggiuntivi (4×) sulle Radeon compatibili quando è attiva la swapchain proprietaria."
 } satisfies Record<string, string>
