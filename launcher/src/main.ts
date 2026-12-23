@@ -1232,6 +1232,17 @@ function renderQuickGraphicsInner(): string {
         t('Highest frame rate the game runs at.'),
         renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate),
       )}
+      ${row(
+        t('DirectStorage Ordering'),
+        t('Selects the DirectStorage read scheduler. FIFO preserves order for real-time streaming reads while allowing bounded turns for synchronous reads already being polled.'),
+        `<div class="select-wrap">
+          <select id="quick-dstorage-ordering" class="select-native" data-option="dstorageOrdering">
+            <option value="weighted"${config.launch.dstorageOrdering !== 'fifo' ? ' selected' : ''}>${tx('Weighted fair (current)')}</option>
+            <option value="fifo"${config.launch.dstorageOrdering === 'fifo' ? ' selected' : ''}>${tx('FIFO (Vodka)')}</option>
+          </select>
+          <span class="select-chevron">${icons.chevron}</span>
+        </div>`,
+      )}
     </div>
     ${renderXessBannerOnPlay()}
     ${renderMfgBannerOnPlay()}`

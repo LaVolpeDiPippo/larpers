@@ -61,6 +61,14 @@ FSR Frame Generation 4.0.2 uses AMD's required `Configure` → `PrepareV2` → `
 
 On AMD GPUs, LARP's default frame-generation choice falls back to FSR when DLSS is unavailable. The exact provider remains dependent on the installed AMD DLLs, GPU, OS and driver; finding the DLL files alone does not prove that the GPU has selected 4.1.2 / 4.0.2.
 
+## DirectStorage scheduling
+
+Both launcher frontends expose **Ordinamento DirectStorage** with two choices:
+- **Weighted** keeps the existing weighted-fair scheduler (default).
+- **FIFO (Vodka)** enables FIFO ordering for the DirectStorage real-time streaming class, with bounded staging bypass and bounded synchronous-read overrides.
+
+The setting is saved with the launcher configuration and passed as `LARP_DSTORAGE_ORDERING` on the next game launch. It does not reduce read sizes, transferred bytes, or the amount of streamed game data. It changes request scheduling only.
+
 ## Actions
 
 **Avvia LARP** runs:

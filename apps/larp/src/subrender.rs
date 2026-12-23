@@ -748,10 +748,22 @@ fn default_recording_threads(most: usize, logical: usize) -> usize {
     most.min((logical / 2).max(BUILT))
 }
 
+/// On CPUs up to twelve logical processors, do not allow an explicit launcher
+/// value to oversubscribe the physical-core recording budget. Larger CPUs keep
+/// the build's full supported maximum.
+fn recording_thread_limit(most: usize, logical: usize) -> usize {
+    if logical <= 12 {
+        most.min((logical / 2).max(BUILT))
+    } else {
+        most
+    }
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else the CPU-aware default.
+/// LARP_SUBRENDER_WORKERS asks for, else the CPU-aware default.
 fn asked(most: usize) -> Option<usize> {
     let logical = std::thread::available_parallelism().map_or(most * 2, |n| n.get());
+    let most = recording_thread_limit(most, logical);
     let default = default_recording_threads(most, logical);
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         tracing::info!(logical, threads = default, "recording threads: physical-core-aware default");
@@ -760,13 +772,16 @@ fn asked(most: usize) -> Option<usize> {
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
         Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+        Ok(n) if n > most && most > BUILT => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={n} capped at {most} for {logical} logical processors");
+            Some(most)
+        }
         _ => {
             tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
             None
         }
     }
 }
-
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -930,7 +945,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
 #[cfg(test)]
 mod recording_thread_tests {
-    use super::{default_recording_threads, BUILT};
+    use super::{default_recording_threads, recording_thread_limit, BUILT};
 
     #[test]
     fn default_recording_pool_tracks_physical_core_budget() {
@@ -939,5 +954,13 @@ mod recording_thread_tests {
         assert_eq!(default_recording_threads(8, 8), BUILT);
         assert_eq!(default_recording_threads(8, 6), BUILT);
         assert_eq!(default_recording_threads(6, 12), 6);
+    }
+
+    #[test]
+    fn manual_recording_pool_cannot_oversubscribe_small_cpus() {
+        assert_eq!(recording_thread_limit(8, 12), 6);
+        assert_eq!(recording_thread_limit(8, 8), BUILT);
+        assert_eq!(recording_thread_limit(8, 16), 8);
+        assert_eq!(recording_thread_limit(6, 12), 6);
     }
 }

@@ -13,6 +13,7 @@ $script:LogDirectory = ''
 $script:RuntimeLog = ''
 $script:ConsoleLog = ''
 $script:LogModeValues = @('off','normal','ultimate')
+$script:DStorageOrderingValues = @('weighted','fifo')
 $gameExeName = 'game_scarlett_master.exe'
 
 function Test-GameFolder([string]$Path) {
@@ -177,8 +178,8 @@ $defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(940,890)
-$form.MinimumSize = New-Object System.Drawing.Size(880,830)
+$form.Size = New-Object System.Drawing.Size(940,920)
+$form.MinimumSize = New-Object System.Drawing.Size(880,860)
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
@@ -313,6 +314,20 @@ $descriptorStripes.Size=New-Object System.Drawing.Size(340,26)
 $form.Controls.Add($descriptorStripes)
 $descriptorStripesTip = New-Object System.Windows.Forms.ToolTip
 $descriptorStripesTip.SetToolTip($descriptorStripes, 'Sceglie quante stripe di lock proteggono gli slot dei descrittori. Il runtime legge la scelta quando crea gli heap; la modifica richiede un nuovo avvio di LARP.')
+$dstorageOrderingLabel = New-Object System.Windows.Forms.Label
+$dstorageOrderingLabel.Text = 'Ordinamento DS'
+$dstorageOrderingLabel.Location = New-Object System.Drawing.Point(445,687)
+$dstorageOrderingLabel.Size = New-Object System.Drawing.Size(108,22)
+$form.Controls.Add($dstorageOrderingLabel)
+$dstorageOrdering = New-Object System.Windows.Forms.ComboBox
+$dstorageOrdering.DropDownStyle = 'DropDownList'
+[void]$dstorageOrdering.Items.AddRange(@('Weighted (attuale)','FIFO (Vodka)'))
+$dstorageOrdering.SelectedIndex = 0
+$dstorageOrdering.Location = New-Object System.Drawing.Point(560,682)
+$dstorageOrdering.Size = New-Object System.Drawing.Size(340,26)
+$form.Controls.Add($dstorageOrdering)
+$dstorageOrderingTip = New-Object System.Windows.Forms.ToolTip
+$dstorageOrderingTip.SetToolTip($dstorageOrdering, 'Weighted mantiene lo scheduler equo attuale. FIFO (Vodka) ordina in FIFO le richieste DirectStorage real-time; la scelta si applica al prossimo avvio del gioco.')
 $logsGroup = New-Object System.Windows.Forms.GroupBox
 $logsGroup.Text = 'Logs'
 $logsGroup.Location = New-Object System.Drawing.Point(642,457)
@@ -332,7 +347,7 @@ $logsTip = New-Object System.Windows.Forms.ToolTip
 $logsTip.SetToolTip($logMode, 'Disattivati: tracing spento, restano i rapporti di crash. Normali: eventi standard in log-*.log. Ultimate: tutti gli eventi TRACE in ulog-*.log; aumenta il carico CPU e la dimensione dei file.')
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
-$hint.Location=New-Object System.Drawing.Point(22,680); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$hint.Location=New-Object System.Drawing.Point(22,712); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
 $preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
@@ -340,15 +355,15 @@ $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
 $launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
 $launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
 $progressLabel = New-Object System.Windows.Forms.Label; $progressLabel.Text='Preload: nessuna attivita'
-$progressLabel.Location=New-Object System.Drawing.Point(22,706); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
+$progressLabel.Location=New-Object System.Drawing.Point(22,736); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
 $progressLabel.ForeColor=[System.Drawing.Color]::FromArgb(210,218,232); $form.Controls.Add($progressLabel)
 $progress = New-Object System.Windows.Forms.ProgressBar; $progress.Minimum=0; $progress.Maximum=1000; $progress.Value=0; $progress.Style='Continuous'
-$progress.Location=New-Object System.Drawing.Point(22,729); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
+$progress.Location=New-Object System.Drawing.Point(22,759); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
 $status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
-$status.Location=New-Object System.Drawing.Point(22,753); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
+$status.Location=New-Object System.Drawing.Point(22,783); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
 $status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
 $log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
-$log.Location=New-Object System.Drawing.Point(22,779); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.Location=New-Object System.Drawing.Point(22,809); $log.Size=New-Object System.Drawing.Size(880,65); $log.Anchor='Bottom,Left,Right'
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
@@ -370,6 +385,7 @@ function Read-OptionsValue([string]$Name) {
 
 function Read-Settings {
     $selectedLogMode = $script:LogModeValues[[Math]::Max(0,[Math]::Min(2,$logMode.SelectedIndex))]
+    $selectedDStorageOrdering = $script:DStorageOrderingValues[[Math]::Max(0,[Math]::Min(1,$dstorageOrdering.SelectedIndex))]
     return @{ LarpExecutable=$script:Boxes.LarpExecutable.Text.Trim(); GameDirectory=$script:Boxes.GameDirectory.Text.Trim();
         CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
@@ -378,7 +394,7 @@ function Read-Settings {
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem; LogMode=$selectedLogMode;
         FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
-        DescriptorStripes=[int]$descriptorStripes.SelectedIndex }
+        DescriptorStripes=[int]$descriptorStripes.SelectedIndex; DirectStorageOrdering=$selectedDStorageOrdering }
 }
 function Save-Settings {
     if (-not (Test-Path -LiteralPath $script:ConfigDir -PathType Container)) { New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null }
@@ -562,6 +578,15 @@ function Start-Larp([bool]$Preload) {
         $env:LARP_CACHE_DIR=$settings.CacheDirectory
         $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        if (-not $Preload) {
+            $ordering = [string]$settings.DirectStorageOrdering
+            if ($script:DStorageOrderingValues -notcontains $ordering) { $ordering = 'weighted' }
+            $env:LARP_DSTORAGE_ORDERING = $ordering
+            $orderingLabel = if ($ordering -eq 'fifo') { 'FIFO (Vodka)' } else { 'Weighted (attuale)' }
+            $log.AppendText(("Ordinamento DirectStorage: {0}; applicato al prossimo avvio del gioco." -f $orderingLabel) + [Environment]::NewLine)
+        } else {
+            Remove-Item Env:\LARP_DSTORAGE_ORDERING -ErrorAction SilentlyContinue
+        }
         if (-not $Preload) {
             $chosenResolution = [string]$settings.OutputResolution
             if ([string]::IsNullOrWhiteSpace($chosenResolution) -or $chosenResolution -eq 'Auto (monitor principale)') {
@@ -866,6 +891,10 @@ if ($null -ne $config) {
         if ($mode -lt 0 -or $mode -gt 2) { $mode = 0 }
         $descriptorStripes.SelectedIndex = $mode
     }
+    if ($config.PSObject.Properties['DirectStorageOrdering']) {
+        $savedOrdering = ([string]$config.DirectStorageOrdering).Trim().ToLowerInvariant()
+        $dstorageOrdering.SelectedIndex = if ($savedOrdering -eq 'fifo') { 1 } else { 0 }
+    }
     if ($config.PSObject.Properties['LogMode']) {
         $savedLogMode = [string]$config.LogMode
         if ($savedLogMode -eq 'all') { $savedLogMode = 'ultimate' }
@@ -877,6 +906,15 @@ $logMode.Add_SelectedIndexChanged({
     try {
         Save-Settings
         $status.Text = 'Modalità log salvata: sarà applicata al prossimo avvio.'
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null
+    }
+})
+$dstorageOrdering.Add_SelectedIndexChanged({
+    try {
+        Save-Settings
+        $mode = if ($dstorageOrdering.SelectedIndex -eq 1) { 'FIFO (Vodka)' } else { 'Weighted (attuale)' }
+        $status.Text = "Ordinamento DirectStorage salvato: $mode. Sarà applicato al prossimo avvio."
     } catch {
         [System.Windows.Forms.MessageBox]::Show($_.Exception.Message,'LARP Launcher','OK','Warning') | Out-Null
     }
