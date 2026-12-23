@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: port-vodka-091-mainv2
+  group: port-vodka-091-mainv2-fast
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +43,7 @@ jobs:
           $downloaded = $false
           foreach ($url in $urls) {
             Write-Host "Trying pinned source archive: $url"
-            & curl.exe -fL --retry 2 --connect-timeout 20 --max-time 240 -o $archive $url
+            & curl.exe -fL --connect-timeout 8 --max-time 70 -o $archive $url
             if ($LASTEXITCODE -eq 0 -and (Test-Path $archive) -and (Get-Item $archive).Length -gt 10000000) {
               $downloaded = $true
               break
