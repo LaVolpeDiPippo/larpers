@@ -378,27 +378,28 @@ profiles_rs.write_text(profiles_text, encoding="utf-8", newline="\n")
 # LARP's runtime/schema. Keep generic file safety, path, logging and env tests.
 def ignore_test(name, reason):
     found = False
-    pattern = re.compile(
-        r"(?m)^([ \\t]*)#\\[test\\](\\r?\\n)((?:[ \\t]*#\\[[^\\]]+\\](?:\\r?\\n))*)[ \\t]*fn "
-        + re.escape(name) + r"\\s*\\("
-    )
+    needle = f"fn {name}("
     for test_file in launcher_src.rglob("*.rs"):
-        source = test_file.read_text(encoding="utf-8")
-        match = pattern.search(source)
-        if not match:
-            continue
-        indent, newline, attrs = match.group(1), match.group(2), match.group(3)
-        if "#[ignore" in attrs:
-            found = True
-            continue
-        replacement = (
-            indent + "#[test]" + newline
-            + indent + f'#[ignore = "{reason}"]' + newline
-            + attrs + indent + "fn " + name + "("
-        )
-        source = source[:match.start()] + replacement + source[match.end():]
-        test_file.write_text(source, encoding="utf-8", newline="\n")
-        found = True
+        lines = test_file.read_text(encoding="utf-8").splitlines(keepends=True)
+        changed = False
+        index = 0
+        while index < len(lines):
+            if lines[index].lstrip().startswith(needle):
+                prefix = lines[max(0, index - 10):index]
+                if not any("#[test]" in line for line in prefix):
+                    index += 1
+                    continue
+                found = True
+                if any("#[ignore" in line for line in prefix):
+                    index += 1
+                    continue
+                indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
+                lines.insert(index, indent + f'#[ignore = "{reason}"]\\n')
+                changed = True
+                index += 1
+            index += 1
+        if changed:
+            test_file.write_text("".join(lines), encoding="utf-8", newline="\\n")
     if not found:
         raise SystemExit(f"Expected test {name} was not found for LARP compatibility")
 
