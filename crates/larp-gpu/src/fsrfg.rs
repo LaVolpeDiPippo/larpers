@@ -1292,16 +1292,16 @@ mod frame_validation_tests {
     #[test]
     fn frames_must_fit_the_context_and_backing_textures() {
         let (size, render) = ([2560, 1440], [1712, 960]);
-        assert_eq!(unfit_frame(size, render, size, render, render, render, &[size]), None);
-        assert_eq!(unfit_frame(size, render, size, render, size, size, &[size, size, size]), None);
-        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, &[size, size]), None);
-        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, &[size]).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, &[]).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, &[size, render]).is_some());
-        assert!(unfit_frame(size, render, size, render, render, render, &[size; 4]).is_some());
-        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, &[size]).is_some());
-        assert!(unfit_frame(size, render, size, [0, 960], render, render, &[size]).is_some());
-        assert!(unfit_frame(size, render, size, render, [1280, 720], render, &[size]).is_some());
-        assert!(unfit_frame(size, render, size, render, render, [1712, 720], &[size]).is_some());
+        assert_eq!(unfit_frame(size, render, size, render, render, render, size, &[size]), None);
+        assert_eq!(unfit_frame(size, render, size, render, size, size, size, &[size, size, size]), None);
+        assert_eq!(unfit_frame(size, render, size, [1280, 720], render, render, size, &[size, size]), None);
+        assert!(unfit_frame(size, render, [3840, 2160], render, render, render, size, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, &[]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, &[size, render]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, render, size, &[size; 4]).is_some());
+        assert!(unfit_frame(size, render, size, [1968, 1104], size, size, size, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, [0, 960], render, render, size, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, [1280, 720], render, size, &[size]).is_some());
+        assert!(unfit_frame(size, render, size, render, render, [1712, 720], size, &[size]).is_some());
     }
 }
