@@ -964,16 +964,17 @@ impl Lanes {
 
         let mut id = ordinary;
         let mut arrival_floor = None;
-        if can_bypass && ordinary == winner && self.lanes[&ordinary].class == 3 {
-            if self.barrier_overrides < MAX_BARRIER_OVERRIDES
+        if ordinary == winner && self.lanes[&ordinary].class == 3 {
+            if can_bypass
+                && self.barrier_overrides < MAX_BARRIER_OVERRIDES
                 && let Some(candidate) = self.polled_realtime(ordinary, fits)
             {
                 id = candidate;
                 arrival_floor = Some(self.lanes[&ordinary].clock);
                 self.barrier_overrides += 1;
             } else {
-                // A real-time FIFO winner has received its turn; reset the
-                // synchronous-read allowance for the next barrier cycle.
+                // A real-time FIFO winner has received its turn, including
+                // when staging bypasses were exhausted; reset for next time.
                 self.barrier_overrides = 0;
             }
         }
