@@ -4,20 +4,35 @@ This is a standalone launcher for the LARP AMD 1.1.8 source tree.
 
 ## Requirements
 
-- Windows 10/11.
-- Windows PowerShell 5.1 or newer.
+- Windows 10/11 with Microsoft WebView2 Runtime.
 - A built or packaged `larp.exe`.
 - Your own extracted game folder containing `game_scarlett_master.exe`.
+- Windows PowerShell 5.1 is required only for the compatibility fallback.
 
 ## Start
 
-Double-click `Start-Larp.bat` inside this directory, or run:
+Double-click `Start-Larp.bat`. It launches the Tauri desktop GUI when
+`larp-launcher.exe` is present beside the batch file, or when the source-built
+`src-tauri\target\release\larp-launcher.exe` exists. If the Tauri executable
+has not been built or packaged, the batch file falls back to the older
+PowerShell compatibility launcher.
+
+To build the Tauri launcher from source:
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\launcher\Start-Larp.ps1
+cd launcher
+pnpm install --frozen-lockfile
+pnpm build
+cd src-tauri
+cargo build --release
 ```
 
-The launcher stores its settings outside the repository in `%APPDATA%\LarpLauncher\settings.json`.
+The resulting executable is
+`launcher\src-tauri\target\release\larp-launcher.exe`.
+
+The Tauri launcher stores its settings in its app configuration directory
+(or beside the executable in a portable package). The compatibility launcher
+uses `%APPDATA%\LarpLauncher\settings.json`.
 
 ## Automatic path detection
 

@@ -109,6 +109,9 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
+      - name: Build Tauri launcher executable
+        run: cargo build --release --manifest-path launcher/src-tauri/Cargo.toml
+
       - name: Verify PR #376 Windows PSO blob scoping test
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
 
@@ -119,10 +122,12 @@ jobs:
         run: cargo build --release -p larp
 
       - name: Upload tested Windows binary (7-day artifact)
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mainv2'))
         uses: actions/upload-artifact@v4
         with:
           name: larp-${{ github.ref_name }}-${{ github.sha }}
-          path: target/release/larp.exe
+          path: |
+            target/release/larp.exe
+            launcher/src-tauri/target/release/larp-launcher.exe
           retention-days: 7
           if-no-files-found: error
