@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashSet, VecDeque},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -418,6 +419,224 @@ impl Config {
         }
         Ok(())
     }
+}
+
+
+/// Fill missing or stale launcher paths without replacing valid user-selected paths.
+/// The directory scan is deliberately explicit and bounded: it only runs when the
+/// user presses Detect Paths in the launcher.
+pub fn detect_paths(paths: &mut Paths, base: &Path) -> bool {
+    let mut changed = false;
+    let anchors = discovery_anchors(base);
+
+    if !valid_game_dir(&paths.game_dir) {
+        if let Some(found) = discover_game_dir(&paths.game_dir, &anchors) {
+            paths.game_dir = found;
+            changed = true;
+        }
+    }
+
+    if paths.larp_exe.as_os_str().is_empty()
+        || !paths.larp_exe.is_file()
+        || is_launcher_exe(&paths.larp_exe)
+    {
+        if let Some(found) = discover_larp_exe(&anchors) {
+            paths.larp_exe = found;
+            changed = true;
+        }
+    }
+
+    let local_data = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base.to_owned());
+    if paths.data_dir.as_os_str().is_empty() {
+        paths.data_dir = local_data.join("larp").join("data");
+        changed = true;
+    }
+    if paths.cache_dir.as_os_str().is_empty() {
+        paths.cache_dir = local_data.join("larp").join("cache");
+        changed = true;
+    }
+    if paths.pipeline_cache_dir.as_os_str().is_empty() {
+        paths.pipeline_cache_dir = paths.cache_dir.join("pipelines");
+        changed = true;
+    }
+
+    let binary_dir = paths.larp_exe.parent().map(Path::to_owned);
+    if paths.shader_replace.as_os_str().is_empty() || !paths.shader_replace.is_dir() {
+        let mut candidates = Vec::new();
+        if let Some(dir) = binary_dir.as_deref() {
+            candidates.push(dir.join("shader-replace"));
+        }
+        for root in &anchors {
+            candidates.extend([
+                root.join("bin").join("shader-replace"),
+                root.join("shaders").join("replace"),
+                root.join("shader-replace"),
+            ]);
+        }
+        if let Some(found) = first_existing_dir(candidates) {
+            paths.shader_replace = found;
+            changed = true;
+        }
+    }
+
+    if paths.fsr_dir.as_os_str().is_empty() || !paths.fsr_dir.is_dir() {
+        let mut candidates = Vec::new();
+        if let Some(dir) = binary_dir.as_deref() {
+            candidates.push(dir.join("fsr"));
+        }
+        for root in &anchors {
+            candidates.extend([root.join("bin").join("fsr"), root.join("fsr")]);
+        }
+        if let Some(found) = first_existing_dir(candidates) {
+            paths.fsr_dir = found;
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+fn discovery_anchors(base: &Path) -> Vec<PathBuf> {
+    let mut anchors = Vec::new();
+    let seeds = [
+        env::current_dir().ok(),
+        env::current_exe().ok().and_then(|path| path.parent().map(Path::to_owned)),
+        Some(base.to_owned()),
+    ];
+    for seed in seeds.into_iter().flatten() {
+        for ancestor in seed.ancestors().take(7) {
+            let path = ancestor.to_owned();
+            if !anchors.contains(&path) {
+                anchors.push(path);
+            }
+        }
+    }
+    anchors
+}
+
+fn canonical_or_original(path: PathBuf) -> PathBuf {
+    path.canonicalize().unwrap_or(path)
+}
+
+fn valid_game_dir(path: &Path) -> bool {
+    path.join(GAME_EXE).is_file()
+}
+
+fn first_existing_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .find(|path| path.is_dir())
+        .map(canonical_or_original)
+}
+
+fn discover_larp_exe(anchors: &[PathBuf]) -> Option<PathBuf> {
+    for root in anchors {
+        for relative in [
+            Path::new("bin/larp.exe"),
+            Path::new("target/diag/larp.exe"),
+            Path::new("target/release/larp.exe"),
+            Path::new("target/debug/larp.exe"),
+            Path::new("larp.exe"),
+        ] {
+            let candidate = root.join(relative);
+            if candidate.is_file() && !is_launcher_exe(&candidate) {
+                return Some(canonical_or_original(candidate));
+            }
+        }
+    }
+    None
+}
+
+fn discover_game_dir(saved: &Path, anchors: &[PathBuf]) -> Option<PathBuf> {
+    if valid_game_dir(saved) {
+        return Some(canonical_or_original(saved.to_owned()));
+    }
+
+    let mut direct = Vec::new();
+    for root in anchors {
+        direct.extend([root.clone(), root.join("game"), root.join("GTA VI")]);
+        let legacy = root.join("game-dir.txt");
+        if let Ok(contents) = fs::read_to_string(legacy) {
+            if let Some(line) = contents.lines().map(str::trim).find(|line| !line.is_empty()) {
+                let candidate = PathBuf::from(line.trim_matches('"'));
+                direct.push(if candidate.is_absolute() { candidate } else { root.join(candidate) });
+            }
+        }
+    }
+    if let Some(found) = direct.into_iter().find(|path| valid_game_dir(path)) {
+        return Some(canonical_or_original(found));
+    }
+
+    let home = env::var_os("USERPROFILE").map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        roots.extend([
+            home.join("Games"),
+            home.join("Documents").join("Games"),
+            home.join("Downloads"),
+            home.join("Desktop"),
+        ]);
+    }
+    if let Some(program_files) = env::var_os("ProgramFiles").map(PathBuf::from) {
+        roots.push(program_files.join("Rockstar Games"));
+    }
+    if let Some(program_files_x86) = env::var_os("ProgramFiles(x86)").map(PathBuf::from) {
+        roots.push(program_files_x86.join("Rockstar Games"));
+    }
+
+    // Search only plausible game-library roots, never the entire filesystem.
+    for letter in b'C'..=b'Z' {
+        let drive = PathBuf::from(format!("{}:\\", letter as char));
+        if drive.is_dir() {
+            roots.extend([
+                drive.join("Games"),
+                drive.join("GameDumps"),
+                drive.join("Rockstar Games"),
+            ]);
+        }
+    }
+
+    let mut queue: VecDeque<(PathBuf, u8)> = VecDeque::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        if root.is_dir() && seen.insert(root.clone()) {
+            queue.push_back((root, 0));
+        }
+    }
+    let skip = [
+        "Windows", "ProgramData", "AppData", "System Volume Information",
+        "$Recycle.Bin", "node_modules", ".git", "target",
+    ];
+    let mut visited = 0usize;
+    while let Some((directory, depth)) = queue.pop_front() {
+        visited += 1;
+        if valid_game_dir(&directory) {
+            return Some(canonical_or_original(directory));
+        }
+        if visited >= 1200 || depth >= 4 {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if !kind.is_dir() || kind.is_symlink() {
+                continue;
+            }
+            if entry.file_name().to_str().is_some_and(|name| skip.contains(&name)) {
+                continue;
+            }
+            if seen.insert(path.clone()) {
+                queue.push_back((path, depth + 1));
+            }
+        }
+        if visited >= 1200 {
+            break;
+        }
+    }
+    None
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
