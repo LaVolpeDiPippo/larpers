@@ -65,6 +65,48 @@ install_rs.write_text(
     newline="\n",
 )
 
+# The 0.9.1 launcher expects four convenience methods added to the
+# newer upstream Setting API. Implement them against the existing LARP
+# catalog; do not replace that catalog with VODKA-only settings.
+settings_rs = launcher_src / "settings.rs"
+settings_text = settings_rs.read_text(encoding="utf-8")
+settings_marker = "pub use title::{Page, SETTINGS};\\n"
+compat_impl = """pub use title::{Page, SETTINGS};
+
+// Compatibility query methods used by the 0.9.1 launcher.
+impl title::Setting {
+    pub fn choice_index(&self, value: &str) -> Option<usize> {
+        self.choices
+            .iter()
+            .position(|choice| choice.text.eq_ignore_ascii_case(value))
+            .or_else(|| {
+                let number = value.parse::<f64>().ok()?;
+                self.choices
+                    .iter()
+                    .position(|choice| (choice.value - number).abs() < 1e-4)
+            })
+    }
+
+    pub fn is_default_value(&self, value: &str) -> bool {
+        value.eq_ignore_ascii_case("default")
+            || (matches!(self.target, title::Target::UpscalerScale)
+                && value.eq_ignore_ascii_case("auto"))
+    }
+
+    pub const fn ini_only(&self) -> bool {
+        false
+    }
+
+    pub const fn at_launch(&self) -> bool {
+        matches!(self.target, title::Target::OutputSize { .. })
+    }
+}
+"""
+if settings_marker not in settings_text:
+    raise SystemExit("LARP settings module marker was not found")
+settings_text = settings_text.replace(settings_marker, compat_impl, 1)
+settings_rs.write_text(settings_text, encoding="utf-8", newline="\\n")
+
 budget_rs = root / "src-tauri" / "src" / "budget.rs"
 budget_text = budget_rs.read_text(encoding="utf-8")
 upstream_vram_path = '#[path = "../../../crates/larp-gpu/src/vram.rs"]'
@@ -128,6 +170,14 @@ test('the full 0.9.1 feature pages are present', () => {
   assert.ok(exists('tests/budget-cases.json'))
   assert.ok(exists('src-tauri/src/first_run_manifest.rs'))
   assert.ok(exists('src-tauri/src/save_layout.rs'))
+})
+test('the LARP settings catalog keeps its choices and exposes the 0.9.1 query API', () => {
+  const settings = read('src-tauri/src/settings.rs')
+  for (const method of ['choice_index', 'is_default_value', 'ini_only', 'at_launch']) {
+    assert.ok(settings.includes(`fn ${method}`), method)
+  }
+  assert.match(settings, /title::Target::UpscalerScale/)
+  assert.match(settings, /title::Target::OutputSize/)
 })
 test('the upstream updater cannot install a VODKA runtime over LARP', () => {
   const platform = read('src-tauri/src/platform/mod.rs')
