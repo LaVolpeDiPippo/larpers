@@ -158,6 +158,7 @@ let ready = false
 let pathStates: Record<keyof Paths, PathCheckState> = {
   gameDir: { state: 'missing', detail: 'Checking…' },
   larpExe: { state: 'missing', detail: 'Checking…' },
+  dlssDir: { state: 'optional', detail: 'Optional' },
   dataDir: { state: 'missing', detail: 'Checking…' },
   cacheDir: { state: 'missing', detail: 'Checking…' },
   pipelineCacheDir: { state: 'missing', detail: 'Checking…' },
@@ -2933,7 +2934,7 @@ function wireConsoleScroll(): void {
  * ============================================================================ */
 
 async function refreshReady(): Promise<void> {
-  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'bindings', 'shaderReplace']
+  const allKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dlssDir', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'bindings', 'shaderReplace']
   const requiredKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir']
   const snapshot = allKeys.map(k => config.paths[k])
 
