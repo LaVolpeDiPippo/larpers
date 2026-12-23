@@ -27,6 +27,7 @@ export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
 export interface Paths {
   gameDir: string
   larpExe: string
+  dlssDir: string
   dataDir: string
   cacheDir: string
   pipelineCacheDir: string
