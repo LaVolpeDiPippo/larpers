@@ -267,17 +267,21 @@ new_overlay_read = 'assert_eq!(fs::read_to_string(settings::path(&config.paths.d
 if old_overlay_read not in config_text:
     raise SystemExit("Could not find legacy overlay migration assertion")
 config_text = config_text.replace(old_overlay_read, new_overlay_read, 1)
-old_overlay_path = 'let path = settings::path(&config.paths.data_dir);\\n        fs::write(&path, "perf_overlay = off ; manual\\n").unwrap();'
-new_overlay_path = 'let path = settings::path(&config.paths.data_dir).with_file_name("menu_style.ini");\\n        fs::write(&path, "perf_overlay = 0 ; manual\\n").unwrap();'
-if old_overlay_path not in config_text:
-    raise SystemExit("Could not find manual overlay preservation fixture")
-config_text = config_text.replace(old_overlay_path, new_overlay_path, 1)
+overlay_path_pattern = re.compile(
+    r'let path = settings::path\(&config\.paths\.data_dir\);\s*fs::write\(&path, "perf_overlay = off ; manual\\n"\)\.unwrap\(\);'
+)
+overlay_path_replacement = (
+    'let path = settings::path(&config.paths.data_dir).with_file_name("menu_style.ini");\n'
+    '        fs::write(&path, "perf_overlay = 0 ; manual\\n").unwrap();'
+)
+config_text, overlay_path_count = overlay_path_pattern.subn(overlay_path_replacement, config_text, count=1)
+if overlay_path_count != 1:
+    raise SystemExit("Could not adapt manual overlay preservation fixture")
 old_overlay_contents = 'assert_eq!(fs::read_to_string(path).unwrap(), "perf_overlay = off ; manual\\n");'
 new_overlay_contents = 'assert_eq!(fs::read_to_string(path).unwrap(), "perf_overlay = 0 ; manual\\n");'
 if old_overlay_contents not in config_text:
     raise SystemExit("Could not find manual overlay preservation assertion")
 config_text = config_text.replace(old_overlay_contents, new_overlay_contents, 1)
-config_text = config_text.replace('"frame_warp = on\\\\n", "Profile 1"', '"first_person = on\\\\n", "Profile 1"', 1)
 config_rs.write_text(config_text, encoding="utf-8", newline="\n")
 
 # The current supported resolution set has no 16:10 modes; use the highest
