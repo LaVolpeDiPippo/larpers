@@ -289,7 +289,7 @@ config_rs.write_text(config_text, encoding="utf-8", newline="\n")
 hardware_rs = launcher_src / "hardware.rs"
 hardware_text = hardware_rs.read_text(encoding="utf-8")
 hardware_test_start = hardware_text.index("fn auto_resolution_respects_display_aspect_and_console_budget()")
-hardware_test_end = hardware_text.index("\\n}\\n", hardware_test_start) + 3
+hardware_test_end = hardware_text.index("\n}\n", hardware_test_start) + 3
 hardware_test = hardware_text[hardware_test_start:hardware_test_end]
 for old, new in [
     ('Some((3840, 2400)), "1920x1200", "3840x2400"', 'Some((3840, 2400)), "2560x1440", "3840x2160"'),
