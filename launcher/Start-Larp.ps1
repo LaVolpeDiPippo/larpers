@@ -63,6 +63,85 @@ function Get-Setting($Object,[string]$Name,[string]$Fallback) {
     return $Fallback
 }
 
+# Query the actual active display mode, not the DPI-scaled WinForms bounds.
+# Borderless rendering at the title's Series X default (3840x2160) on a
+# smaller monitor wastes a large fraction of the RX 9060 XT's pixel budget.
+if (-not ('LarpDisplayMode' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class LarpDisplayMode {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+    public struct DEVMODE {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
+        public short dmSpecVersion;
+        public short dmDriverVersion;
+        public short dmSize;
+        public short dmDriverExtra;
+        public int dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public int dmDisplayOrientation;
+        public int dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
+        public short dmLogPixels;
+        public int dmBitsPerPel;
+        public int dmPelsWidth;
+        public int dmPelsHeight;
+        public int dmDisplayFlags;
+        public int dmDisplayFrequency;
+        public int dmICMMethod;
+        public int dmICMIntent;
+        public int dmMediaType;
+        public int dmDitherType;
+        public int dmReserved1;
+        public int dmReserved2;
+        public int dmPanningWidth;
+        public int dmPanningHeight;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern bool EnumDisplaySettings(string deviceName, int modeNum, ref DEVMODE mode);
+
+    public static string CurrentResolution() {
+        DEVMODE mode = new DEVMODE();
+        mode.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+        if (!EnumDisplaySettings(null, -1, ref mode)) return null;
+        if (mode.dmPelsWidth < 640 || mode.dmPelsHeight < 480 ||
+            mode.dmPelsWidth > 16384 || mode.dmPelsHeight > 8640) return null;
+        return mode.dmPelsWidth.ToString() + "x" + mode.dmPelsHeight.ToString();
+    }
+}
+"@ -ErrorAction Stop
+}
+function Get-PrimaryDisplayResolution {
+    try {
+        $mode = [LarpDisplayMode]::CurrentResolution()
+        if (-not [string]::IsNullOrWhiteSpace($mode)) { return $mode }
+    } catch { }
+    # WMI is a secondary source; WinForms bounds are the last resort because
+    # an unaware PowerShell host can report DPI-scaled logical dimensions.
+    try {
+        $controller = Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop |
+            Where-Object { $_.CurrentHorizontalResolution -ge 640 -and $_.CurrentVerticalResolution -ge 480 } |
+            Select-Object -First 1
+        if ($null -ne $controller) {
+            return ('{0}x{1}' -f [int]$controller.CurrentHorizontalResolution,[int]$controller.CurrentVerticalResolution)
+        }
+    } catch { }
+    try {
+        $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        if ($bounds.Width -ge 640 -and $bounds.Height -ge 480) { return ('{0}x{1}' -f $bounds.Width,$bounds.Height) }
+    } catch { }
+    return ''
+}
+
 $config = $null
 if (Test-Path -LiteralPath $script:ConfigFile -PathType Leaf) { try { $config = Get-Content -LiteralPath $script:ConfigFile -Raw | ConvertFrom-Json } catch {} }
 $defaultExe = Get-Setting $config 'LarpExecutable' (Find-LarpExecutable)
@@ -98,8 +177,8 @@ $defaultFsr = Find-ExistingDirectory (Get-Setting $config 'FsrDirectory' '') @(
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'LARP Launcher'
 $form.StartPosition = 'CenterScreen'
-$form.Size = New-Object System.Drawing.Size(940,858)
-$form.MinimumSize = New-Object System.Drawing.Size(880,798)
+$form.Size = New-Object System.Drawing.Size(940,890)
+$form.MinimumSize = New-Object System.Drawing.Size(880,830)
 $form.Font = New-Object System.Drawing.Font('Segoe UI',9)
 $form.BackColor = [System.Drawing.Color]::FromArgb(28,31,38)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(235,238,243)
@@ -168,6 +247,27 @@ $threadLabel.Location=New-Object System.Drawing.Point(22,553); $threadLabel.Size
 $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='DropDownList'
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
+$outputResolutionLabel = New-Object System.Windows.Forms.Label
+$outputResolutionLabel.Text='Risoluzione uscita'
+$outputResolutionLabel.Location=New-Object System.Drawing.Point(22,584)
+$outputResolutionLabel.Size=New-Object System.Drawing.Size(100,22)
+$form.Controls.Add($outputResolutionLabel)
+$outputResolution = New-Object System.Windows.Forms.ComboBox
+$outputResolution.DropDownStyle='DropDownList'
+[void]$outputResolution.Items.AddRange(@(
+    'Auto (monitor principale)',
+    '1920x1080',
+    '2560x1440',
+    '3440x1440',
+    '3840x2160',
+    '5120x1440'
+))
+$outputResolution.SelectedIndex=0
+$outputResolution.Location=New-Object System.Drawing.Point(125,579)
+$outputResolution.Size=New-Object System.Drawing.Size(250,26)
+$form.Controls.Add($outputResolution)
+$outputResolutionTip = New-Object System.Windows.Forms.ToolTip
+$outputResolutionTip.SetToolTip($outputResolution, 'Auto usa la risoluzione fisica attiva del monitor, non le dimensioni logiche ridotte dallo scaling Windows. Viene applicata prima della creazione della swapchain.')
 $fgHelp = New-Object System.Windows.Forms.Label
 $fgHelp.Text='Frame Generation: gestiscila dal menu F10; su AMD richiede Upscaler = FSR.'
 $fgHelp.Location=New-Object System.Drawing.Point(282,550)
@@ -177,27 +277,27 @@ $form.Controls.Add($fgHelp)
 $fsrFgProxy = New-Object System.Windows.Forms.CheckBox
 $fsrFgProxy.Text='Usa swap chain AMD proprietaria (sperimentale)'
 $fsrFgProxy.Checked=$false
-$fsrFgProxy.Location=New-Object System.Drawing.Point(282,575)
+$fsrFgProxy.Location=New-Object System.Drawing.Point(282,606)
 $fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
 $fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($fsrFgProxy)
 $antiLag2 = New-Object System.Windows.Forms.CheckBox
 $antiLag2.Text='AMD Radeon Anti-Lag 2 (pausa automatica con Frame Generation)'
 $antiLag2.Checked=$false
-$antiLag2.Location=New-Object System.Drawing.Point(282,600)
+$antiLag2.Location=New-Object System.Drawing.Point(282,631)
 $antiLag2.Size=New-Object System.Drawing.Size(380,22)
 $antiLag2.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($antiLag2)
 $pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
 $pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
 $pipelineHoldDrawn.Checked=$false
-$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,625)
+$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,656)
 $pipelineHoldDrawn.Size=New-Object System.Drawing.Size(410,22)
 $pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($pipelineHoldDrawn)
 $descriptorStripesLabel = New-Object System.Windows.Forms.Label
 $descriptorStripesLabel.Text='Lock descrittori'
-$descriptorStripesLabel.Location=New-Object System.Drawing.Point(445,628)
+$descriptorStripesLabel.Location=New-Object System.Drawing.Point(445,659)
 $descriptorStripesLabel.Size=New-Object System.Drawing.Size(108,22)
 $form.Controls.Add($descriptorStripesLabel)
 $descriptorStripes = New-Object System.Windows.Forms.ComboBox
@@ -208,7 +308,7 @@ $descriptorStripes.DropDownStyle='DropDownList'
     '2 - Parallelismo alto | 16.384 lock | 1 MiB'
 ))
 $descriptorStripes.SelectedIndex=0
-$descriptorStripes.Location=New-Object System.Drawing.Point(560,623)
+$descriptorStripes.Location=New-Object System.Drawing.Point(560,654)
 $descriptorStripes.Size=New-Object System.Drawing.Size(340,26)
 $form.Controls.Add($descriptorStripes)
 $descriptorStripesTip = New-Object System.Windows.Forms.ToolTip
@@ -232,7 +332,7 @@ $logsTip = New-Object System.Windows.Forms.ToolTip
 $logsTip.SetToolTip($logMode, 'Disattivati: tracing spento, restano i rapporti di crash. Normali: eventi standard in log-*.log. Ultimate: tutti gli eventi TRACE in ulog-*.log; aumenta il carico CPU e la dimensione dei file.')
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text='PRELOAD OFFLINE: compila il catalogo senza avviare il gioco. Serve un primo avvio normale per creare il catalogo; la compilazione usa comunque RAM.'
-$hint.Location=New-Object System.Drawing.Point(22,649); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
+$hint.Location=New-Object System.Drawing.Point(22,680); $hint.Size=New-Object System.Drawing.Size(880,18); $hint.ForeColor=[System.Drawing.Color]::FromArgb(175,184,198); $form.Controls.Add($hint)
 $preload = New-Object System.Windows.Forms.Button; $preload.Text='Precarica offline shader + pipeline'
 $preload.Location=New-Object System.Drawing.Point(675,505); $preload.Size=New-Object System.Drawing.Size(227,40); $preload.Anchor='Top,Right'
 $preload.FlatStyle='Flat'; $preload.BackColor=[System.Drawing.Color]::FromArgb(67,93,143); $preload.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($preload)
@@ -240,15 +340,15 @@ $launch = New-Object System.Windows.Forms.Button; $launch.Text='Avvia LARP'
 $launch.Location=New-Object System.Drawing.Point(675,551); $launch.Size=New-Object System.Drawing.Size(227,40); $launch.Anchor='Top,Right'
 $launch.FlatStyle='Flat'; $launch.BackColor=[System.Drawing.Color]::FromArgb(50,125,88); $launch.ForeColor=[System.Drawing.Color]::White; $form.Controls.Add($launch)
 $progressLabel = New-Object System.Windows.Forms.Label; $progressLabel.Text='Preload: nessuna attivita'
-$progressLabel.Location=New-Object System.Drawing.Point(22,675); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
+$progressLabel.Location=New-Object System.Drawing.Point(22,706); $progressLabel.Size=New-Object System.Drawing.Size(880,20); $progressLabel.Anchor='Bottom,Left,Right'
 $progressLabel.ForeColor=[System.Drawing.Color]::FromArgb(210,218,232); $form.Controls.Add($progressLabel)
 $progress = New-Object System.Windows.Forms.ProgressBar; $progress.Minimum=0; $progress.Maximum=1000; $progress.Value=0; $progress.Style='Continuous'
-$progress.Location=New-Object System.Drawing.Point(22,698); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
+$progress.Location=New-Object System.Drawing.Point(22,729); $progress.Size=New-Object System.Drawing.Size(880,16); $progress.Anchor='Bottom,Left,Right'; $form.Controls.Add($progress)
 $status = New-Object System.Windows.Forms.Label; $status.Text='Pronto'
-$status.Location=New-Object System.Drawing.Point(22,722); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
+$status.Location=New-Object System.Drawing.Point(22,753); $status.Size=New-Object System.Drawing.Size(880,22); $status.Anchor='Bottom,Left,Right'
 $status.ForeColor=[System.Drawing.Color]::FromArgb(125,202,159); $form.Controls.Add($status)
 $log = New-Object System.Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'
-$log.Location=New-Object System.Drawing.Point(22,748); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
+$log.Location=New-Object System.Drawing.Point(22,779); $log.Size=New-Object System.Drawing.Size(880,55); $log.Anchor='Bottom,Left,Right'
 $log.BackColor=[System.Drawing.Color]::FromArgb(19,22,28); $log.ForeColor=[System.Drawing.Color]::FromArgb(215,220,230); $form.Controls.Add($log)
 $timer = New-Object System.Windows.Forms.Timer; $timer.Interval=700
 
@@ -274,6 +374,7 @@ function Read-Settings {
         CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
+        OutputResolution=[string]$outputResolution.SelectedItem;
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem; LogMode=$selectedLogMode;
         FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
@@ -461,6 +562,31 @@ function Start-Larp([bool]$Preload) {
         $env:LARP_CACHE_DIR=$settings.CacheDirectory
         $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        if (-not $Preload) {
+            $chosenResolution = [string]$settings.OutputResolution
+            if ([string]::IsNullOrWhiteSpace($chosenResolution) -or $chosenResolution -eq 'Auto (monitor principale)') {
+                $chosenResolution = Get-PrimaryDisplayResolution
+                if ([string]::IsNullOrWhiteSpace($chosenResolution)) {
+                    throw 'Non riesco a rilevare la risoluzione fisica del monitor. Scegli una risoluzione manuale nel launcher.'
+                }
+                $resolutionSource = 'monitor principale'
+            } else {
+                $resolutionSource = 'selezione manuale'
+            }
+            if ($chosenResolution -notmatch '^(?<w>[0-9]{3,5})x(?<h>[0-9]{3,5})$') {
+                throw "Risoluzione non valida: $chosenResolution."
+            }
+            $resolutionWidth = [int]$Matches['w']
+            $resolutionHeight = [int]$Matches['h']
+            if ($resolutionWidth -lt 640 -or $resolutionHeight -lt 480 -or
+                $resolutionWidth -gt 16384 -or $resolutionHeight -gt 8640) {
+                throw "Risoluzione fuori dai limiti supportati: $chosenResolution."
+            }
+            $env:LARP_RESOLUTION = $chosenResolution
+            $log.AppendText(("Risoluzione di rendering: {0} ({1}); applicata prima della creazione della swapchain." -f $chosenResolution,$resolutionSource) + [Environment]::NewLine)
+        } else {
+            Remove-Item Env:\LARP_RESOLUTION -ErrorAction SilentlyContinue
+        }
         # AMD's release option is kept in options.ini; the runtime consumes the
         # same value through LARP_FSR_FG_VERSION. Blank/missing leaves any
         # caller-provided environment value untouched.
@@ -718,6 +844,17 @@ $timer.Add_Tick({
     } } catch {} }
 })
 if ($null -ne $config) {
+    if ($config.PSObject.Properties['OutputResolution']) {
+        $savedResolution = [string]$config.OutputResolution
+        if (-not [string]::IsNullOrWhiteSpace($savedResolution)) {
+            $resolutionIndex = $outputResolution.Items.IndexOf($savedResolution)
+            if ($resolutionIndex -lt 0 -and $savedResolution -match '^[0-9]{3,5}x[0-9]{3,5}$') {
+                [void]$outputResolution.Items.Add($savedResolution)
+                $resolutionIndex = $outputResolution.Items.IndexOf($savedResolution)
+            }
+            if ($resolutionIndex -ge 0) { $outputResolution.SelectedIndex = $resolutionIndex }
+        }
+    }
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
