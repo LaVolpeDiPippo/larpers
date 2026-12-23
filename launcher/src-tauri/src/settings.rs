@@ -15,6 +15,10 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
+fn at_launch(def: &title::Setting) -> bool {
+    matches!(def.when, title::When::Start(_))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Definition {
@@ -30,7 +34,7 @@ pub struct Definition {
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
-        .filter(|def| !def.ini_only())
+        
         .map(|def| Definition {
             key: def.key,
             label: def.label,
@@ -38,7 +42,7 @@ pub fn definitions() -> Vec<Definition> {
             choices: def.choices.iter().map(|choice| choice.text).collect(),
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
-            launch_only: def.at_launch(),
+            launch_only: at_launch(def),
         })
         .collect()
 }
@@ -77,7 +81,7 @@ fn parse(text: &str) -> Values {
     {
         if let Some(def) = SETTINGS
             .iter()
-            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+            .find(|def| !at_launch(def) && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -128,12 +132,12 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
-    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+    let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
+        ensure!(!at_launch(def), "{key} is a launch setting");
         ensure!(
             value == DEFAULT || def.choices.iter().any(|choice| choice.text == value),
             "Invalid value for {}",
@@ -198,7 +202,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if at_launch(def)
             || explicit_defaults.contains(key)
             || value.eq_ignore_ascii_case(DEFAULT)
         {
