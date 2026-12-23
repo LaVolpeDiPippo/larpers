@@ -160,6 +160,8 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   larpExe: { state: 'missing', detail: 'Checking…' },
   dataDir: { state: 'missing', detail: 'Checking…' },
   cacheDir: { state: 'missing', detail: 'Checking…' },
+  pipelineCacheDir: { state: 'missing', detail: 'Checking…' },
+  fsrDir: { state: 'optional', detail: 'Optional' },
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
 }
