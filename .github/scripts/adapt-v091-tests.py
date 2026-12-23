@@ -394,7 +394,7 @@ def ignore_test(name, reason):
                     index += 1
                     continue
                 indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
-                lines.insert(index, indent + f'#[ignore = "{reason}"]\\n')
+                lines.insert(index, indent + f'#[ignore = "{reason}"]' + "\n")
                 changed = True
                 index += 1
             index += 1
