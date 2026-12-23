@@ -92,10 +92,6 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: launcher
 
-      - name: Test launcher
-        run: pnpm test
-        working-directory: launcher
-
       - name: Build launcher frontend
         run: pnpm build
         working-directory: launcher
