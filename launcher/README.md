@@ -43,6 +43,12 @@ Shader replacements are searched beside the selected executable first, then in t
 
 The default cache and data folders are `%LOCALAPPDATA%\larp\cache` and `%LOCALAPPDATA%\larp\data`. Pipeline files default to `%LOCALAPPDATA%\larp\cache\pipelines`. They are kept outside the source tree.
 
+In the Tauri launcher, **Settings → Game & Paths** exposes the game folder, LARP executable, saves/data folder, shader cache, pipeline cache, shader replacements, bindings, and optional DLSS / AMD FSR runtime folders. Use **Detect Paths Automatically** to search common game-library locations and the checkout/build folders for `game_scarlett_master.exe` and `larp.exe`. Detection keeps valid custom paths and fills only missing or stale entries. The game-folder scan is bounded to likely library locations rather than walking every folder on every drive.
+
+The **Graphics → Post-Processing & Screen Effects** section also exposes the runtime's first-person camera switch. The game build supported by this setting uses **F7** as its in-game toggle. HUD placement, HUD scale, and exposure are exposed there as well.
+
+The Play page has separate **Prepare Shaders** and **Preload Pipelines** actions: the first translates game shader archives and prepares the pipeline cache; the second warms previously recorded pipelines offline from the saved catalog. Both use the selected shader cache, pipeline cache, shader replacement folder, and the configured preload concurrency.
+
 ## AMD FSR SDK 2.4 (FSR Upscaling 4.1.2 + Frame Generation 4.0.2)
 
 The FSR integration is already present in LARP. To use AMD's current DX12 effects, download the official [AMD FSR SDK 2.4](https://gpuopen.com/amd-fsr-sdk/) package and copy these **signed** files from `Kits\FidelityFX\signedbin\` into one folder, for example `bin\fsr\`:
