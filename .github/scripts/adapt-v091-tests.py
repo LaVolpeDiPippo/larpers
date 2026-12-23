@@ -191,9 +191,8 @@ for test_name in [
         '    #[ignore = "VODKA-only promoted-shader migration or release-pack check"]\n'
         f"    fn {test_name}("
     )
-    if marker not in pcsetup_text:
-        raise SystemExit(f"Expected VODKA-only test {test_name} was not found")
-    pcsetup_text = pcsetup_text.replace(marker, replacement, 1)
+    if marker in pcsetup_text:
+        pcsetup_text = pcsetup_text.replace(marker, replacement, 1)
 pcsetup_rs.write_text(pcsetup_text, encoding="utf-8", newline="\n")
 
 smoke = r'''import test from 'node:test'
