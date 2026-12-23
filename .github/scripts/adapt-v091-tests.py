@@ -359,8 +359,8 @@ process_contract = process_contract.replace(play_old, play_new, 1)
 # and includes title variables that LARP does not manage. Assert the exact
 # managed set exported by the LARP runtime and its settings catalog.
 process_contract, managed_count = re.subn(
-    r"// Independent snapshot, including launch settings supplied by the shared title schema\\nconst MANAGED: &str = \".*?\";\\n\\n",
-    "// Independent snapshot: every LARP-managed declaration must be cleared before launch.\\n",
+    r"// Independent snapshot, including launch settings supplied by the shared title schema\nconst MANAGED: &str = \".*?\";\n\n",
+    "// Independent snapshot: every LARP-managed declaration must be cleared before launch.\n",
     process_contract,
     count=1,
     flags=re.S,
