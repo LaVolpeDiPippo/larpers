@@ -77,6 +77,16 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 }
 
 #[tauri::command]
+fn detect_paths(state: State<'_, Launcher>, mut config: Config) -> Reply<Config> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply((|| {
+        config::detect_paths(&mut config.paths, &state.base);
+        config.save(&state.base)?;
+        Ok(config)
+    })())
+}
+
+#[tauri::command]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))
@@ -376,6 +386,7 @@ fn main() {
             bootstrap,
             hardware_info,
             check_path,
+            detect_paths,
             save_config,
             load_settings,
             save_settings,
