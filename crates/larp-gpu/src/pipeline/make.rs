@@ -3684,7 +3684,8 @@ mod available_ram_worker_tests {
     fn pipeline_workers_scale_to_free_physical_ram() {
         assert_eq!(fit_to_free_ram((8, 12), None), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(24 * GIB)), (8, 12));
-        assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 8));
+        // Ten GiB remain after the reserve: enough for all twelve 768 MiB workers.
+        assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (5, 5));
         assert_eq!(
             safe_worker_counts((12, 12), 12, Some(15), Some(6_158 << 20), true),
