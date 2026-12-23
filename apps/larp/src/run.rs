@@ -207,6 +207,10 @@ pub fn run(
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // The frame-job pool expansion is guarded by the exact supported title
+    // image hash and the original call-site bytes.
+    // SAFETY: the image is mapped and no title thread has started.
+    unsafe { crate::batch_contexts::install(&hash, image.base()) };
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;

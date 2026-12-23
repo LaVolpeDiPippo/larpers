@@ -20,6 +20,7 @@
 //!   prefix is still executing on the GPU).
 
 use crate::object::This;
+use std::sync::atomic::Ordering::Acquire;
 use std::sync::OnceLock;
 
 /// Choose two groups on CPUs with at most 12 logical threads: that keeps
@@ -56,6 +57,24 @@ fn min_weight() -> u64 {
             })
     })
 }
+/// Maximum outstanding queue submissions before keeping the next batch whole.
+/// A zero value disables the gate; two is the conservative default for the 6C/12T target.
+fn max_inflight() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+/// Queue depth is only a scheduling hint: don't split another submission while
+/// the GPU already has the configured number of batches outstanding.
+fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
+    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
+}
+
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -350,6 +369,17 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
+    // Keep the submission whole when earlier splits are still in flight.
+    // The full-batch path preserves the existing safe list ordering; it only
+    // skips another early split while the queue is already backed up.
+    let sent = host.signalled[queue].load(Acquire);
+    if !should_split(sent, max_inflight(), || {
+        // SAFETY: this is a read-only query of the live queue fence.
+        unsafe { host.fences[queue].GetCompletedValue() }
+    }) {
+        let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+    }
     let threshold = min_weight();
     if !quick_weight(lists, threshold) {
         let (taken, order) = crate::list::detach(lists);
@@ -372,7 +402,18 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, parts_for, plan_bounds_at, plan_bounds_for_parts};
+    use super::{K_COPY, K_REFRESH, Summary, page_align, parts_for, plan_bounds_at, plan_bounds_for_parts, should_split};
+
+    #[test]
+    fn queue_backlog_keeps_the_next_submission_whole() {
+        assert!(should_split(0, 2, || unreachable!()));
+        assert!(should_split(1, 2, || unreachable!()));
+        assert!(!should_split(2, 2, || 0));
+        assert!(should_split(2, 2, || 1));
+        assert!(!should_split(3, 2, || 0));
+        assert!(should_split(3, 2, || 2));
+        assert!(should_split(3, 0, || unreachable!()));
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
