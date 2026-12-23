@@ -36,6 +36,7 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub pipeline_cache_dir: PathBuf,
     pub fsr_dir: PathBuf,
+    pub dlss_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
 }
@@ -266,6 +267,7 @@ impl Config {
                 cache_dir,
                 pipeline_cache_dir,
                 fsr_dir: from_env("LARP_FSR_PATH").unwrap_or_default(),
+                dlss_dir: from_env("LARP_DLSS_PATH").unwrap_or_default(),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
             },
             ..Self::default()
@@ -463,6 +465,20 @@ pub fn detect_paths(paths: &mut Paths, base: &Path) -> bool {
     }
 
     let binary_dir = paths.larp_exe.parent().map(Path::to_owned);
+    if paths.dlss_dir.as_os_str().is_empty() || !paths.dlss_dir.is_dir() {
+        let mut candidates = Vec::new();
+        if let Some(dir) = binary_dir.as_deref() {
+            candidates.push(dir.join("dlss"));
+        }
+        for root in &anchors {
+            candidates.extend([root.join("bin").join("dlss"), root.join("dlss")]);
+        }
+        if let Some(found) = first_existing_dir(candidates) {
+            paths.dlss_dir = found;
+            changed = true;
+        }
+    }
+
     if paths.shader_replace.as_os_str().is_empty() || !paths.shader_replace.is_dir() {
         let mut candidates = Vec::new();
         if let Some(dir) = binary_dir.as_deref() {
@@ -719,6 +735,9 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         }
         "fsrDir" => {
             ensure!(path.as_os_str().is_empty() || absolute(path)?.is_dir(), "Select an existing AMD FidelityFX runtime folder");
+        }
+        "dlssDir" => {
+            ensure!(path.as_os_str().is_empty() || absolute(path)?.is_dir(), "Select an existing NVIDIA DLSS runtime folder");
         }
         "shaderReplace" => {
             ensure!(
