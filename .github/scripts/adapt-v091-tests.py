@@ -159,8 +159,8 @@ if old_digest not in pcsetup_text:
     raise SystemExit("Expected VODKA 0.9.1 shader-pack digest was not found")
 pcsetup_text = pcsetup_text.replace(old_digest, 'const SHADER_PACK_SHA256: &str = "";', 1)
 pcsetup_text, sidecar_count = re.subn(
-    r"const PROMOTED_SIDECARS:.*?;\\n",
-    'const PROMOTED_SIDECARS: &[(&str, &[u8])] = &[];\\n',
+    r"const PROMOTED_SIDECARS:.*?;\n",
+    'const PROMOTED_SIDECARS: &[(&str, &[u8])] = &[];\n',
     pcsetup_text,
     count=1,
     flags=re.S,
@@ -172,7 +172,7 @@ if shader_issue_marker not in pcsetup_text:
     raise SystemExit("Expected shader-pack issue check was not found")
 pcsetup_text = pcsetup_text.replace(
     shader_issue_marker,
-    '    if SHADER_PACK_SHA256.is_empty() { return None; }\\n' + shader_issue_marker,
+    '    if SHADER_PACK_SHA256.is_empty() { return None; }\n' + shader_issue_marker,
     1,
 )
 for test_name in [
@@ -185,16 +185,16 @@ for test_name in [
     "wide_tile_pack_requires_matching_release_and_warns_on_custom_cores",
     "dev_launchers_and_mismatched_packs_skip_the_runtime_scan",
 ]:
-    marker = f"    #[test]\\n    fn {test_name}("
+    marker = f"    #[test]\n    fn {test_name}("
     replacement = (
-        '    #[test]\\n'
-        '    #[ignore = "VODKA-only promoted-shader migration or release-pack check"]\\n'
+        '    #[test]\n'
+        '    #[ignore = "VODKA-only promoted-shader migration or release-pack check"]\n'
         f"    fn {test_name}("
     )
     if marker not in pcsetup_text:
         raise SystemExit(f"Expected VODKA-only test {test_name} was not found")
     pcsetup_text = pcsetup_text.replace(marker, replacement, 1)
-pcsetup_rs.write_text(pcsetup_text, encoding="utf-8", newline="\\n")
+pcsetup_rs.write_text(pcsetup_text, encoding="utf-8", newline="\n")
 
 smoke = r'''import test from 'node:test'
 import assert from 'node:assert/strict'
