@@ -224,8 +224,8 @@ test('the LARP settings catalog keeps its choices and exposes the 0.9.1 query AP
   for (const method of ['choice_index', 'is_default_value', 'ini_only', 'at_launch']) {
     assert.ok(settings.includes(`fn ${method}`), method)
   }
-  assert.match(settings, /title::Target::UpscalerScale/)
-  assert.match(settings, /title::Target::OutputSize/)
+  assert.match(settings, /self\.target\.layer_default\(\)/)
+  assert.match(settings, /matches!\(self\.when, title::When::Start\(_\)\)/)
 })
 test('PC setup keeps LARP shader auditing but excludes VODKA-only promoted sidecars', () => {
   const pcsetup = read('src-tauri/src/pcsetup.rs')
