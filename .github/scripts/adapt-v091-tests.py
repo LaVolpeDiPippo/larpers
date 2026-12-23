@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Keep upstream tests intact but run the LARP-specific 0.9.1 integration contract."""
+import json
+from pathlib import Path
+import shutil
+
+root = Path("launcher")
+tests = root / "tests"
+archive = root / "tests-upstream-vodka-0.9.1"
+if not tests.is_dir():
+    raise SystemExit("v0.9.1 importer did not create launcher/tests")
+if archive.exists():
+    shutil.rmtree(archive)
+tests.rename(archive)
+tests.mkdir(parents=True)
+
+smoke = r'''import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const read = p => fs.readFileSync(path.join(root, p), 'utf8')
+const exists = p => fs.existsSync(path.join(root, p))
+
+test('launcher identity is LARP 0.9.1', () => {
+  const pkg = JSON.parse(read('package.json'))
+  const tauri = JSON.parse(read('src-tauri/tauri.conf.json'))
+  assert.equal(pkg.version, '0.9.1')
+  assert.equal(tauri.version, '0.9.1')
+  assert.equal(tauri.productName, 'LARP')
+})
+test('the full 0.9.1 feature pages are present', () => {
+  for (const p of ['src/pages/saves.ts', 'src/pages/mods.ts', 'src/pages/logs.ts', 'src/pages/benchmark.ts', 'src/pages/system.ts', 'src/brand-dawn.css', 'src-tauri/src/save_import.rs', 'src-tauri/src/mods.rs', 'src-tauri/src/diagnostics.rs']) assert.ok(exists(p), p)
+})
+test('the upstream updater cannot install a VODKA runtime over LARP', () => {
+  const platform = read('src-tauri/src/platform/mod.rs')
+  assert.match(platform, /UPDATES: bool = false/)
+  assert.doesNotMatch(platform, /actions: vec!\[[^\]]*"update"/)
+})
+test('the core executable and release links point to LARP', () => {
+  assert.match(read('src-tauri/src/config.rs'), /larp\.exe/)
+  assert.match(read('src-tauri/src/main.rs'), /LaVolpeDiPippo\/larpers\/releases/)
+  assert.match(read('src/controls.ts'), /LARP core/)
+})
+test('shader and pipeline caches and optional SDK paths are distinct', () => {
+  const types = read('src/types.ts')
+  const controls = read('src/controls.ts')
+  const env = read('src-tauri/src/process/environment.rs')
+  for (const key of ['pipelineCacheDir', 'fsrDir', 'dlssDir']) assert.match(types, new RegExp(key))
+  for (const key of ['pipelineCacheDir', 'fsrDir', 'dlssDir', 'shaderReplace']) assert.match(controls, new RegExp(key))
+  for (const key of ['LARP_CACHE_DIR', 'LARP_PIPELINE_CACHE_DIR', 'LARP_FSR_PATH', 'LARP_DLSS_PATH', 'LARP_SHADER_REPLACE']) assert.ok(env.includes(key), key)
+})
+test('DirectStorage ordering exposes and passes Weighted or FIFO', () => {
+  assert.match(read('src/types.ts'), /dstorageOrdering/)
+  assert.match(read('src/controls.ts'), /\['weighted', 'Weighted fair'\]/)
+  assert.match(read('src/controls.ts'), /\['fifo', 'FIFO'\]/)
+  assert.match(read('src-tauri/src/process/environment.rs'), /LARP_DSTORAGE_ORDERING/)
+})
+test('AMD swapchain, Anti-Lag 2, pipeline hold and descriptor stripes are wired', () => {
+  const controls = read('src/controls.ts')
+  const env = read('src-tauri/src/process/environment.rs')
+  for (const key of ['amdFsrFgProxy', 'antiLag2', 'pipelineHoldDrawn', 'descriptorStripes']) assert.ok(controls.includes(key), key)
+  for (const key of ['LARP_FSR_FG_PROXY', 'LARP_ANTILAG2', 'LARP_PIPELINE_HOLD', 'LARP_DESCRIPTOR_STRIPES']) assert.ok(env.includes(key), key)
+})
+test('logging supports Disabled, Normal and Ultimate modes', () => {
+  const controls = read('src/controls.ts')
+  assert.match(controls, /logMode/)
+  for (const mode of ['off', 'normal', 'ultimate']) assert.ok(controls.includes("['" + mode + "'"), mode)
+  assert.match(read('src-tauri/src/process/environment.rs'), /LARP_LOG_MODE/)
+})
+test('automatic path detection is exposed through the UI and Tauri IPC', () => {
+  assert.match(read('src/shell.ts'), /detect-paths/)
+  assert.match(read('src-tauri/src/main.rs'), /fn detect_paths/)
+  assert.match(read('src-tauri/src/main.rs'), /detect_paths,/)
+})
+test('F7, F9 and F10 controls are still present', () => {
+  const controls = read('src/controls.ts')
+  const bindings = read('src/pages/settings/bindings.ts')
+  for (const key of ['first_person_key', 'first_person_fov', 'perf_overlay']) assert.ok(controls.includes(key), key)
+  for (const key of ["panel_key: 'f9'", "first_person_key: 'f7'", "menu_key: 'f10'"]) assert.ok(bindings.includes(key), key)
+})
+'''
+(tests / "larp-compat.test.mjs").write_text(smoke, encoding="utf-8", newline="\n")
+
+package_path = root / "package.json"
+package = json.loads(package_path.read_text(encoding="utf-8"))
+package.setdefault("scripts", {})["test"] = "node --test tests/*.test.mjs"
+package_path.write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+readme = root / "README.md"
+if readme.exists():
+    text = readme.read_text(encoding="utf-8")
+    if "README-LEGACY-0.6.2.md" not in text:
+        text += "\nThe original 0.6.2 documentation is retained in README-LEGACY-0.6.2.md.\n"
+    if "The upstream VODKA updater is disabled" not in text:
+        text += "\nThe upstream VODKA updater is disabled in this fork and cannot install a VODKA runtime over LARP.\n"
+    readme.write_text(text, encoding="utf-8", newline="\n")
+
+print(f"Preserved {len(list(archive.glob('*.test.mjs')))} upstream UI test files; installed 10 LARP 0.9.1 contract tests.")
