@@ -90,8 +90,8 @@ impl title::Setting {
 
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
-            || (matches!(self.target, title::Target::UpscalerScale)
-                && value.eq_ignore_ascii_case("auto"))
+            || self.target.layer_default()
+                .is_some_and(|default| default.eq_ignore_ascii_case(value))
     }
 
     pub const fn ini_only(&self) -> bool {
@@ -99,7 +99,7 @@ impl title::Setting {
     }
 
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, title::Target::OutputSize { .. })
+        matches!(self.when, title::When::Start(_))
     }
 }
 """
