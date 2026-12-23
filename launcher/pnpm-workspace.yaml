@@ -1,3 +1,6 @@
+packages:
+  - '.'
+
 nodeLinker: hoisted
 storeDir: .pnpm-store
 # pnpm 11+ fails `pnpm install` on dependency build scripts nobody approved. Vite's
