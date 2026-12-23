@@ -2,6 +2,7 @@
 """Keep upstream tests intact but run the LARP-specific 0.9.1 integration contract."""
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import zipfile
@@ -147,6 +148,54 @@ build_text = build_text.replace(
 )
 build_rs.write_text(build_text, encoding="utf-8", newline="\n")
 
+# The VODKA 0.9.1 PC-setup embeds sidecars for four VODKA-only promoted
+# shaders and pins a VODKA release-pack digest. Those binaries are not in
+# LARP's shader pack. Keep the general shader audit, but disable only that
+# release-specific sidecar recovery and digest comparison for this fork.
+pcsetup_rs = launcher_src / "pcsetup.rs"
+pcsetup_text = pcsetup_rs.read_text(encoding="utf-8")
+old_digest = 'const SHADER_PACK_SHA256: &str = "2368ea39ed70fb2c6f4e12965f16099215d3f209ba8ff9193e3a84f54ccba535";'
+if old_digest not in pcsetup_text:
+    raise SystemExit("Expected VODKA 0.9.1 shader-pack digest was not found")
+pcsetup_text = pcsetup_text.replace(old_digest, 'const SHADER_PACK_SHA256: &str = "";', 1)
+pcsetup_text, sidecar_count = re.subn(
+    r"const PROMOTED_SIDECARS:.*?;\\n",
+    'const PROMOTED_SIDECARS: &[(&str, &[u8])] = &[];\\n',
+    pcsetup_text,
+    count=1,
+    flags=re.S,
+)
+if sidecar_count != 1:
+    raise SystemExit("Expected VODKA promoted-sidecar declaration was not found")
+shader_issue_marker = "    let issue = match fingerprint {"
+if shader_issue_marker not in pcsetup_text:
+    raise SystemExit("Expected shader-pack issue check was not found")
+pcsetup_text = pcsetup_text.replace(
+    shader_issue_marker,
+    '    if SHADER_PACK_SHA256.is_empty() { return None; }\\n' + shader_issue_marker,
+    1,
+)
+for test_name in [
+    "migration_restores_the_missing_16_into_a_compatible_pack",
+    "migration_leaves_an_old_v060_pack_and_runtime_untouched",
+    "migration_rejects_extra_members_even_when_all_known_bytes_match",
+    "migration_leaves_partial_or_mismatched_packs_untouched",
+    "migration_never_writes_into_a_custom_pack_or_for_an_unknown_runtime",
+    "legacy_updater_never_follows_linked_pack_or_shader_paths",
+    "wide_tile_pack_requires_matching_release_and_warns_on_custom_cores",
+    "dev_launchers_and_mismatched_packs_skip_the_runtime_scan",
+]:
+    marker = f"    #[test]\\n    fn {test_name}("
+    replacement = (
+        '    #[test]\\n'
+        '    #[ignore = "VODKA-only promoted-shader migration or release-pack check"]\\n'
+        f"    fn {test_name}("
+    )
+    if marker not in pcsetup_text:
+        raise SystemExit(f"Expected VODKA-only test {test_name} was not found")
+    pcsetup_text = pcsetup_text.replace(marker, replacement, 1)
+pcsetup_rs.write_text(pcsetup_text, encoding="utf-8", newline="\\n")
+
 smoke = r'''import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -178,6 +227,13 @@ test('the LARP settings catalog keeps its choices and exposes the 0.9.1 query AP
   }
   assert.match(settings, /title::Target::UpscalerScale/)
   assert.match(settings, /title::Target::OutputSize/)
+})
+test('PC setup keeps LARP shader auditing but excludes VODKA-only promoted sidecars', () => {
+  const pcsetup = read('src-tauri/src/pcsetup.rs')
+  assert.match(pcsetup, /PROMOTED_SIDECARS: &\[\(&str, &\[u8\]\)\] = &\[\]/)
+  assert.match(pcsetup, /SHADER_PACK_SHA256: &str = ""/)
+  assert.match(pcsetup, /if SHADER_PACK_SHA256\.is_empty\(\)/)
+  assert.ok(pcsetup.includes('shaders::check_shader_replace'))
 })
 test('the upstream updater cannot install a VODKA runtime over LARP', () => {
   const platform = read('src-tauri/src/platform/mod.rs')
