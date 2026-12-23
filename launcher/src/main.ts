@@ -99,6 +99,9 @@ const TITLE_CASE: Values = {
   windowed: 'Windowed',
   dlss: 'DLSS',
   fsr: 'FSR',
+  ditto: 'DittoSR',
+  dittosr: 'DittoSR',
+  mvfg: 'MVFG',
   xess: 'XeSS',
   rcas: 'RCAS',
   cas: 'CAS',
@@ -261,12 +264,11 @@ function isIntelGpu(): boolean {
 
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
+  const singleGeneratedFrame = gen === 'fsr' || gen === 'ditto'
+  if (!singleGeneratedFrame) return segmentedTitleControls.frame_generation
+  const reason = gen === 'fsr'
     ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+    : 'DittoSR Frame Generation supports 2× only.'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -331,28 +333,21 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const gen = settingValue('frame_generator')
 
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
-    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or DittoSR to adjust this.') }
   }
-  if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
+  if (key === 'dlssPreset' || key === 'dlssInt8') {
+    if (up === 'off' || up === 'fsr' || up === 'dittosr') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
   }
-  if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).') }
-    }
-    const sharp = settingValue('upscaler_sharpening')
-    if (sharp === 'off') {
-      return { disabled: true, offHint: t('Only when Upscaler Sharpening is on.') }
-    }
-  }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
+    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, MVFG or DittoSR.') }
   }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
-    if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+    if (gen === 'fsr' || gen === 'mvfg' || gen === 'ditto') {
+      return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+    }
   }
   return { disabled: false }
 }
