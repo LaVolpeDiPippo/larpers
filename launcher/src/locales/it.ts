@@ -913,5 +913,13 @@ export default {
   "{0}/{1} Verified": "{0}/{1} verificati",
   "{0}/{1} runtimes verified": "{0}/{1} runtime verificati",
   "−1 Level": "−1 livello",
-  "−2 Levels": "−2 livelli"
+  "−2 Levels": "−2 livelli",
+  "Automatic path detection completed. Review the paths before launching.": "Rilevamento automatico completato. Controlla i percorsi prima di avviare il gioco.",
+  "Detect Paths Automatically": "Rileva automaticamente i percorsi",
+  "Experimental radar placement on native ultrawide output.": "Posizionamento sperimentale del radar su schermi ultrawide nativi.",
+  "Experimental radar size, anchored at the bottom left.": "Dimensione sperimentale del radar, ancorato in basso a sinistra.",
+  "Exposure (EV)": "Esposizione (EV)",
+  "First-person camera on foot and in vehicles. Press F7 to toggle it in game (build 1.0.2.1).": "Visuale in prima persona a piedi e sui veicoli. Premi F7 durante il gioco per attivarla o disattivarla (build 1.0.2.1).",
+  "Locate larp.exe": "Individua larp.exe",
+  "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.": "Correzione in EV della luminosità dell'immagine finale (da -2,0 a +2,0 EV). Si applica immediatamente senza riavviare."
 } satisfies Record<string, string>
