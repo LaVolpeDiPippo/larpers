@@ -3329,7 +3329,7 @@ async function resetActiveSettingsTab(): Promise<void> {
   let tabLabel = ''
   if (settingsTab === 'graphics') {
     tabLabel = 'Graphics'
-    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields, ...worldFields])
+    launchChanged = resetKeys([...graphicsTabFields, ...postfxFields])
   } else if (settingsTab === 'upscaling') {
     tabLabel = 'Upscaling & Frame Gen'
     launchChanged = resetKeys(upscalingTabFields)
