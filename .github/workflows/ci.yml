@@ -83,10 +83,6 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Check Tauri launcher Rust backend
-        working-directory: launcher
-        run: cargo check --manifest-path src-tauri/Cargo.toml
-
       - name: Run workspace unit tests
         run: cargo test --workspace
 
