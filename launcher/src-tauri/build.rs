@@ -1,5 +1,11 @@
 use std::{env, fs, path::PathBuf};
 
+// LARP has no VODKA-specific retired shader table. Old unsupported pack files
+// are handled by the launcher's foreign-pack audit and cleanup.
+const RETIRED: &[&str] = &[];
+
+const PACK_EXTENSIONS: &[&str] = &["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+
 fn emit_shipped_shaders() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shaders_dir = manifest_dir.join("../../shaders/replace");
@@ -17,7 +23,7 @@ fn emit_shipped_shaders() {
             };
             let shipped = match ext.to_ascii_lowercase().as_str() {
                 "hlsl" => path.with_extension("dxil"),
-                "views" | "interface" => path,
+                ext if ext != "dxil" && PACK_EXTENSIONS.contains(&ext) => path,
                 _ => continue,
             };
             if let Some(name) = shipped.file_name().and_then(|n| n.to_str()) {
@@ -25,24 +31,55 @@ fn emit_shipped_shaders() {
             }
         }
     }
+    // Retired sources may already be gone. Recognize their old files for
+    // cleanup without requiring them in the current release pack.
+    for stem in RETIRED {
+        for ext in PACK_EXTENSIONS {
+            names.push(format!("{stem}.{ext}"));
+        }
+    }
     names.sort();
     names.dedup();
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let mut code = String::from("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
+    let mut code = format!("pub(crate) const PACK_EXTENSIONS: &[&str] = &{PACK_EXTENSIONS:?};\n");
+    code.push_str("pub(crate) const SHIPPED_SHADERS: &[&str] = &[\n");
     for name in &names {
         code.push_str(&format!("    {name:?},\n"));
+    }
+    code.push_str("];\n");
+    code.push_str("pub(crate) const RELEASE_SHADERS: &[&str] = &[\n");
+    for name in &names {
+        if let Some((stem, _)) = name.rsplit_once('.') && !RETIRED.contains(&stem) {
+            code.push_str(&format!("    {name:?},\n"));
+        }
     }
     code.push_str("];\n");
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
 }
 
+/// Loads every static import from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
+/// never from the launcher's folder, where game mods may have left their own
+/// `winmm.dll` or `dxgi.dll`. Windows applies it before `main`, which limits
+/// later loads itself (see src/platform/windows/dll_search.rs).
+fn limit_imports_to_system32() {
+    let target = |key: &str| env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") == "windows" && target("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bin=larp-launcher=/DEPENDENTLOADFLAG:0x800");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.png");
     // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     let id = env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
     println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
+    let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
+    println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
     emit_shipped_shaders();
+    limit_imports_to_system32();
     tauri_build::build();
 }
