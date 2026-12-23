@@ -160,6 +160,8 @@ let pathStates: Record<keyof Paths, PathCheckState> = {
   larpExe: { state: 'missing', detail: 'Checking…' },
   dataDir: { state: 'missing', detail: 'Checking…' },
   cacheDir: { state: 'missing', detail: 'Checking…' },
+  pipelineCacheDir: { state: 'missing', detail: 'Checking…' },
+  fsrDir: { state: 'optional', detail: 'Optional' },
   bindings: { state: 'optional', detail: 'Optional' },
   shaderReplace: { state: 'optional', detail: 'Auto' },
 }
@@ -256,13 +258,22 @@ function isIntelGpu(): boolean {
   return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
 }
 
+function isAmdGpu(): boolean {
+  return Boolean(hardware?.gpu && /\bamd\b|radeon/i.test(hardware.gpu))
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr'
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
+  // Multi-frame FSR is exposed only through the AMD-owned FSR 4.x swap-chain
+  // path. The runtime still clamps the request to output slots it actually gets.
+  const fsrMultiFrameUnavailable =
+    gen === 'fsr' && (!isAmdGpu() || !config.launch.amdFsrFgProxy)
+  if (!xessNonIntel && !fsrMultiFrameUnavailable) return segmentedTitleControls.frame_generation
+  const reason = fsrMultiFrameUnavailable
+    ? !isAmdGpu()
+      ? 'FSR 3×/4× requires a supported AMD Radeon GPU.'
+      : 'Enable AMD Proprietary FSR Swap Chain in Settings → Upscaling to use FSR 3×/4×.'
     : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
@@ -3000,6 +3011,10 @@ async function changePath(key: keyof Paths | 'mfgUnlocker', value: string): Prom
       if (previous) {
         setNotice(t('Data folder changed. Existing saves in "{0}" were not moved — use PC Setup → Import Saves if you want to copy them here.', previous))
       }
+    } else if (key === 'cacheDir' && previous) {
+      setNotice(t('Shader cache path changed. Existing cached shaders remain in "{0}" and were not moved.', previous))
+    } else if (key === 'pipelineCacheDir' && previous) {
+      setNotice(t('Pipeline cache path changed. Existing cached pipelines remain in "{0}" and were not moved.', previous))
     }
     if (key === 'bindings' || key === 'gameDir') {
       bindingsState = undefined
