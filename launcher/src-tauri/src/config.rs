@@ -456,6 +456,16 @@ pub fn detect_paths(paths: &mut Paths, base: &Path) -> bool {
         }
     }
 
+    if (paths.bindings.as_os_str().is_empty() || !paths.bindings.is_file())
+        && valid_game_dir(&paths.game_dir)
+    {
+        let candidate = paths.game_dir.join("bindings.ini");
+        if candidate.is_file() {
+            paths.bindings = canonical_or_original(candidate);
+            changed = true;
+        }
+    }
+
     let local_data = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| base.to_owned());
