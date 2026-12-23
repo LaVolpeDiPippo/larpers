@@ -367,35 +367,35 @@ process_contract, managed_count = re.subn(
 )
 if managed_count != 1:
     raise SystemExit("Could not replace the stale VODKA managed-environment snapshot")
-old_managed_map = \'\'\'                let mut expected: BTreeMap<_, _> = MANAGED
+old_managed_map = '''                let mut expected: BTreeMap<_, _> = MANAGED
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
-\'\'\'
-new_managed_map = \'\'\'                let mut expected: BTreeMap<_, _> = MANAGED_LARP_ENV_KEYS
+'''
+new_managed_map = '''                let mut expected: BTreeMap<_, _> = MANAGED_LARP_ENV_KEYS
                     .iter()
                     .copied()
                     .chain(SETTINGS.iter().filter_map(|def| def.env))
                     .map(|key| (key.to_owned(), None))
                     .collect();
-\'\'\'
+'''
 if old_managed_map not in process_contract:
     raise SystemExit("Could not find the managed-environment expected map")
 process_contract = process_contract.replace(old_managed_map, new_managed_map, 1)
-old_custom_play = \'\'\'        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
-\'\'\'
-new_custom_play = \'\'\'        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+old_custom_play = '''        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+'''
+new_custom_play = '''        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
         ("LARP_DSTORAGE_ORDERING", "weighted"),
-\'\'\'
+'''
 if old_custom_play not in process_contract:
     raise SystemExit("Could not add the DirectStorage setting to the Play snapshot")
 process_contract = process_contract.replace(old_custom_play, new_custom_play, 1)
-old_profile_probe = \'\'\'        &["nvprofile"],
+old_profile_probe = '''        &["nvprofile"],
         Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
-\'\'\'
-new_profile_probe = \'\'\'        &["nvprofile"],
+'''
+new_profile_probe = '''        &["nvprofile"],
         Env::from([("LARP_LOG", "info"), ("LARP_LOG_MODE", "normal"), ("NO_COLOR", "1")]),
-\'\'\'
+'''
 if old_profile_probe not in process_contract:
     raise SystemExit("Could not add the logging mode to the NVIDIA profile probe snapshot")
 process_contract = process_contract.replace(old_profile_probe, new_profile_probe, 1)
@@ -435,32 +435,32 @@ profiles_text = profiles_text.replace(
     'assert!(contents.contains("frame_warp = on"));',
     1,
 )
-old_switch_assertions = \'\'\'        assert!(config.launch.vsync);
+old_switch_assertions = '''        assert!(config.launch.vsync);
         assert_eq!(values["frame_warp"], "on");
         assert_eq!(values["upscaler"], "dlss");
-\'\'\'
-new_switch_assertions = \'\'\'        assert!(config.launch.vsync);
+'''
+new_switch_assertions = '''        assert!(config.launch.vsync);
         assert!(!values.contains_key("frame_warp"));
         assert_eq!(values["upscaler"], "dlss");
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains("frame_warp = on"));
         assert!(contents.contains("custom = preserved"));
-\'\'\'
+'''
 if old_switch_assertions not in profiles_text:
     raise SystemExit("Could not adapt unknown legacy INI preservation assertions")
 profiles_text = profiles_text.replace(old_switch_assertions, new_switch_assertions, 1)
-old_bad_setting = \'\'\'                r#"{"launch":{},"settings":{"crowd_density":"55%"}}"#,
+old_bad_setting = '''                r#"{"launch":{},"settings":{"crowd_density":"55%"}}"#,
                 "invalid",
                 "settings.crowd_density",
                 r#""55%""#,
                 r#""65%""#,
-\'\'\'
-new_bad_setting = \'\'\'                r#"{"launch":{},"settings":{"hud_scale":"55%"}}"#,
+'''
+new_bad_setting = '''                r#"{"launch":{},"settings":{"hud_scale":"55%"}}"#,
                 "invalid",
                 "settings.hud_scale",
                 r#""55%""#,
                 r#""75%""#,
-\'\'\'
+'''
 if old_bad_setting not in profiles_text:
     raise SystemExit("Could not replace the VODKA-only profile import validation fixture")
 profiles_text = profiles_text.replace(old_bad_setting, new_bad_setting, 1)
