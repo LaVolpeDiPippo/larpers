@@ -353,6 +353,15 @@ process_contract_rs.write_text(process_contract, encoding="utf-8", newline="\n")
 # The imported process helper's user-facing validation must name the LARP core.
 patch_file("process/runtimes.rs", [
     ("The VODKA executable needs a parent directory", "The LARP executable needs a parent directory", "LARP executable validation"),
+    ('matches!(self.generator, DEFAULT | "dlss")', 'matches!(self.generator, crate::settings::DEFAULT | "dlss")', "qualified LARP default frame-generation setting"),
+])
+patch_file("window_state.rs", [
+    ("let colorref = theme", "let colorref: u32 = theme", "caption color type"),
+])
+patch_file("main.rs", [
+    ("benchmark::run_directory(&state.base, &id).and_then(|dir| open_directory(&dir))",
+     "benchmark::run_directory(&state.base, &id).and_then(|dir| open_directory(dir.as_path()))",
+     "benchmark run directory path type"),
 ])
 patch_file("process/tests_launch.rs", [
     ("Check the VODKA core in Settings → Launcher → Folders.", "Check the LARP core in Settings → Launcher → Folders.", "LARP runner diagnostic"),
