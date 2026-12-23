@@ -77,24 +77,6 @@ jobs:
             }
           }
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install Tauri launcher dependencies
-        working-directory: launcher
-        run: pnpm install --frozen-lockfile
-
-      - name: Build Tauri launcher frontend
-        working-directory: launcher
-        run: pnpm build
-
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -114,14 +96,17 @@ jobs:
       - name: Check diagnostics feature build
         run: cargo check -p larp --features diagnostics
 
-      - name: Build release binary
-        run: cargo build --release -p larp
+      - name: Build x86-64-v3 and Zen 5 release binaries
+        shell: pwsh
+        run: ./scripts/build-zen5.ps1
 
       - name: Upload tested Windows binary (7-day artifact)
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')
         uses: actions/upload-artifact@v4
         with:
           name: larp-${{ github.ref_name }}-${{ github.sha }}
-          path: target/release/larp.exe
+          path: |
+            target/release/larp.exe
+            target/release/larp-znver5.exe
           retention-days: 7
           if-no-files-found: error

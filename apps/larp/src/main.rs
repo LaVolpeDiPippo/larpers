@@ -41,6 +41,29 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// mimalloc v3 defaults adapted from the VODKA RDNA build. Faster purging
+// bounds retained Rust heap pages; commit-on-demand limits idle commit charge.
+// The title's CRT allocator, VirtualAlloc calls and D3D12 driver heaps are
+// unaffected. Environment settings still override these defaults.
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+#[cfg(windows)]
+fn tune_allocator() {
+    // SAFETY: valid mimalloc v3 option ids for the pinned mimalloc dependency.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -148,6 +171,9 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Internal compatibility probe used by the native launcher.
+    #[command(hide = true)]
+    CheckZnver5,
     /// Warm recorded shader translations and D3D12 pipelines offline, without loading the game.
     Preload,
     /// Scan game files and warm the persistent shader-translation cache (does not build pipelines).
@@ -196,6 +222,8 @@ enum Console {
 static BUILD_ID: &str = concat!("LARP-BUILD-ID:", env!("LARP_BUILD_ID"), ";");
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    tune_allocator();
     std::hint::black_box(BUILD_ID);
     agility::choose();
     larp_core::logging::init();
@@ -279,6 +307,13 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::CheckZnver5 => {
+            if larp_core::cpu::supports_znver5() {
+                Ok(())
+            } else {
+                std::process::exit(2);
+            }
         }
         Command::Preload => {
             #[cfg(windows)]

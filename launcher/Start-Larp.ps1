@@ -12,6 +12,8 @@ $script:ProgressFile = $null
 $script:LogDirectory = ''
 $script:RuntimeLog = ''
 $script:ConsoleLog = ''
+$script:BuildIdCache = @{}
+$script:Zen5SelectionReason = ''
 $script:LogModeValues = @('off','normal','ultimate')
 $script:DStorageOrderingValues = @('weighted','fifo')
 $gameExeName = 'game_scarlett_master.exe'
@@ -25,6 +27,81 @@ function Find-LarpExecutable {
     foreach ($path in $paths) { if (Test-Path -LiteralPath $path -PathType Leaf) { return (Resolve-Path -LiteralPath $path).Path } }
     return ''
 }
+
+# Scan a release marker in bounded chunks: executables can be tens of MiB, and
+# the launcher must not read them into memory just to validate a sibling build.
+function Get-LarpBuildId([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $meta = Get-Item -LiteralPath $Path -ErrorAction Stop
+        $cacheKey = '{0}|{1}|{2}' -f $meta.FullName,$meta.Length,$meta.LastWriteTimeUtc.Ticks
+        if ($script:BuildIdCache.ContainsKey($cacheKey)) { return $script:BuildIdCache[$cacheKey] }
+
+        $stream = [System.IO.File]::OpenRead($meta.FullName)
+        $found = $null
+        $ambiguous = $false
+        $carry = ''
+        $buffer = New-Object byte[] 65536
+        try {
+            while (($read = $stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+                $chunk = [System.Text.Encoding]::ASCII.GetString($buffer,0,$read)
+                $combined = $carry + $chunk
+                foreach ($match in [regex]::Matches($combined,'LARP-BUILD-ID:([0-9a-f]{12}-[0-9]{14});')) {
+                    $id = $match.Groups[1].Value
+                    if ($null -ne $found -and $found -cne $id) {
+                        $ambiguous = $true
+                        break
+                    }
+                    $found = $id
+                }
+                if ($ambiguous) { break }
+                $keep = [Math]::Min(128,$combined.Length)
+                $carry = $combined.Substring($combined.Length-$keep)
+            }
+        } finally {
+            $stream.Dispose()
+        }
+        if ($ambiguous) { $found = $null }
+        $script:BuildIdCache[$cacheKey] = $found
+        return $found
+    } catch {
+        return $null
+    }
+}
+
+function Get-LaunchExecutable([string]$Configured) {
+    $script:Zen5SelectionReason = ''
+    $general = (Resolve-Path -LiteralPath $Configured -ErrorAction Stop).Path
+    if ([System.IO.Path]::GetFileName($general) -ine 'larp.exe') { return $general }
+
+    $zen5 = Join-Path (Split-Path -Parent $general) 'larp-znver5.exe'
+    if (-not (Test-Path -LiteralPath $zen5 -PathType Leaf)) { return $general }
+
+    # The generic binary performs the same feature checks as the Rust target.
+    # Older builds without this private command fail closed to the generic exe.
+    $compatible = $false
+    try {
+        $null = & $general 'check-znver5' 2>$null
+        $compatible = ($LASTEXITCODE -eq 0)
+    } catch {
+        $compatible = $false
+    }
+    if (-not $compatible) {
+        $script:Zen5SelectionReason = 'Build Zen 5 non selezionata: CPU/OS non compatibile; uso x86-64-v3.'
+        return $general
+    }
+
+    $generalId = Get-LarpBuildId $general
+    $zen5Id = Get-LarpBuildId $zen5
+    if ($null -eq $generalId -or $null -eq $zen5Id -or $generalId -cne $zen5Id) {
+        $script:Zen5SelectionReason = 'Build Zen 5 non selezionata: gli eseguibili non hanno lo stesso identificativo di release.'
+        return $general
+    }
+
+    $script:Zen5SelectionReason = 'CPU Zen 5 e istruzioni OS verificate: uso larp-znver5.exe.'
+    return $zen5
+}
+
 function Find-GameFolder([string]$Saved) {
     $candidates = @($Saved)
     $legacy = Join-Path $script:Root 'game-dir.txt'
@@ -564,14 +641,15 @@ function Start-Larp([bool]$Preload) {
     try {
         $settings=Read-Settings
         if ([string]::IsNullOrWhiteSpace($settings.LarpExecutable) -or -not (Test-Path -LiteralPath $settings.LarpExecutable -PathType Leaf)) { throw 'larp.exe non trovato: selezionalo nel primo campo.' }
+        $launchExe = Get-LaunchExecutable $settings.LarpExecutable
         if (-not $Preload -and -not (Test-GameFolder $settings.GameDirectory)) { throw "La cartella scelta deve contenere $gameExeName." }
         foreach ($path in @($settings.CacheDirectory,$settings.DataDirectory,$settings.PipelineDirectory)) {
             if ([string]::IsNullOrWhiteSpace($path)) { throw 'Imposta i percorsi cache, pipeline e dati.' }
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { New-Item -ItemType Directory -Path $path -Force | Out-Null }
         }
         Save-Settings
-        Ensure-D3D12AgilityRuntime $settings.LarpExecutable
-        if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory $settings.LarpExecutable }
+        Ensure-D3D12AgilityRuntime $launchExe
+        if (-not $Preload) { Write-FsrSdkDiagnostics $settings.FsrDirectory $launchExe }
         $env:LARP_ROOT=$script:Root
         if (-not $Preload -and -not [string]::IsNullOrWhiteSpace($settings.GameDirectory)) { $env:LARP_GAME_DIR=$settings.GameDirectory }
         else { Remove-Item Env:\LARP_GAME_DIR -ErrorAction SilentlyContinue }
@@ -729,26 +807,29 @@ function Start-Larp([bool]$Preload) {
             $progressLabel.Text = 'Preload: preparazione del catalogo pipeline...'
             $status.Text = 'LARP: precaricamento offline avviato.'
             $argsList=@('preload')
-            $commandText='larp.exe preload (offline, senza caricare il gioco)'
+            $commandText=([System.IO.Path]::GetFileName($launchExe) + ' preload (offline, senza caricare il gioco)')
         } else {
             $script:ProgressFile = $null
             Remove-Item Env:\LARP_PRELOAD_PROGRESS_FILE -ErrorAction SilentlyContinue
             $consoleName=if ($console.SelectedIndex -eq 1) {'series-x'} else {'series-s'}
             $game=Join-Path $settings.GameDirectory $gameExeName
             $argsList=@('run',('"'+$game+'"'),'--console',$consoleName,'--execute')
-            $commandText='larp.exe run "' + $game + '" --console ' + $consoleName + ' --execute'
+            $commandText=([System.IO.Path]::GetFileName($launchExe) + ' run "' + $game + '" --console ' + $consoleName + ' --execute')
         }
         $script:LogDirectory = Get-LarpLogDirectory
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $runtimePrefix = if ($settings.LogMode -eq 'ultimate') { 'ulog' } else { 'log' }
         $script:ConsoleLog = Join-Path $script:LogDirectory "larp-console-$stamp.log"
         $script:RuntimeLog = Join-Path $script:LogDirectory "$runtimePrefix-$stamp.log"
-        $script:Process=Start-Process -FilePath $settings.LarpExecutable -ArgumentList $argsList -WorkingDirectory $script:Root -RedirectStandardOutput $script:ConsoleLog -RedirectStandardError $script:RuntimeLog -PassThru
+        $script:Process=Start-Process -FilePath $launchExe -ArgumentList $argsList -WorkingDirectory $script:Root -RedirectStandardOutput $script:ConsoleLog -RedirectStandardError $script:RuntimeLog -PassThru
         $timer.Start()
         $preload.Enabled=$false
         $launch.Enabled=$false
         $taskName=if ($Preload) {'precaricamento offline shader/pipeline'} else {'gioco'}
         $status.Text="LARP: $taskName avviato (PID $($script:Process.Id))."
+        if (-not [string]::IsNullOrWhiteSpace($script:Zen5SelectionReason)) {
+            $log.AppendText($script:Zen5SelectionReason + [Environment]::NewLine)
+        }
         $log.AppendText('Avviato: ' + $commandText + [Environment]::NewLine)
         $log.AppendText("Log runtime: $script:RuntimeLog`r`nLog console: $script:ConsoleLog`r`n")
         if ($Preload) { $log.AppendText("Il gioco NON e' stato avviato ne' mappato. Al completamento premi Avvia LARP." + [Environment]::NewLine) }

@@ -400,6 +400,58 @@ pub fn tuning() -> Tuning {
     })
 }
 
+
+/// Whether this CPU can safely run the separately compiled `znver5` binary.
+/// This checks both the AMD family and the instruction-state support exposed
+/// by Windows; AVX-512 alone is not sufficient for the compiler target.
+fn is_amd_zen5_family(vendor: Vendor, family: u32) -> bool {
+    vendor == Vendor::Amd && family >= 0x1A
+}
+
+/// Whether the current CPU and OS can run a `-C target-cpu=znver5` build.
+/// Keep the general x86-64-v3 executable as the fallback on every other host.
+pub fn supports_znver5() -> bool {
+    let cpu = profile();
+    is_amd_zen5_family(cpu.vendor, cpu.family) && has_znver5_target_features()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_znver5_target_features() -> bool {
+    use std::arch::is_x86_feature_detected as has;
+    has!("avx512f")
+        && has!("avx512bw")
+        && has!("avx512cd")
+        && has!("avx512dq")
+        && has!("avx512vl")
+        && has!("avx512bf16")
+        && has!("avx512bitalg")
+        && has!("avx512ifma")
+        && has!("avx512vbmi")
+        && has!("avx512vbmi2")
+        && has!("avx512vnni")
+        && has!("avx512vp2intersect")
+        && has!("avx512vpopcntdq")
+        && has!("avxvnni")
+        && has!("gfni")
+        && has!("vaes")
+        && has!("vpclmulqdq")
+        && has!("adx")
+        && has!("aes")
+        && has!("pclmulqdq")
+        && has!("rdrand")
+        && has!("rdseed")
+        && has!("sha")
+        && has!("sse4a")
+        && has!("xsavec")
+        && has!("xsaveopt")
+        && has!("xsaves")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn has_znver5_target_features() -> bool {
+    false
+}
+
 fn logical_processors() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get())
 }
@@ -819,6 +871,15 @@ mod tests {
         let half = scale_topology(full, 12);
         assert_eq!(half.logical, 12);
         assert_eq!(half.p_cores + half.e_cores + half.smt_cores, 12);
+    }
+
+    #[test]
+    fn znver5_probe_requires_amd_family_1a_or_later() {
+        assert!(is_amd_zen5_family(Vendor::Amd, 0x1A));
+        assert!(is_amd_zen5_family(Vendor::Amd, 0x1B));
+        assert!(!is_amd_zen5_family(Vendor::Amd, 0x19));
+        assert!(!is_amd_zen5_family(Vendor::Intel, 0x1A));
+        assert!(!is_amd_zen5_family(Vendor::Other, 0x1A));
     }
 
     #[test]
