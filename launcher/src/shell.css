@@ -1220,6 +1220,14 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   border-color: var(--line);
 }
 
+.adv-section-head {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
 .adv-section-title {
   padding: 22px 0 8px;
 }
