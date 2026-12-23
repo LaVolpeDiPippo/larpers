@@ -399,6 +399,19 @@ new_profile_probe = '''        &["nvprofile"],
 if old_profile_probe not in process_contract:
     raise SystemExit("Could not add the logging mode to the NVIDIA profile probe snapshot")
 process_contract = process_contract.replace(old_profile_probe, new_profile_probe, 1)
+old_profile_action = '''                    Kind::Profile,
+                    "full",
+                    false,
+                    Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
+'''
+new_profile_action = '''                    Kind::Profile,
+                    "full",
+                    false,
+                    Env::from([("LARP_LOG", "info"), ("LARP_LOG_MODE", "normal"), ("NO_COLOR", "1")]),
+'''
+if old_profile_action not in process_contract:
+    raise SystemExit("Could not update the Profile action logging-mode expectation")
+process_contract = process_contract.replace(old_profile_action, new_profile_action, 1)
 process_contract_rs.write_text(process_contract, encoding="utf-8", newline="\n")
 
 # The imported process helper's user-facing validation must name the LARP core.
@@ -471,7 +484,7 @@ patch_file("tests_contract.rs", [
      '"gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "", "pipelineCacheDir": "", "fsrDir": "", "dlssDir": "",',
      "LARP path wire defaults"),
     ('"allowTearing": true, "vsync": false, "asyncCompute": true,',
-     '"allowTearing": true, "vsync": false, "asyncCompute": true,\n            "amdFsrFgProxy": false, "descriptorStripes": 0, "dstorageOrdering": "weighted",\n            "logMode": "normal", "pipelineHoldDrawn": false, "preloadThreads": "automatic",',
+     '"allowTearing": true, "vsync": false, "asyncCompute": true,\n            "amdFsrFgProxy": false, "antiLag2": false, "descriptorStripes": 0, "dstorageOrdering": "weighted",\n            "logMode": "normal", "pipelineHoldDrawn": false, "preloadThreads": "automatic",',
      "LARP launch wire defaults"),
     ('data_dir: base.join("data"),\n                    cache_dir: base.join("cache"),\n                    ..Paths::default()',
      'data_dir: base.join("data"),\n                    cache_dir: base.join("cache"),\n                    pipeline_cache_dir: base.join("cache").join("pipelines"),\n                    ..Paths::default()',
