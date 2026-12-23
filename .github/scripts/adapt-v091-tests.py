@@ -209,6 +209,12 @@ patch_file("platform/windows/shortcut.rs", [
     ('pub(crate) const NAME: &str = "VODKA.lnk";', 'pub(crate) const NAME: &str = "LARP.lnk";', "Windows shortcut name"),
     ('pub(crate) const ALTERNATE: Option<&str> = Some("VODKA (quick play).lnk");', 'pub(crate) const ALTERNATE: Option<&str> = Some("LARP (quick play).lnk");', "Windows quick-play shortcut name"),
     ('const PLAY: &str = "Play VODKA";', 'const PLAY: &str = "Play LARP";', "Windows quick-play description"),
+    ('if Path::new(&string(&target)) != exe {',
+     'if !same_file::is_same_file(Path::new(&string(&target)), exe).unwrap_or(false) {',
+     "Windows shortcut target file identity"),
+    ('Ok((Path::new(&string(&icon)) == exe\n                && index == 0\n                && Some(Path::new(&string(&folder))) == exe.parent()',
+     'Ok((same_file::is_same_file(Path::new(&string(&icon)), exe).unwrap_or(false)\n                && index == 0\n                && exe.parent().is_some_and(|parent| same_file::is_same_file(Path::new(&string(&folder)), parent).unwrap_or(false))',
+     "Windows shortcut icon and working-directory identity"),
 ])
 patch_file("platform/linux/shortcut.rs", [
     ('pub(crate) const NAME: &str = "VODKA.desktop";', 'pub(crate) const NAME: &str = "LARP.desktop";', "Linux shortcut name"),
@@ -294,6 +300,7 @@ hardware_test = hardware_text[hardware_test_start:hardware_test_end]
 for old, new in [
     ('Some((3840, 2400)), "1920x1200", "3840x2400"', 'Some((3840, 2400)), "2560x1440", "3840x2160"'),
     ('Some((2880, 1800)), "1920x1200", "2560x1600"', 'Some((2880, 1800)), "2560x1440", "2560x1440"'),
+    ('Some((2880, 1920)), "2560x1440", "2560x1600"', 'Some((2880, 1920)), "2560x1440", "2560x1440"'),
     ('Some((2160, 1440)), "1920x1200", "1920x1200"', 'Some((2160, 1440)), "1920x1080", "1920x1080"'),
     ('Some((1600, 1200)), "1280x800", "1280x800"', 'Some((1600, 1200)), "1280x720", "1280x720"'),
     ('Some((1440, 1080)), "1280x800", "1280x800"', 'Some((1440, 1080)), "1280x720", "1280x720"'),
@@ -348,6 +355,50 @@ play_new = '''        ("LARP_DS_TRIGGER_STRENGTH", "strong"),
 if play_old not in process_contract:
     raise SystemExit("Could not update the Play DirectStorage ordering fixture")
 process_contract = process_contract.replace(play_old, play_new, 1)
+# VODKA 0.9.1's contract snapshot predates LARP's DirectStorage-order setting
+# and includes title variables that LARP does not manage. Assert the exact
+# managed set exported by the LARP runtime and its settings catalog.
+process_contract, managed_count = re.subn(
+    r"// Independent snapshot, including launch settings supplied by the shared title schema\\nconst MANAGED: &str = \".*?\";\\n\\n",
+    "// Independent snapshot: every LARP-managed declaration must be cleared before launch.\\n",
+    process_contract,
+    count=1,
+    flags=re.S,
+)
+if managed_count != 1:
+    raise SystemExit("Could not replace the stale VODKA managed-environment snapshot")
+old_managed_map = \'\'\'                let mut expected: BTreeMap<_, _> = MANAGED
+                    .split_whitespace()
+                    .map(|key| (format!("LARP_{key}"), None))
+                    .collect();
+\'\'\'
+new_managed_map = \'\'\'                let mut expected: BTreeMap<_, _> = MANAGED_LARP_ENV_KEYS
+                    .iter()
+                    .copied()
+                    .chain(SETTINGS.iter().filter_map(|def| def.env))
+                    .map(|key| (key.to_owned(), None))
+                    .collect();
+\'\'\'
+if old_managed_map not in process_contract:
+    raise SystemExit("Could not find the managed-environment expected map")
+process_contract = process_contract.replace(old_managed_map, new_managed_map, 1)
+old_custom_play = \'\'\'        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+\'\'\'
+new_custom_play = \'\'\'        ("LARP_DS_TRIGGER_STRENGTH", "weak"),
+        ("LARP_DSTORAGE_ORDERING", "weighted"),
+\'\'\'
+if old_custom_play not in process_contract:
+    raise SystemExit("Could not add the DirectStorage setting to the Play snapshot")
+process_contract = process_contract.replace(old_custom_play, new_custom_play, 1)
+old_profile_probe = \'\'\'        &["nvprofile"],
+        Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
+\'\'\'
+new_profile_probe = \'\'\'        &["nvprofile"],
+        Env::from([("LARP_LOG", "info"), ("LARP_LOG_MODE", "normal"), ("NO_COLOR", "1")]),
+\'\'\'
+if old_profile_probe not in process_contract:
+    raise SystemExit("Could not add the logging mode to the NVIDIA profile probe snapshot")
+process_contract = process_contract.replace(old_profile_probe, new_profile_probe, 1)
 process_contract_rs.write_text(process_contract, encoding="utf-8", newline="\n")
 
 # The imported process helper's user-facing validation must name the LARP core.
@@ -368,6 +419,9 @@ patch_file("process/tests_launch.rs", [
 ])
 patch_file("config.rs", [
     ("Choose a folder outside the VODKA source tree", "Choose a folder outside the LARP source tree", "LARP source-tree path validation"),
+    ('(serde_json::json!({}), "frame_warp = on\\n", "Profile 1"),',
+     '(serde_json::json!({}), "upscaler = dlss\\n", "Profile 1"),',
+     "LARP-supported profile migration fixture"),
 ])
 
 # Preserve unmanaged legacy INI keys when profiles change. LARP's runtime may
@@ -381,7 +435,71 @@ profiles_text = profiles_text.replace(
     'assert!(contents.contains("frame_warp = on"));',
     1,
 )
+old_switch_assertions = \'\'\'        assert!(config.launch.vsync);
+        assert_eq!(values["frame_warp"], "on");
+        assert_eq!(values["upscaler"], "dlss");
+\'\'\'
+new_switch_assertions = \'\'\'        assert!(config.launch.vsync);
+        assert!(!values.contains_key("frame_warp"));
+        assert_eq!(values["upscaler"], "dlss");
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("frame_warp = on"));
+        assert!(contents.contains("custom = preserved"));
+\'\'\'
+if old_switch_assertions not in profiles_text:
+    raise SystemExit("Could not adapt unknown legacy INI preservation assertions")
+profiles_text = profiles_text.replace(old_switch_assertions, new_switch_assertions, 1)
+old_bad_setting = \'\'\'                r#"{"launch":{},"settings":{"crowd_density":"55%"}}"#,
+                "invalid",
+                "settings.crowd_density",
+                r#""55%""#,
+                r#""65%""#,
+\'\'\'
+new_bad_setting = \'\'\'                r#"{"launch":{},"settings":{"hud_scale":"55%"}}"#,
+                "invalid",
+                "settings.hud_scale",
+                r#""55%""#,
+                r#""75%""#,
+\'\'\'
+if old_bad_setting not in profiles_text:
+    raise SystemExit("Could not replace the VODKA-only profile import validation fixture")
+profiles_text = profiles_text.replace(old_bad_setting, new_bad_setting, 1)
 profiles_rs.write_text(profiles_text, encoding="utf-8", newline="\n")
+
+patch_file("tests_contract.rs", [
+    ('"gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "",',
+     '"gameDir": "", "larpExe": "", "dataDir": "", "cacheDir": "", "pipelineCacheDir": "", "fsrDir": "", "dlssDir": "",',
+     "LARP path wire defaults"),
+    ('"allowTearing": true, "vsync": false, "asyncCompute": true,',
+     '"allowTearing": true, "vsync": false, "asyncCompute": true,\n            "amdFsrFgProxy": false, "descriptorStripes": 0, "dstorageOrdering": "weighted",\n            "logMode": "normal", "pipelineHoldDrawn": false, "preloadThreads": "automatic",',
+     "LARP launch wire defaults"),
+    ('data_dir: base.join("data"),\n                    cache_dir: base.join("cache"),\n                    ..Paths::default()',
+     'data_dir: base.join("data"),\n                    cache_dir: base.join("cache"),\n                    pipeline_cache_dir: base.join("cache").join("pipelines"),\n                    ..Paths::default()',
+     "default pipeline-cache path"),
+    ('fs::write(install.join("vodka-portable.txt"), "").unwrap();',
+     'fs::write(install.join("larp-portable.txt"), "").unwrap();',
+     "LARP portable marker fixture"),
+    ('fs::write(install.join("vodka.exe"), "").unwrap();',
+     'fs::write(install.join("larp.exe"), "").unwrap();',
+     "LARP core fixture beside portable launcher"),
+    ('fs::write(game.join("vodka.exe"), "").unwrap();',
+     'fs::write(game.join("larp.exe"), "").unwrap();',
+     "LARP core fixture beside game"),
+    ('larp_exe: install.join("vodka.exe"),\n                    bindings: game.join("bindings.ini"),\n                    data_dir: game.join("data"),\n                    cache_dir: install.join("cache"),',
+     'larp_exe: install.join("larp.exe"),\n                    bindings: game.join("bindings.ini"),\n                    data_dir: game.join("data"),\n                    cache_dir: install.join("cache"),\n                    pipeline_cache_dir: install.join("cache").join("pipelines"),',
+     "portable install expected paths"),
+    ('larp_exe: root.join("game/bin/larp.exe"),\n                    data_dir: root.join("profile"),\n                    cache_dir: root.join("warm cache"),',
+     'larp_exe: root.join("game").join("bin").join("larp.exe"),\n                    data_dir: root.join("profile"),\n                    cache_dir: root.join("warm cache"),\n                    pipeline_cache_dir: root.join("warm cache").join("pipelines"),',
+     "environment path normalization and pipeline cache"),
+])
+patch_file("main.rs", [
+    ('dir.join("vodka-portable.txt").is_file()',
+     '(dir.join("larp-portable.txt").is_file() || dir.join("vodka-portable.txt").is_file())',
+     "LARP portable marker with legacy marker compatibility"),
+    ('let marker = dir.join("vodka-portable.txt");',
+     'let marker = dir.join("larp-portable.txt");',
+     "LARP portable marker test"),
+])
 
 # Ignore only tests that assert VODKA-only behavior or assets absent from
 # LARP's runtime/schema. Keep generic file safety, path, logging and env tests.
@@ -395,11 +513,15 @@ def ignore_test(name, reason):
         while index < len(lines):
             if lines[index].lstrip().startswith(needle):
                 prefix = lines[max(0, index - 10):index]
-                if not any("#[test]" in line for line in prefix):
+                test_positions = [i for i, line in enumerate(prefix) if "#[test]" in line]
+                if not test_positions:
                     index += 1
                     continue
                 found = True
-                if any("#[ignore" in line for line in prefix):
+                # Only attributes after this function's own #[test] belong to it.
+                # An ignored neighbouring test must not suppress this annotation.
+                own_attributes = prefix[test_positions[-1] + 1:]
+                if any("#[ignore" in line for line in own_attributes):
                     index += 1
                     continue
                 indent = lines[index][:len(lines[index]) - len(lines[index].lstrip())]
