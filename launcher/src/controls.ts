@@ -487,6 +487,9 @@ export const graphicsTabFields: string[] = [
   'display_mode',
   'hdr',
   'resolution',
+  'hud_placement',
+  'hud_scale',
+  'exposure',
   'ultrawide',
   'allowTearing',
   'vsync',
@@ -502,6 +505,8 @@ export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'ds
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
+  // The runtime's first-person camera toggle is bound to F7 in-game.
+  'first_person',
   'motion_blur',
   'depth_of_field',
   'vignette',
@@ -529,7 +534,7 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'shaderReplace', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
@@ -562,6 +567,7 @@ export const logFields: string[] = ['logMode']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
+  first_person: 'First-person camera on foot and in vehicles. Press F7 to toggle it in game (build 1.0.2.1).',
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
