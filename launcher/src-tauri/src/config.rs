@@ -228,8 +228,12 @@ impl Config {
                 [
                     dir.join("larp.exe"),
                     dir.join("bin").join("larp.exe"),
+                    dir.join("target").join("release").join("larp.exe"),
+                    dir.join("target").join("debug").join("larp.exe"),
                     dir.join("vodka.exe"),
                     dir.join("bin").join("vodka.exe"),
+                    dir.join("target").join("release").join("vodka.exe"),
+                    dir.join("target").join("debug").join("vodka.exe"),
                 ]
             })
             .find(|file| file.is_file())

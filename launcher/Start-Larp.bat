@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0.."
 set "TAURI_LAUNCHER="
 
 for %%P in (
