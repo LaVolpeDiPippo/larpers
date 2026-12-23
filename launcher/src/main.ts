@@ -1078,7 +1078,7 @@ function renderFirstRunSetup(): string {
           <div class="step-copy">
             <strong>${tx('Locate larp.exe')}</strong>
             <small class="${pathStates.larpExe.state === 'error' ? 'bad' : ''}">${esc(
-              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? backendText(pathStates.larpExe.detail) : t('Found automatically when placed beside the launcher'),
+              step2Done ? config.paths.larpExe : pathStates.larpExe.state === 'error' ? backendText(pathStates.larpExe.detail) : t('Use Detect Paths Automatically in Game & Paths'),
             )}</small>
           </div>
           <button type="button" class="btn ${step2Done ? 'sm' : step1Done ? 'primary sm' : 'sm'}" data-pick="larpExe">
@@ -2274,7 +2274,7 @@ function drawSettingsTabContent(): void {
         </div>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
-          <div class="setting-row">
+          ${isNvidiaGpu() ? `          <div class="setting-row">
             <div class="setting-info">
               <div class="setting-label-row">
                 <span class="setting-label">${tx('NVIDIA Driver Shader Profile')}</span>
@@ -2284,7 +2284,7 @@ function drawSettingsTabContent(): void {
             <div class="setting-control-cell">
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>${tx('Apply NV Profile')}</span></button>
             </div>
-          </div>
+          </div>` : ''}
         </div>
       </div>`
     updateChrome()
