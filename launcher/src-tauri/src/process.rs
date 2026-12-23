@@ -425,8 +425,13 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind, log_file: Option<&P
     }
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LARP_DATA_DIR", data);
-    let dlss_dir = resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
-        .unwrap_or_else(|| root.join("dlss"));
+    let dlss_dir = if !paths.dlss_dir.as_os_str().is_empty() {
+        config::validate_path("dlssDir", &paths.dlss_dir)?;
+        paths.dlss_dir.clone()
+    } else {
+        resolve_runtime_dir(root, &paths.game_dir, "dlss", "nvngx_dlss.dll")
+            .unwrap_or_else(|| root.join("dlss"))
+    };
     let fsr_dir = if !paths.fsr_dir.as_os_str().is_empty() {
         config::validate_path("fsrDir", &paths.fsr_dir)?;
         paths.fsr_dir.clone()
