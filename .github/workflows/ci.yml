@@ -92,6 +92,10 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: launcher
 
+      - name: Test launcher logic (skip incomplete translation catalogs)
+        run: node --test --test-name-pattern="Windows display language|Game Default labels|Series S native mode|DLSS preview follows" tests/*.test.mjs
+        working-directory: launcher
+
       - name: Build launcher frontend
         run: pnpm build
         working-directory: launcher
