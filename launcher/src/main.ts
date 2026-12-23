@@ -2268,7 +2268,10 @@ function drawSettingsTabContent(): void {
         ${gameTabLaunchFields.map(renderFieldByKey).join('')}
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
+        <div class="adv-section-head">
+          <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
+          <button type="button" class="btn sm" data-action="detect-paths">${icons.refresh}<span>${tx('Detect Paths Automatically')}</span></button>
+        </div>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
@@ -2314,8 +2317,7 @@ function drawSettingsTabContent(): void {
 
   const engineHtml = filterKeys(advancedEngineFields, 'Engine & Performance Tuning', 'engine performance tuning')
   const overridesHtml =
-    filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker') +
-    (matches('shader replacements folder override', 'shaderReplace', t('Shader Replacements Folder')) ? renderPathSettingRow('shaderReplace') : '')
+    filterKeys(advancedOverrideFields, 'Overrides & Entitlements', 'overrides entitlements mfg unlocker')
 
   const advancedDefs = [...definitions.values()].filter(def => def.advanced)
   let untestedCount = 0
@@ -3672,6 +3674,27 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       await installRuntimeIds(toInstall)
       if (isNvidiaGpu()) {
         applyBestPreset()
+      }
+      break
+    }
+    case 'detect-paths': {
+      if (triggerBtn) triggerBtn.disabled = true
+      try {
+        const detected = await invoke<Config>('detect_paths', { config })
+        config = detected
+        await refreshReady()
+        bindingsState = undefined
+        await refreshBindings()
+        packages = []
+        runtimesChecked = false
+        runtimeRequest++
+        void refreshRuntimes(false)
+        if (tab === 'Settings') drawSettingsTabContent()
+        setNotice(t('Automatic path detection completed. Review the paths before launching.'))
+      } catch (error) {
+        setNotice(error, true)
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false
       }
       break
     }
