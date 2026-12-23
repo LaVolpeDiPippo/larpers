@@ -70,8 +70,8 @@ install_rs.write_text(
 # catalog; do not replace that catalog with VODKA-only settings.
 settings_rs = launcher_src / "settings.rs"
 settings_text = settings_rs.read_text(encoding="utf-8")
-settings_marker = "pub use title::{Page, SETTINGS};\n"
-compat_impl = """pub use title::{Page, SETTINGS};
+settings_marker = "mod title;\n"
+compat_impl = """mod title;
 
 // Compatibility query methods used by the 0.9.1 launcher.
 impl title::Setting {
