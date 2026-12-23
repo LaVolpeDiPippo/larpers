@@ -132,3 +132,14 @@ cargo build --release -p larp
 The launcher then detects `target\release\larp.exe`. For a ready-to-run package, it detects `bin\larp.exe` and the adjacent runtime folders.
 
 The launcher has not been runtime-tested on Windows in this environment.
+
+
+## Build the Tauri desktop launcher
+
+On Windows, double-click `Build-Tauri-Launcher.bat` in this folder. The script:
+
+1. Checks that Node.js and Rust/Cargo are available.
+2. Runs `pnpm install --frozen-lockfile` to install or verify the frontend dependencies.
+3. Builds the frontend and the Tauri launcher with `pnpm tauri build`.
+
+If pnpm is not installed but Corepack is available, the script runs pnpm 10 through Corepack. Node.js and Rust are prerequisites and are not installed automatically; the script prints the official installation links if either is missing. The build output is produced under the Tauri Rust project's `target\\release` directory.
