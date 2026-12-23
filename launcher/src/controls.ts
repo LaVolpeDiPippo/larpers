@@ -492,6 +492,7 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Player-facing primary Graphics tab fields (in clean player priority order). */
 export const graphicsTabFields: string[] = [
   'console',
+  'language',
   'display_mode',
   'hdr',
   'resolution',
@@ -516,11 +517,6 @@ export const postfxFields: string[] = [
   // The runtime's first-person camera toggle is bound to F7 in-game.
   'first_person',
   'motion_blur',
-  'depth_of_field',
-  'vignette',
-  'aim_vignette',
-  'dark_edges',
-  'heat_haze',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
@@ -530,7 +526,6 @@ export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_de
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
-  'ray_reconstruction',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -548,7 +543,6 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 export const advancedEngineFields: string[] = [
   'dlssPreset',
   'dlssInt8',
-  'upscaler_sharpener',
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',
@@ -635,7 +629,7 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'off', label: 'Game Default (TAAU)' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
-    { value: 'xess', label: 'XeSS' },
+    { value: 'dittosr', label: 'DittoSR' },
   ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -655,7 +649,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Auto' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
-    { value: 'xess', label: 'XeSS' },
+    { value: 'mvfg', label: 'MVFG' },
+    { value: 'ditto', label: 'DittoSR' },
   ],
   reflex: [
     { value: 'default', label: 'Auto' },
