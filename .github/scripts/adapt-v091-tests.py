@@ -399,7 +399,7 @@ def ignore_test(name, reason):
                 index += 1
             index += 1
         if changed:
-            test_file.write_text("".join(lines), encoding="utf-8", newline="\\n")
+            test_file.write_text("".join(lines), encoding="utf-8", newline="\n")
     if not found:
         raise SystemExit(f"Expected test {name} was not found for LARP compatibility")
 
