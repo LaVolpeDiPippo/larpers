@@ -5,6 +5,7 @@ on:
     branches: [mainv2]
     paths:
       - '.github/scripts/port-vodka-091-launcher.py'
+      - '.github/scripts/adapt-v091-tests.py'
       - '.github/workflows/port-vodka-091-launcher.yml'
 
 permissions:
@@ -53,6 +54,9 @@ jobs:
           Write-Host "Downloaded $((Get-Item $archive).Length) bytes."
           python .github/scripts/port-vodka-091-launcher.py --repo $PWD --archive $archive
 
+      - name: Adapt upstream tests to the LARP runtime contract
+        run: python .github/scripts/adapt-v091-tests.py
+
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -92,7 +96,7 @@ jobs:
           $config = Get-Content launcher/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
           $package = Get-Content launcher/package.json -Raw | ConvertFrom-Json
           if ($config.productName -ne 'LARP' -or $config.version -ne '0.9.1' -or $package.version -ne '0.9.1') { throw 'Launcher identity/version check failed.' }
-          foreach ($file in @('Start-Larp.ps1', 'Start-Larp.bat', 'Start-Larp-GPU-Profile.bat')) {
+          foreach ($file in @('Start-Larp.ps1', 'Start-Larp.bat', 'Start-Larp-GPU-Profile.bat', 'Build-Tauri-Launcher.bat')) {
             if (-not (Test-Path (Join-Path 'launcher' $file))) { throw "Legacy entry point missing: $file" }
           }
 
