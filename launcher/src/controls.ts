@@ -52,6 +52,14 @@ export const pathFields: PathFieldMeta[] = [
     help: 'Optional folder containing the signed AMD FidelityFX loader, upscaler and frame-generation DLLs',
   },
   {
+    key: 'dlssDir',
+    label: 'NVIDIA DLSS Runtime Directory',
+    shortLabel: 'DLSS Runtime',
+    optional: true,
+    advanced: true,
+    help: 'Optional folder containing nvngx_dlss.dll. Leave blank for automatic detection.',
+  },
+  {
     key: 'bindings',
     label: 'Mouse & Keyboard Bindings',
     shortLabel: 'Bindings',
@@ -534,7 +542,7 @@ export const upscalingTabFields: string[] = [
 
 /** Game & everyday paths tab (launch preference + core user directories). */
 export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
-export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'shaderReplace', 'bindings']
+export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'pipelineCacheDir', 'fsrDir', 'dlssDir', 'shaderReplace', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
