@@ -257,10 +257,6 @@ function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
 }
 
-function isIntelGpu(): boolean {
-  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
-}
-
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const singleGeneratedFrame = gen === 'fsr' || gen === 'ditto'
@@ -549,7 +545,7 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   pendingSettingWrites[key] = nextValue
 
   // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
-  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+  if (key === 'frame_generator' && (nextValue === 'fsr' || nextValue === 'ditto')) {
     const fg = settingValue('frame_generation')
     if (fg === '3x' || fg === '4x') {
       values.frame_generation = '2x'
@@ -1216,10 +1212,10 @@ function renderQuickGraphicsInner(): string {
       )}
       ${row(
         t('Frame generation'),
-        !fgOff && gen === 'xess' && !isIntelGpu()
-          ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
-          : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+        !fgOff && gen === 'fsr'
+          ? t('AMD FSR inserts 1 generated frame (2×) on supported GPUs.')
+          : !fgOff && gen === 'ditto'
+            ? t('DittoSR Frame Generation inserts 1 generated frame (2×).')
             : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
