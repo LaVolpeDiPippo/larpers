@@ -429,7 +429,15 @@ impl Config {
 /// user presses Detect Paths in the launcher.
 pub fn detect_paths(paths: &mut Paths, base: &Path) -> bool {
     let mut changed = false;
-    let anchors = discovery_anchors(base);
+    let mut anchors = discovery_anchors(base);
+    // When the core was selected manually, its installation folder is another
+    // high-confidence place to look for the game and adjacent runtimes.
+    if let Some(parent) = paths.larp_exe.parent().filter(|path| path.is_dir()) {
+        let parent = parent.to_owned();
+        if !anchors.contains(&parent) {
+            anchors.insert(0, parent);
+        }
+    }
 
     if !valid_game_dir(&paths.game_dir) {
         if let Some(found) = discover_game_dir(&paths.game_dir, &anchors) {
@@ -487,6 +495,7 @@ pub fn detect_paths(paths: &mut Paths, base: &Path) -> bool {
         for root in &anchors {
             candidates.extend([
                 root.join("bin").join("shader-replace"),
+                root.join("target").join("shader-replace"),
                 root.join("shaders").join("replace"),
                 root.join("shader-replace"),
             ]);
