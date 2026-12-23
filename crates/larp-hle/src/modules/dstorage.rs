@@ -180,10 +180,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize, fifo_ordering()),
     );
     put(out, array)
 }
@@ -225,7 +224,7 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let lane = Lane::new(desc.priority, desc.capacity, lanes.fifo_ordering);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -437,6 +436,55 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// First-poll timestamps are allocated only for FIFO mode. Odd values
+    /// identify a fresh pending generation; even values encode poll time.
+    first_poll: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize, track_polls: bool) -> Self {
+        let poll_count = if track_polls { capacity } else { 0 };
+        Self {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            first_poll: (0..poll_count).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn begin(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else { return false };
+        if let Some(first) = self.first_poll.get(index) {
+            static NEXT_POLL_TOKEN: AtomicU64 = AtomicU64::new(1);
+            first.store(NEXT_POLL_TOKEN.fetch_add(2, Ordering::Relaxed), Ordering::Release);
+        }
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn result(&self, index: usize, now: impl FnOnce() -> u64) -> HRESULT {
+        let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
+        let first = self.first_poll.get(index);
+        let token = first.map_or(0, |slot| slot.load(Ordering::Acquire));
+        let result = entry.load(Ordering::Acquire);
+        if result == E_PENDING && token != 0 && token & 1 == 1 && let Some(first) = first {
+            let _ = first.compare_exchange(
+                token,
+                now().saturating_mul(2),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        result
+    }
+
+    fn first_poll(&self, index: usize) -> Option<u64> {
+        let stamp = self.first_poll.get(index)?.load(Ordering::Relaxed);
+        (stamp != 0 && stamp & 1 == 0).then_some(stamp >> 1)
+    }
+}
+
+fn poll_clock_us() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    1 + START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -445,10 +493,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize, poll_clock_us)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -489,11 +534,48 @@ struct Scheduler {
     finished: Condvar,
 }
 
-/// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// Current weighted scheduler: preserve its existing three priority classes.
+const WEIGHTED_COST: [u64; 3] = [100, 10, 1];
+/// FIFO mode's four priority classes, including real-time (priority 2).
+const FIFO_COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Smaller reads may bypass a staging-blocked winner only this many times.
+const MAX_HOL_BYPASS: usize = 4;
+/// A polled synchronous real-time read may pass the FIFO head this many
+/// consecutive times before the streaming ring gets its next turn.
+const MAX_BARRIER_OVERRIDES: u8 = 3;
+
+fn fifo_ordering_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        ["fifo", "1", "on", "true", "yes"]
+            .iter()
+            .any(|candidate| v.trim().eq_ignore_ascii_case(candidate))
+    })
+}
+
+fn fifo_ordering() -> bool {
+    static FIFO: OnceLock<bool> = OnceLock::new();
+    *FIFO.get_or_init(|| fifo_ordering_for(std::env::var("LARP_DSTORAGE_ORDERING").ok().as_deref()))
+}
+
+fn lane_class(priority: i8, fifo: bool) -> usize {
+    if fifo {
+        priority.clamp(-1, 2).wrapping_add(1) as usize
+    } else {
+        priority.clamp(-1, 1).wrapping_add(1) as usize
+    }
+}
+
+fn lane_order_key(
+    class_clock: u64,
+    class: usize,
+    lane_clock: u64,
+    seq: u64,
+    fifo: bool,
+) -> (u64, usize, u64, u64) {
+    (class_clock, class, if fifo && class == 3 { 0 } else { lane_clock }, seq)
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -506,12 +588,15 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// FIFO mode separates title priority 2 into its own real-time class.
+    fifo_ordering: bool,
+    barrier_overrides: u8,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; 4],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; 4],
 }
 
 /// A queue's requests in the scheduler.
@@ -520,6 +605,8 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
+    /// Number of times this lane's front was bypassed for staging space.
+    bypasses: usize,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
@@ -600,6 +687,12 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let fifo = fifo_ordering();
+            tracing::info!(
+                ordering = if fifo { "fifo" } else { "weighted" },
+                real_time_barrier = fifo,
+                "dstorage: request ordering"
+            );
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
@@ -609,9 +702,11 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: effective_staging(STAGING, total_ram_gib(), staging_override()),
                     starved: false,
-                    clock: [0; 3],
+                    fifo_ordering: fifo,
+                    barrier_overrides: 0,
+                    clock: [0; 4],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; 4],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -741,10 +836,17 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Dispatch through the selected DirectStorage ordering policy.
     fn start(&mut self) -> Option<Job> {
+        if self.fifo_ordering {
+            self.start_fifo()
+        } else {
+            self.start_weighted()
+        }
+    }
+
+    /// The existing weighted scheduler, unchanged for the current mode.
+    fn start_weighted(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -763,7 +865,7 @@ impl Lanes {
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
-        self.clock[class] += size * COST[class];
+        self.clock[class] += size * WEIGHTED_COST[class];
         self.lane_now[class] = lane.clock;
         lane.clock += size;
         Some(Job {
@@ -772,6 +874,128 @@ impl Lanes {
             request,
             into,
             staging,
+            queued,
+        })
+    }
+
+    /// Finds a real-time lane whose status is already being polled by the
+    /// title. It can be a synchronous packfile read, unlike the streaming
+    /// ring slots behind the FIFO barrier.
+    fn polled_realtime(&self, winner: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, lane)| {
+                if lane.class != 3 || id == winner {
+                    return None;
+                }
+                let (seq, request, ..) = lane.reads.front()?;
+                let (barrier, status) = lane.statuses.front()?;
+                if seq >= barrier || !fits(staging_bytes(request)) {
+                    return None;
+                }
+                Some((status.first_poll()?, *seq, id))
+            })
+            .min()
+            .map(|(_, _, id)| id)
+    }
+
+    /// FIFO scheduler:
+    /// - class 3 (title priority 2) is ordered by global submission sequence;
+    /// - a staging-blocked front can be bypassed at most four times;
+    /// - synchronous real-time reads already being polled can pass the FIFO
+    ///   head up to three consecutive times, then the stream gets a turn.
+    fn start_fifo(&mut self) -> Option<Job> {
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging_limit = self.staging;
+        let key = |lane: &Lane, seq: u64| {
+            lane_order_key(clock[lane.class], lane.class, lane.clock, seq, true)
+        };
+        let fits = |bytes: u64| {
+            staged == 0 || staged.saturating_add(bytes) <= staging_limit
+        };
+
+        // A lane at its bypass limit wins selection first, ensuring it can
+        // resume as soon as enough staging is released.
+        let ((can_bypass, _), winner, winner_bytes) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, lane)| {
+                let (seq, request, ..) = lane.reads.front()?;
+                Some((
+                    (lane.bypasses < MAX_HOL_BYPASS, key(lane, *seq)),
+                    id,
+                    staging_bytes(request),
+                ))
+            })
+            .min_by_key(|(order, _, _)| *order)?;
+
+        let ordinary = if fits(winner_bytes) {
+            winner
+        } else {
+            let next = if can_bypass {
+                self.lanes
+                    .iter()
+                    .filter_map(|(&id, lane)| {
+                        let (seq, request, ..) = lane.reads.front()?;
+                        fits(staging_bytes(request)).then_some((key(lane, *seq), id))
+                    })
+                    .min_by_key(|(order, _)| *order)
+            } else {
+                None
+            };
+            let Some((admitted, id)) = next else {
+                self.starved = true;
+                stats::refused();
+                return None;
+            };
+
+            // Count only starts that genuinely bypassed an earlier,
+            // staging-blocked front. Failed probes never consume allowance.
+            for lane in self.lanes.values_mut() {
+                if let Some((seq, ..)) = lane.reads.front()
+                    && key(lane, *seq) < admitted
+                {
+                    lane.bypasses += 1;
+                }
+            }
+            id
+        };
+
+        let mut id = ordinary;
+        let mut arrival_floor = None;
+        if can_bypass && ordinary == winner && self.lanes[&ordinary].class == 3 {
+            if self.barrier_overrides < MAX_BARRIER_OVERRIDES
+                && let Some(candidate) = self.polled_realtime(ordinary, fits)
+            {
+                id = candidate;
+                arrival_floor = Some(self.lanes[&ordinary].clock);
+                self.barrier_overrides += 1;
+            } else {
+                // A real-time FIFO winner has received its turn; reset the
+                // synchronous-read allowance for the next barrier cycle.
+                self.barrier_overrides = 0;
+            }
+        }
+
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        lane.bypasses = 0;
+        let job_staging = staging_bytes(&request);
+        lane.running.insert(seq, request.address_destination());
+        self.staged += job_staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        self.now = self.clock[class];
+        self.clock[class] += size * FIFO_COST[class];
+        self.lane_now[class] = arrival_floor.unwrap_or(lane.clock);
+        lane.clock += size;
+        Some(Job {
+            lane: id,
+            seq,
+            request,
+            into,
+            staging: job_staging,
             queued,
         })
     }
@@ -829,11 +1053,12 @@ impl Lanes {
 }
 
 impl Lane {
-    fn new(priority: i8, capacity: u16) -> Lane {
+    fn new(priority: i8, capacity: u16, fifo: bool) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: lane_class(priority, fifo),
             capacity: usize::from(capacity),
             clock: 0,
+            bypasses: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
@@ -1085,6 +1310,11 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    fn first_poll(&self) -> Option<u64> {
+        // SAFETY: this status owns a reference to its array.
+        unsafe { &*self.array }.state.first_poll(self.index as usize)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1100,14 +1330,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(state) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !state.begin(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -1730,6 +1959,60 @@ mod staging_budget_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn ordering_policy_defaults_to_weighted_and_accepts_fifo_aliases() {
+        for value in [None, Some(""), Some("weighted"), Some("off"), Some("false"), Some("unknown")] {
+            assert!(!fifo_ordering_for(value));
+        }
+        for value in [Some("fifo"), Some(" FIFO "), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(fifo_ordering_for(value));
+        }
+    }
+
+    #[test]
+    fn fifo_has_a_separate_real_time_class_but_weighted_keeps_existing_mapping() {
+        assert_eq!(lane_class(-1, false), 0);
+        assert_eq!(lane_class(0, false), 1);
+        assert_eq!(lane_class(1, false), 2);
+        assert_eq!(lane_class(2, false), 2);
+        assert_eq!(lane_class(-1, true), 0);
+        assert_eq!(lane_class(0, true), 1);
+        assert_eq!(lane_class(1, true), 2);
+        assert_eq!(lane_class(2, true), 3);
+    }
+
+    #[test]
+    fn fifo_real_time_lanes_use_global_submission_sequence() {
+        assert!(
+            lane_order_key(0, 3, 900, 20, true) < lane_order_key(0, 3, 1, 21, true),
+            "earlier real-time submission must remain ahead across lanes"
+        );
+        assert!(
+            lane_order_key(0, 2, 1, 20, true) < lane_order_key(0, 2, 900, 21, true),
+            "non-real-time lanes retain their weighted per-lane byte order"
+        );
+        assert!(
+            lane_order_key(0, 3, 900, 20, false) > lane_order_key(0, 3, 1, 21, false),
+            "weighted mode must not apply the FIFO tie-break"
+        );
+    }
+
+    #[test]
+    fn status_poll_tracking_is_opt_in_and_records_only_first_pending_poll() {
+        let tracked = StatusArray::new(1, true);
+        assert!(tracked.begin(0));
+        assert_eq!(tracked.first_poll(0), None);
+        assert_eq!(tracked.result(0, || 123), E_PENDING);
+        assert_eq!(tracked.first_poll(0), Some(123));
+        assert_eq!(tracked.result(0, || 456), E_PENDING);
+        assert_eq!(tracked.first_poll(0), Some(123));
+
+        let untracked = StatusArray::new(1, false);
+        assert!(untracked.begin(0));
+        assert_eq!(untracked.result(0, || unreachable!()), E_PENDING);
+        assert_eq!(untracked.first_poll(0), None);
+    }
 
     #[test]
     fn dstorage_workers_default_below_normal_and_allow_normal_override() {

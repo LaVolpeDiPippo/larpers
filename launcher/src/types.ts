@@ -65,6 +65,7 @@ export interface LaunchOptions {
   dsLightbar: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
+  dstorageOrdering: string
   useMfgUnlocker: boolean
   mfgUnlocker: string
   amdFsrFgProxy: boolean

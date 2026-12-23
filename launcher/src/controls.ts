@@ -341,6 +341,16 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'GB',
   },
   {
+    key: 'dstorageOrdering',
+    label: 'DirectStorage Ordering',
+    description: 'Selects the DirectStorage read scheduler. FIFO preserves order for real-time streaming reads while allowing bounded turns for synchronous reads already being polled.',
+    control: 'select',
+    choices: [
+      ['weighted', 'Weighted fair (current)'],
+      ['fifo', 'FIFO (Vodka)'],
+    ],
+  },
+  {
     key: 'mfgUnlocker',
     label: 'Custom MFG-Unlocker DLL',
     description: 'Leave blank to use the built-in file.',
@@ -534,6 +544,7 @@ export const advancedEngineFields: string[] = [
   'cardBudget',
   'keptMipsMb',
   'dstorageCacheGb',
+  'dstorageOrdering',
   'pipelineHoldDrawn',
   'descriptorStripes',
   'preloadThreads',

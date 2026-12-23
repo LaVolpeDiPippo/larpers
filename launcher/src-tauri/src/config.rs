@@ -72,6 +72,8 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub ds_haptics: bool,
     pub dstorage_cache_gb: Option<u64>,
+    /// DirectStorage read ordering: current weighted fairness or real-time FIFO.
+    pub dstorage_ordering: String,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
     pub amd_fsr_fg_proxy: bool,
@@ -124,6 +126,7 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             ds_haptics: true,
             dstorage_cache_gb: None,
+            dstorage_ordering: "weighted".into(),
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             amd_fsr_fg_proxy: false,
@@ -381,6 +384,7 @@ impl Config {
         ensure!(options.descriptor_stripes <= 2, "Choose descriptor stripe mode 0, 1 or 2");
         ensure!(matches!(options.preload_threads.as_str(), "automatic" | "low" | "medium"), "Choose automatic, low or medium preload threads");
         ensure!(matches!(options.log_mode.as_str(), "normal" | "ultimate" | "off"), "Choose Disabled, Normal or Ultimate logging");
+        ensure!(matches!(options.dstorage_ordering.as_str(), "weighted" | "fifo"), "Choose Weighted or FIFO DirectStorage ordering");
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),

@@ -283,6 +283,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_ORDERING",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -600,6 +601,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind, log_file: Option<&P
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
     }
+    child.env("LARP_DSTORAGE_ORDERING", &launch.dstorage_ordering);
 
     child
         .arg("run")
