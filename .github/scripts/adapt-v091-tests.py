@@ -22,7 +22,48 @@ tests.mkdir(parents=True)
 source_zip = Path(os.environ["RUNNER_TEMP"]) / "vodka-v0.9.1.zip"
 with zipfile.ZipFile(source_zip) as package:
     vram_model = package.read("vodka/crates/larp-gpu/src/vram.rs")
-(root / "src-tauri" / "src" / "budget_vram.rs").write_bytes(vram_model)
+    first_run_manifest = package.read("vodka/crates/larp-game/src/manifest.rs")
+    save_layout = package.read("vodka/crates/larp-hle/src/modules/xgamesave/layout.rs")
+launcher_src = root / "src-tauri" / "src"
+(launcher_src / "budget_vram.rs").write_bytes(vram_model)
+(launcher_src / "first_run_manifest.rs").write_bytes(first_run_manifest)
+(launcher_src / "save_layout.rs").write_bytes(save_layout)
+
+# Point the setup and save-import modules at their local, read-only helpers.
+first_run_rs = launcher_src / "first_run.rs"
+first_run_text = first_run_rs.read_text(encoding="utf-8")
+first_run_path = '#[path = "../../../crates/larp-game/src/manifest.rs"]'
+if first_run_path not in first_run_text:
+    raise SystemExit("Expected upstream game manifest path was not found")
+first_run_rs.write_text(
+    first_run_text.replace(first_run_path, '#[path = "first_run_manifest.rs"]'),
+    encoding="utf-8",
+    newline="\n",
+)
+
+save_import_rs = launcher_src / "save_import.rs"
+save_import_text = save_import_rs.read_text(encoding="utf-8")
+save_layout_path = '#[path = "../../../crates/larp-hle/src/modules/xgamesave/layout.rs"]'
+if save_layout_path not in save_import_text:
+    raise SystemExit("Expected upstream xgamesave layout path was not found")
+save_import_rs.write_text(
+    save_import_text.replace(save_layout_path, '#[path = "save_layout.rs"]'),
+    encoding="utf-8",
+    newline="\n",
+)
+
+# The VODKA updater is disabled for LARP, so its runtime-specific retired
+# shader table must not be pulled into the LARP launcher package either.
+install_rs = launcher_src / "updater" / "install.rs"
+install_text = install_rs.read_text(encoding="utf-8")
+retired_include = 'include!(concat!(\n    env!("CARGO_MANIFEST_DIR"),\n    "/../../crates/larp-gpu/src/retired_shaders.rs"\n));'
+if retired_include not in install_text:
+    raise SystemExit("Expected upstream updater retired-shader include was not found")
+install_rs.write_text(
+    install_text.replace(retired_include, 'const RETIRED: &[&str] = &[];'),
+    encoding="utf-8",
+    newline="\n",
+)
 
 budget_rs = root / "src-tauri" / "src" / "budget.rs"
 budget_text = budget_rs.read_text(encoding="utf-8")
@@ -85,6 +126,8 @@ test('the full 0.9.1 feature pages are present', () => {
   for (const p of ['src/pages/saves.ts', 'src/pages/mods.ts', 'src/pages/logs.ts', 'src/pages/benchmark.ts', 'src/pages/system.ts', 'src/brand-dawn.css', 'src-tauri/src/save_import.rs', 'src-tauri/src/mods.rs', 'src-tauri/src/diagnostics.rs']) assert.ok(exists(p), p)
   assert.ok(exists('src-tauri/src/budget_vram.rs'))
   assert.ok(exists('tests/budget-cases.json'))
+  assert.ok(exists('src-tauri/src/first_run_manifest.rs'))
+  assert.ok(exists('src-tauri/src/save_layout.rs'))
 })
 test('the upstream updater cannot install a VODKA runtime over LARP', () => {
   const platform = read('src-tauri/src/platform/mod.rs')
