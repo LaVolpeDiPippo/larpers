@@ -32,7 +32,7 @@ if upstream_vram_path not in budget_text:
 budget_rs.write_text(
     budget_text.replace(upstream_vram_path, '#[path = "budget_vram.rs"]'),
     encoding="utf-8",
-    newline="\\n",
+    newline="\n",
 )
 
 # budget.rs includes this shared fixture at compile time in its Rust tests.
