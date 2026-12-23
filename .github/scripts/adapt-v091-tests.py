@@ -14,6 +14,29 @@ if archive.exists():
 tests.rename(archive)
 tests.mkdir(parents=True)
 
+# The VODKA build script included a runtime-owned retired_shaders.rs file.
+# LARP does not carry that VODKA-specific list; keep cleanup policy local to
+# the launcher and treat unsupported retired pack names as foreign instead
+# of silently telling the LARP runtime to continue loading them.
+build_rs = root / "src-tauri" / "build.rs"
+if not build_rs.is_file():
+    raise SystemExit("VODKA 0.9.1 build.rs is missing")
+build_text = build_rs.read_text(encoding="utf-8")
+upstream_include = 'include!("../../crates/larp-gpu/src/retired_shaders.rs");'
+if upstream_include not in build_text:
+    raise SystemExit("Expected upstream retired_shaders include was not found")
+build_text = build_text.replace(
+    upstream_include,
+    "// LARP has no VODKA-specific retired shader table. Old unsupported pack files\n"
+    "// are handled by the launcher's foreign-pack audit and cleanup.\n"
+    "const RETIRED: &[&str] = &[];"
+)
+build_text = build_text.replace(
+    '    println!("cargo:rerun-if-changed=../../crates/larp-gpu/src/retired_shaders.rs");\n',
+    ""
+)
+build_rs.write_text(build_text, encoding="utf-8", newline="\n")
+
 smoke = r'''import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
