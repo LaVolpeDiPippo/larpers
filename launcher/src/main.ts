@@ -23,7 +23,6 @@ import {
   logFields,
   pathFields,
   postfxFields,
-  worldFields,
   promptStyleOptions,
   runtimeHighlights,
   segmentedTitleControls,
@@ -2214,10 +2213,7 @@ function drawSettingsTabContent(): void {
         <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>
-      <div class="adv-section">
-        <h3 class="adv-section-title">${esc(t('World & Performance'))}</h3>
-        <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
-      </div>`
+`
     return
   }
 
