@@ -53,7 +53,15 @@ jobs:
           }
           if (-not $downloaded) { throw 'Could not download the official VODKA v0.9.1 source archive from either source host.' }
           Write-Host "Downloaded $((Get-Item $archive).Length) bytes."
+          # The importer replaces launcher/ with the upstream UI. Preserve this
+          # LARP-owned legacy build entry point across that directory replacement.
+          $legacyBuilder = Join-Path $PWD 'launcher/Build-Tauri-Launcher.bat'
+          if (-not (Test-Path $legacyBuilder)) { throw 'LARP Build-Tauri-Launcher.bat is missing before import.' }
+          $legacyBuilderBackup = Join-Path $env:RUNNER_TEMP 'Build-Tauri-Launcher.bat'
+          Copy-Item $legacyBuilder $legacyBuilderBackup -Force
           python .github/scripts/port-vodka-091-launcher.py --repo $PWD --archive $archive
+          if ($LASTEXITCODE -ne 0) { throw 'VODKA 0.9.1 launcher import failed.' }
+          Copy-Item $legacyBuilderBackup (Join-Path $PWD 'launcher/Build-Tauri-Launcher.bat') -Force
 
       - name: Adapt upstream tests to the LARP runtime contract
         run: python .github/scripts/adapt-v091-tests.py
