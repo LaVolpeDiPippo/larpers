@@ -897,5 +897,66 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    } 
+    #[test]
+    fn automatic_discovery_finds_game_core_and_optional_runtime_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let game = root.join("GTA VI");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+
+        let core = root.join("target").join("release").join("larp.exe");
+        fs::create_dir_all(core.parent().unwrap()).unwrap();
+        fs::write(&core, b"larp").unwrap();
+
+        let shader_replace = root.join("shader-replace");
+        let fsr = root.join("fsr");
+        fs::create_dir_all(&shader_replace).unwrap();
+        fs::create_dir_all(&fsr).unwrap();
+
+        let anchors = vec![root.to_owned()];
+        assert_eq!(
+            discover_game_dir(Path::new(""), &anchors),
+            Some(canonical_or_original(game))
+        );
+        assert_eq!(
+            discover_larp_exe(&anchors),
+            Some(canonical_or_original(core))
+        );
+        assert_eq!(
+            first_existing_dir([root.join("missing"), shader_replace.clone()]),
+            Some(canonical_or_original(shader_replace))
+        );
+        assert!(fsr.is_dir());
     }
+
+    #[test]
+    fn path_detection_does_not_replace_valid_custom_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("custom-game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"game").unwrap();
+        let core = temp.path().join("custom-core.exe");
+        fs::write(&core, b"custom").unwrap();
+        let cache = temp.path().join("custom-cache");
+        let data = temp.path().join("custom-data");
+        let pipelines = temp.path().join("custom-pipelines");
+
+        let mut paths = Paths {
+            game_dir: game.clone(),
+            larp_exe: core.clone(),
+            cache_dir: cache.clone(),
+            data_dir: data.clone(),
+            pipeline_cache_dir: pipelines.clone(),
+            ..Paths::default()
+        };
+        let _ = detect_paths(&mut paths, temp.path());
+        assert_eq!(paths.game_dir, game);
+        assert_eq!(paths.larp_exe, core);
+        assert_eq!(paths.cache_dir, cache);
+        assert_eq!(paths.data_dir, data);
+        assert_eq!(paths.pipeline_cache_dir, pipelines);
+    }
+
 }
