@@ -86,8 +86,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: launcher/pnpm-lock.yaml
 
       - name: Install Tauri launcher dependencies
         working-directory: launcher
