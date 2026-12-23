@@ -493,8 +493,6 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'language',
-  'display_mode',
-  'hdr',
   'resolution',
   'hud_placement',
   'hud_scale',
@@ -605,11 +603,12 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'on', label: 'On' },
   ],
   frame_rate: [
-    { value: 'default', label: 'Auto' },
-    { value: '20', label: '20' },
+    { value: 'default', label: 'Auto', matches: ['default', 'display'] },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
+    { value: '120', label: '120' },
+    { value: '240', label: '240' },
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
