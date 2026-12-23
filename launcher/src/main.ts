@@ -1233,7 +1233,9 @@ function renderQuickGraphicsInner(): string {
         !fgOff && gen === 'xess' && !isIntelGpu()
           ? t('Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).')
           : !fgOff && gen === 'fsr'
-            ? t('AMD FSR inserts 1 generated frame (2×) on any GPU.')
+            ? isAmdGpu() && config.launch.amdFsrFgProxy
+              ? t('AMD FSR 4.x can generate up to three extra frames (4×) on supported Radeon GPUs when the proprietary swap chain is enabled.')
+              : t('AMD FSR Frame Generation adds one generated frame (2×). On supported Radeon GPUs, enable AMD\'s proprietary swap chain for 3×/4×.')
             : t('Adds extra frames for smoother motion.'),
         renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
