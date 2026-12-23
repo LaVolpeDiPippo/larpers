@@ -914,6 +914,7 @@ export default {
   "{0}/{1} runtimes verified": "{0}/{1} runtime verificati",
   "−1 Level": "−1 livello",
   "−2 Levels": "−2 livelli",
+  "Use Detect Paths Automatically in Game & Paths": "Usa Rileva automaticamente i percorsi in Gioco e percorsi.",
   "Automatic path detection completed. Review the paths before launching.": "Rilevamento automatico completato. Controlla i percorsi prima di avviare il gioco.",
   "Detect Paths Automatically": "Rileva automaticamente i percorsi",
   "Experimental radar placement on native ultrawide output.": "Posizionamento sperimentale del radar su schermi ultrawide nativi.",
