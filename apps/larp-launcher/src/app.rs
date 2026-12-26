@@ -1,0 +1,547 @@
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use larp_launcher_core::config::{
+    ConsoleModel, DirectStorageOrdering, InputMode, LauncherConfig,
+};
+use larp_launcher_core::display::supported_resolutions;
+use larp_launcher_core::launch::{build_launch_plan, create_launch_directories};
+use larp_launcher_core::mods::{self, ModFile};
+use larp_launcher_core::settings;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Home,
+    Graphics,
+    Performance,
+    Mods,
+    Settings,
+}
+
+pub struct App {
+    root: PathBuf,
+    config_path: PathBuf,
+    config: LauncherConfig,
+    larp_executable: String,
+    game_directory: String,
+    cache_directory: String,
+    pipeline_directory: String,
+    data_directory: String,
+    resolution: String,
+    page: Page,
+    status: String,
+    warning: Option<String>,
+    child: Option<Child>,
+    log_path: Option<PathBuf>,
+    mods: Vec<ModFile>,
+    safe_mode: bool,
+}
+
+impl App {
+    pub fn new(
+        root: PathBuf,
+        config: LauncherConfig,
+        config_path: PathBuf,
+        warning: Option<String>,
+        safe_mode: bool,
+    ) -> Self {
+        let larp_executable = config.larp_executable.display().to_string();
+        let game_directory = config.game_directory.display().to_string();
+        let cache_directory = config.cache_directory.display().to_string();
+        let pipeline_directory = config.pipeline_directory.display().to_string();
+        let data_directory = config.data_directory.display().to_string();
+        let settings_path = settings::title_settings_path(&config.data_directory, &config.game_directory);
+        let resolution = settings::read_resolution(&settings_path).unwrap_or_else(|_| "default".to_owned());
+        let mods = mods::scan_mods(&config.larp_executable);
+        let status = warning.clone().unwrap_or_else(|| "Pronto".to_owned());
+        Self {
+            root,
+            config_path,
+            config,
+            larp_executable,
+            game_directory,
+            cache_directory,
+            pipeline_directory,
+            data_directory,
+            resolution,
+            page: Page::Home,
+            status,
+            warning,
+            child: None,
+            log_path: None,
+            mods,
+            safe_mode,
+        }
+    }
+
+    fn update_config_from_fields(&mut self) {
+        self.config.larp_executable = PathBuf::from(self.larp_executable.trim());
+        self.config.game_directory = PathBuf::from(self.game_directory.trim());
+        self.config.cache_directory = PathBuf::from(self.cache_directory.trim());
+        self.config.pipeline_directory = PathBuf::from(self.pipeline_directory.trim());
+        self.config.data_directory = PathBuf::from(self.data_directory.trim());
+    }
+
+    fn save_config(&mut self) -> anyhow::Result<()> {
+        self.update_config_from_fields();
+        self.config.save(&self.config_path)?;
+        self.status = format!("Impostazioni salvate in {}", self.config_path.display());
+        Ok(())
+    }
+
+    fn reload_resolution(&mut self) {
+        let path = settings::title_settings_path(&self.config.data_directory, &self.config.game_directory);
+        self.resolution = settings::read_resolution(&path).unwrap_or_else(|_| "default".to_owned());
+    }
+
+    fn apply_resolution(&mut self) {
+        let path = settings::title_settings_path(&self.config.data_directory, &self.config.game_directory);
+        match settings::write_resolution(&path, &self.resolution) {
+            Ok(()) => {
+                self.status = format!(
+                    "Risoluzione salvata in {}. Il cambio vale al prossimo avvio.",
+                    path.display()
+                );
+            }
+            Err(error) => self.status = format!("Impossibile salvare la risoluzione: {error:#}"),
+        }
+    }
+
+    fn refresh_mods(&mut self) {
+        self.update_config_from_fields();
+        self.mods = mods::scan_mods(&self.config.larp_executable);
+    }
+
+    fn start_game(&mut self) {
+        if self.child.is_some() {
+            self.status = "LARP è già in esecuzione da questo launcher.".to_owned();
+            return;
+        }
+        if let Err(error) = self.save_config() {
+            self.status = format!("Impossibile salvare le impostazioni: {error:#}");
+            return;
+        }
+        let mut launch_config = self.config.clone();
+        if self.safe_mode {
+            launch_config.mods_enabled = false;
+        }
+        let plan = match build_launch_plan(&launch_config, &self.root) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.status = format!("Avvio non pronto: {error:#}");
+                return;
+            }
+        };
+        if let Err(error) = create_launch_directories(&plan, &self.config) {
+            self.status = format!("Impossibile creare le cartelle necessarie: {error:#}");
+            return;
+        }
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis());
+        let log_path = plan.log_directory.join(format!("launcher-{stamp}.log"));
+        let stdout = match File::create(&log_path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("Impossibile creare il log {}: {error}", log_path.display());
+                return;
+            }
+        };
+        let stderr = match stdout.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("Impossibile duplicare il file di log: {error}");
+                return;
+            }
+        };
+
+        let mut command = Command::new(&plan.executable);
+        command
+            .args(&plan.arguments)
+            .current_dir(&plan.working_directory)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        for key in &plan.remove_environment {
+            command.env_remove(key);
+        }
+        for (key, value) in &plan.environment {
+            command.env(key, value);
+        }
+
+        match command.spawn() {
+            Ok(child) => {
+                self.status = format!(
+                    "LARP avviato (PID {}). Log: {}",
+                    child.id(),
+                    log_path.display()
+                );
+                self.log_path = Some(log_path);
+                self.child = Some(child);
+            }
+            Err(error) => self.status = format!("Avvio di larp.exe non riuscito: {error}"),
+        }
+    }
+
+    fn poll_game(&mut self) {
+        let finished = match self.child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => None,
+                Err(error) => {
+                    self.status = format!("Errore durante il controllo del processo: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(status) = finished {
+            self.child = None;
+            self.status = match status.code() {
+                Some(0) => "LARP è terminato correttamente.".to_owned(),
+                Some(code) => format!("LARP è terminato con codice {code}. Controlla il log."),
+                None => "LARP è stato terminato da Windows.".to_owned(),
+            };
+            self.reload_resolution();
+            self.refresh_mods();
+        }
+    }
+
+    fn open_path(path: &Path) {
+        #[cfg(windows)]
+        {
+            let _ = Command::new("explorer.exe").arg(path).spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = Command::new("xdg-open").arg(path).spawn();
+        }
+    }
+
+    fn open_logs(&mut self) {
+        let Some(executable) = self.config.larp_executable.parent() else {
+            self.status = "Percorso di larp.exe non valido.".to_owned();
+            return;
+        };
+        let directory = executable.join("logs");
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            self.status = format!("Impossibile aprire la cartella log: {error}");
+            return;
+        }
+        Self::open_path(&directory);
+    }
+
+    fn open_mod_folder(&mut self) {
+        self.update_config_from_fields();
+        let directory = mods::mod_directories(&self.config.larp_executable)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.root.join("mods"));
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            self.status = format!("Impossibile creare la cartella mod: {error}");
+            return;
+        }
+        Self::open_path(&directory);
+    }
+
+    fn draw_sidebar(&mut self, context: &egui::Context) {
+        egui::SidePanel::left("launcher-navigation")
+            .resizable(false)
+            .default_width(184.0)
+            .show(context, |ui| {
+                ui.add_space(12.0);
+                ui.heading("LARP");
+                ui.label(egui::RichText::new("Launcher").color(egui::Color32::from_gray(190)));
+                ui.add_space(24.0);
+                for (page, title) in [
+                    (Page::Home, "Home"),
+                    (Page::Graphics, "Grafica"),
+                    (Page::Performance, "Prestazioni"),
+                    (Page::Mods, "Mod"),
+                    (Page::Settings, "Impostazioni"),
+                ] {
+                    if ui.selectable_label(self.page == page, title).clicked() {
+                        self.page = page;
+                        if page == Page::Mods {
+                            self.refresh_mods();
+                        }
+                        if page == Page::Graphics {
+                            self.reload_resolution();
+                        }
+                    }
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("LARP Launcher · anteprima").small().weak());
+                    if self.child.is_some() {
+                        ui.label(egui::RichText::new("Gioco in esecuzione").color(egui::Color32::from_rgb(130, 220, 150)));
+                    }
+                });
+            });
+    }
+
+    fn draw_home(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Home");
+        ui.label("Avvio diretto di LARP, senza script .bat o PowerShell intermedi.");
+        ui.add_space(16.0);
+
+        ui.group(|ui| {
+            ui.label(egui::RichText::new("Cartella gioco").strong());
+            ui.label(self.game_directory.as_str());
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Eseguibile LARP").strong());
+            ui.label(self.larp_executable.as_str());
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Cache / pipeline").strong());
+            ui.label(self.cache_directory.as_str());
+            ui.label(self.pipeline_directory.as_str());
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Dati e salvataggi").strong());
+            ui.label(self.data_directory.as_str());
+        });
+
+        ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            let can_launch = self.child.is_none();
+            if ui
+                .add_enabled(can_launch, egui::Button::new(egui::RichText::new("GIOCA").size(20.0)))
+                .clicked()
+            {
+                self.start_game();
+            }
+            if ui.button("Apri log").clicked() {
+                self.open_logs();
+            }
+        });
+        if self.safe_mode {
+            ui.label(egui::RichText::new("Modalità sicura: il loader delle mod è disattivato per questo avvio.").color(egui::Color32::YELLOW));
+        }
+        ui.add_space(16.0);
+        ui.label(egui::RichText::new("Stato").strong());
+        ui.label(&self.status);
+        if let Some(path) = &self.log_path {
+            ui.label(egui::RichText::new(format!("Ultimo log: {}", path.display())).small());
+        }
+        if let Some(warning) = &self.warning {
+            ui.colored_label(egui::Color32::YELLOW, warning);
+        }
+    }
+
+    fn draw_graphics(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Grafica");
+        ui.label("Le opzioni proposte corrispondono al catalogo effettivo di questa build LARP.");
+        ui.add_space(12.0);
+        let current = self.resolution.clone();
+        let mut selected = current.clone();
+        egui::ComboBox::from_id_salt("larp-resolution")
+            .selected_text(if current == "default" { "Predefinita del gioco" } else { current.as_str() })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, "default".to_owned(), "Predefinita del gioco");
+                for value in supported_resolutions() {
+                    ui.selectable_value(&mut selected, value.to_owned(), value);
+                }
+            });
+        if selected != current {
+            self.resolution = selected;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Applica risoluzione").clicked() {
+                self.apply_resolution();
+            }
+            if ui.button("Rileggi settings.ini").clicked() {
+                self.reload_resolution();
+                self.status = "Risoluzione riletta dal file del gioco.".to_owned();
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(format!(
+            "File modificato: {}",
+            settings::title_settings_path(&self.config.data_directory, &self.config.game_directory).display()
+        ));
+        ui.label("Il launcher scrive in settings.ini e rimuove gli override d'ambiente residui. F10 può ancora modificare il valore e la scelta viene riletta al riavvio del launcher.");
+        ui.label("Le risoluzioni personalizzate non presenti nel catalogo runtime non sono offerte: in questa build verrebbero ignorate dal parser.");
+    }
+
+    fn draw_performance(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Prestazioni e misure");
+        ui.checkbox(
+            &mut self.config.gpu_profiling,
+            "Profiling GPU dettagliato (LARP_CARD_TIMES)",
+        );
+        ui.label("Aggiunge timestamp GPU a draw, dispatch e attività delle code. Usalo per sessioni brevi: la misurazione aggiunge lavoro.");
+        ui.label("Il monitoraggio sessione è già disponibile nel runtime; questo interruttore non modifica profili del driver.");
+        if ui.button("Salva impostazioni").clicked() {
+            if let Err(error) = self.save_config() {
+                self.status = format!("Salvataggio non riuscito: {error:#}");
+            }
+        }
+    }
+
+    fn draw_mods(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Mod");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let mut enabled = self.config.mods_enabled && !self.safe_mode;
+            let response = ui.add_enabled(
+                !self.safe_mode,
+                egui::Checkbox::new(&mut enabled, "Carica mod native"),
+            );
+            changed = response.changed();
+            if ui.button("Apri cartella mod").clicked() {
+                self.open_mod_folder();
+            }
+            if ui.button("Aggiorna elenco").clicked() {
+                self.refresh_mods();
+            }
+            if changed && !self.safe_mode {
+                self.config.mods_enabled = enabled;
+            }
+        });
+        if changed && !self.safe_mode {
+            if let Err(error) = self.save_config() {
+                self.status = format!("Salvataggio non riuscito: {error:#}");
+            }
+        }
+        if self.safe_mode {
+            ui.label("La modalità sicura disattiva le mod per questa sessione.");
+        }
+        ui.label("Il loader carica file DLL e ASI già presenti. Un file .off è escluso dal loader.");
+        ui.add_space(8.0);
+
+        let items = self.mods.clone();
+        if items.is_empty() {
+            ui.label("Nessuna mod DLL/ASI trovata nelle cartelle riconosciute.");
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for item in items {
+                ui.horizontal(|ui| {
+                    let mut enabled = item.enabled;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        match mods::set_enabled(&item.path, enabled) {
+                            Ok(_) => self.refresh_mods(),
+                            Err(error) => self.status = format!("Modifica mod non riuscita: {error}"),
+                        }
+                    }
+                    ui.label(format!("{} · {}", item.file_name, item.kind.label()));
+                    if item.shadowed {
+                        ui.colored_label(egui::Color32::YELLOW, "duplicata: prevale un'altra cartella");
+                    } else if let Some(order) = item.load_order {
+                        ui.label(format!("ordine {order}"));
+                    } else if !item.enabled {
+                        ui.label("disattivata");
+                    }
+                });
+                ui.label(egui::RichText::new(item.path.display().to_string()).small().weak());
+                ui.separator();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label("Installazione da archivio, catalogo, dipendenze PE e rollback non sono ancora inclusi in questa prima fase.");
+    }
+
+    fn path_field(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &mut String,
+        folder: bool,
+        executable: bool,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add(egui::TextEdit::singleline(value).desired_width(480.0));
+            if ui.button("Sfoglia...").clicked() {
+                let mut dialog = rfd::FileDialog::new();
+                if executable {
+                    dialog = dialog.add_filter("Eseguibile LARP", &["exe"]);
+                    if let Some(path) = dialog.pick_file() {
+                        *value = path.display().to_string();
+                    }
+                } else if folder {
+                    if let Some(path) = dialog.pick_folder() {
+                        *value = path.display().to_string();
+                    }
+                }
+            }
+        });
+    }
+
+    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Impostazioni");
+        ui.label("Percorsi di gioco, cache, pipeline e dati persistenti.");
+        ui.add_space(8.0);
+        Self::path_field(ui, "larp.exe", &mut self.larp_executable, false, true);
+        Self::path_field(ui, "Cartella gioco", &mut self.game_directory, true, false);
+        Self::path_field(ui, "Cache shader", &mut self.cache_directory, true, false);
+        Self::path_field(ui, "Cache pipeline", &mut self.pipeline_directory, true, false);
+        Self::path_field(ui, "Dati / salvataggi", &mut self.data_directory, true, false);
+        ui.separator();
+
+        egui::ComboBox::from_id_salt("console-model")
+            .selected_text(match self.config.console {
+                ConsoleModel::SeriesS => "Series S",
+                ConsoleModel::SeriesX => "Series X",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.config.console, ConsoleModel::SeriesS, "Series S");
+                ui.selectable_value(&mut self.config.console, ConsoleModel::SeriesX, "Series X");
+            });
+        egui::ComboBox::from_id_salt("input-mode")
+            .selected_text(match self.config.input_mode {
+                InputMode::Automatic => "Automatico",
+                InputMode::KeyboardMouse => "Mouse e tastiera",
+                InputMode::Gamepad => "Controller",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.config.input_mode, InputMode::Automatic, "Automatico");
+                ui.selectable_value(&mut self.config.input_mode, InputMode::KeyboardMouse, "Mouse e tastiera");
+                ui.selectable_value(&mut self.config.input_mode, InputMode::Gamepad, "Controller");
+            });
+        egui::ComboBox::from_id_salt("directstorage-order")
+            .selected_text(match self.config.direct_storage_ordering {
+                DirectStorageOrdering::Weighted => "Weighted",
+                DirectStorageOrdering::Fifo => "FIFO",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.config.direct_storage_ordering, DirectStorageOrdering::Weighted, "Weighted");
+                ui.selectable_value(&mut self.config.direct_storage_ordering, DirectStorageOrdering::Fifo, "FIFO");
+            });
+        ui.add_space(8.0);
+        if ui.button("Salva impostazioni").clicked() {
+            if let Err(error) = self.save_config() {
+                self.status = format!("Salvataggio non riuscito: {error:#}");
+            }
+        }
+        ui.label(format!("Configurazione launcher: {}", self.config_path.display()));
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_game();
+        context.request_repaint_after(Duration::from_millis(500));
+        egui::TopBottomPanel::top("launcher-header").show(context, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("LARP Launcher");
+                ui.separator();
+                ui.label(egui::RichText::new("Windows · Direct3D 12").weak());
+                if self.child.is_some() {
+                    ui.label(egui::RichText::new("IN ESECUZIONE").color(egui::Color32::from_rgb(130, 220, 150)));
+                }
+            });
+        });
+        self.draw_sidebar(context);
+
+        egui::CentralPanel::default().show(context, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| match self.page {
+                Page::Home => self.draw_home(ui),
+                Page::Graphics => self.draw_graphics(ui),
+                Page::Performance => self.draw_performance(ui),
+                Page::Mods => self.draw_mods(ui),
+                Page::Settings => self.draw_settings(ui),
+            });
+        });
+    }
+}

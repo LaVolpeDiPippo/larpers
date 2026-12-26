@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, feature/launcher-gui]
   pull_request:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, feature/launcher-gui]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -96,13 +96,17 @@ jobs:
         shell: pwsh
         run: ./scripts/build-zen5.ps1
 
+      - name: Build native LARP launcher
+        run: cargo build --release -p larp-launcher
+
       - name: Upload tested Windows binary (7-day artifact)
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/mainv2' || github.ref == 'refs/heads/feature/launcher-gui'))
         uses: actions/upload-artifact@v4
         with:
           name: larp-${{ github.ref_name }}-${{ github.sha }}
           path: |
             target/release/larp.exe
             target/release/larp-znver5.exe
+            target/release/larp-launcher.exe
           retention-days: 7
           if-no-files-found: error

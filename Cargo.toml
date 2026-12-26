@@ -44,6 +44,8 @@ walkdir = "2.5.1"
 opus-pure = "0.2.4"
 # Per-thread allocator for the runtime translation and recording workers.
 mimalloc = { version = "0.1.52", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
