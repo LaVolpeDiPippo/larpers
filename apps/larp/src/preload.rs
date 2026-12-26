@@ -228,6 +228,11 @@ pub(crate) fn prepare_shader_replacements() {
         binary.join("shader-replace"),
         binary.join("shaders").join("replace"),
     ];
+    // Cargo's build.rs output is target/shader-replace when the executable
+    // is target/<profile>/larp.exe. Prefer it over the source-only HLSL tree.
+    if let Some(target) = binary.parent() {
+        candidates.push(target.join("shader-replace"));
+    }
     if let Some(root) = binary.parent().and_then(Path::parent) {
         candidates.push(root.join("shader-replace"));
         candidates.push(root.join("shaders").join("replace"));
