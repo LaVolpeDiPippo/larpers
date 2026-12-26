@@ -555,11 +555,11 @@ pub fn set_package_enabled(mods_directory: &Path, package_directory: &Path, enab
     let mut moves = Vec::new();
     let mut target_names = HashSet::new();
     for (path, plugin_name, was_enabled) in files {
+        let key = plugin_name.to_ascii_lowercase();
+        ensure!(target_names.insert(key.clone()), "il pacchetto contiene due plugin con lo stesso nome");
         if was_enabled == enabled {
             continue;
         }
-        let key = plugin_name.to_ascii_lowercase();
-        ensure!(target_names.insert(key.clone()), "il pacchetto contiene due plugin con lo stesso nome");
         if enabled {
             ensure!(!external_names.contains(&key), "conflitto: un altro pacchetto attivo contiene già {plugin_name}");
         }
