@@ -1,6 +1,8 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
@@ -10,6 +12,7 @@ use larp_launcher_core::config::{
 use larp_launcher_core::display::supported_resolutions;
 use larp_launcher_core::launch::{build_launch_plan, create_launch_directories};
 use larp_launcher_core::mods::{self, ModFile};
+use larp_launcher_core::modstore::{self, CatalogMod, InstallReport};
 use larp_launcher_core::settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +33,22 @@ pub struct App {
     cache_directory: String,
     pipeline_directory: String,
     data_directory: String,
+    mods_directory: String,
+    sdl_directory: String,
+    mod_source_url: String,
+    allow_unverified_mods: bool,
+    catalogue: Vec<CatalogMod>,
+    catalogue_receiver: Option<Receiver<Result<Vec<CatalogMod>, String>>>,
+    mod_install_receiver: Option<Receiver<Result<InstallReport, String>>>,
+    sdl_install_receiver: Option<Receiver<Result<PathBuf, String>>>,
     resolution: String,
     page: Page,
     status: String,
     warning: Option<String>,
     child: Option<Child>,
+    preload_child: Option<Child>,
     log_path: Option<PathBuf>,
+    preload_log_path: Option<PathBuf>,
     mods: Vec<ModFile>,
     safe_mode: bool,
 }
@@ -53,9 +66,11 @@ impl App {
         let cache_directory = config.cache_directory.display().to_string();
         let pipeline_directory = config.pipeline_directory.display().to_string();
         let data_directory = config.data_directory.display().to_string();
+        let mods_directory = config.mods_directory.display().to_string();
+        let sdl_directory = config.sdl_directory.display().to_string();
         let settings_path = settings::title_settings_path(&config.data_directory, &config.game_directory);
         let resolution = settings::read_resolution(&settings_path).unwrap_or_else(|_| "default".to_owned());
-        let mods = mods::scan_mods(&config.larp_executable);
+        let mods = mods::scan_mods_in(&config.larp_executable, &config.mods_directory);
         let status = warning.clone().unwrap_or_else(|| "Pronto".to_owned());
         Self {
             root,
@@ -66,12 +81,22 @@ impl App {
             cache_directory,
             pipeline_directory,
             data_directory,
+            mods_directory,
+            sdl_directory,
+            mod_source_url: String::new(),
+            allow_unverified_mods: false,
+            catalogue: Vec::new(),
+            catalogue_receiver: None,
+            mod_install_receiver: None,
+            sdl_install_receiver: None,
             resolution,
             page: Page::Home,
             status,
             warning,
             child: None,
+            preload_child: None,
             log_path: None,
+            preload_log_path: None,
             mods,
             safe_mode,
         }
@@ -83,6 +108,8 @@ impl App {
         self.config.cache_directory = PathBuf::from(self.cache_directory.trim());
         self.config.pipeline_directory = PathBuf::from(self.pipeline_directory.trim());
         self.config.data_directory = PathBuf::from(self.data_directory.trim());
+        self.config.mods_directory = PathBuf::from(self.mods_directory.trim());
+        self.config.sdl_directory = PathBuf::from(self.sdl_directory.trim());
     }
 
     fn save_config(&mut self) -> anyhow::Result<()> {
@@ -112,7 +139,7 @@ impl App {
 
     fn refresh_mods(&mut self) {
         self.update_config_from_fields();
-        self.mods = mods::scan_mods(&self.config.larp_executable);
+        self.mods = mods::scan_mods_in(&self.config.larp_executable, &self.config.mods_directory);
     }
 
     fn start_game(&mut self) {
