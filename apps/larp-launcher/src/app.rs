@@ -172,6 +172,7 @@ impl App {
         }
         let directory = self.config.mods_directory.clone();
         let allow_unverified = self.allow_unverified_mods;
+        let repository_status = repository.clone();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let result = modstore::install_github_mod(
@@ -184,7 +185,7 @@ impl App {
             let _ = sender.send(result);
         });
         self.mod_install_receiver = Some(receiver);
-        self.status = format!("Download e verifica della mod da {repository} in corso...");
+        self.status = format!("Download e verifica della mod da {repository_status} in corso...");
     }
 
     fn pick_zip_install(&mut self) {
@@ -200,6 +201,7 @@ impl App {
         }
         self.update_config_from_fields();
         let directory = self.config.mods_directory.clone();
+        let path_status = path.display().to_string();
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let result = modstore::install_zip_file(&path, &directory, true)
@@ -207,7 +209,7 @@ impl App {
             let _ = sender.send(result);
         });
         self.mod_install_receiver = Some(receiver);
-        self.status = format!("Importazione di {} in corso...", path.display());
+        self.status = format!("Importazione di {path_status} in corso...");
     }
 
     fn install_sdl_runtime(&mut self) {
