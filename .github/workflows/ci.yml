@@ -103,10 +103,50 @@ jobs:
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/mainv2' || github.ref == 'refs/heads/feature/launcher-gui'))
         uses: actions/upload-artifact@v4
         with:
-          name: larp-${{ github.ref_name }}-${{ github.sha }}
+          name: larp-${{ github.sha }}
           path: |
             target/release/larp.exe
             target/release/larp-znver5.exe
             target/release/larp-launcher.exe
           retention-days: 7
           if-no-files-found: error
+
+  publish-launcher-preview:
+    name: Publish LARP Launcher preview release
+    needs: windows-build-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feature/launcher-gui'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested Windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: larp-${{ github.sha }}
+          path: dist
+
+      - name: Verify launcher executable
+        run: test -s dist/larp-launcher.exe
+
+      - name: Publish GitHub pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: launcher-v0.1.0-preview
+          target_commitish: ${{ github.sha }}
+          name: LARP Launcher v0.1.0 Preview
+          body: |
+            Prima anteprima pubblica del launcher grafico nativo per Windows.
+
+            Download: larp-launcher.exe
+
+            Per usarlo, colloca larp-launcher.exe nella cartella principale dell'installazione LARP, accanto a larp.exe. Il launcher gestisce l'avvio e le impostazioni, mentre il runtime resta larp.exe.
+
+            Questa è una pre-release: alcune funzioni previste non sono ancora incluse.
+          prerelease: true
+          draft: false
+          files: dist/larp-launcher.exe
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
