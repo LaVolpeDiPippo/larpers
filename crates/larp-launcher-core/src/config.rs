@@ -59,6 +59,14 @@ pub struct LauncherConfig {
     pub cache_directory: PathBuf,
     pub pipeline_directory: PathBuf,
     pub data_directory: PathBuf,
+    /// Dedicated per-package mod folder. Each mod is installed below this path.
+    pub mods_directory: PathBuf,
+    /// Folder containing the optional official SDL3.dll controller runtime.
+    pub sdl_directory: PathBuf,
+    /// Worker budget used by the offline pipeline preloader: auto/low/medium/high/max.
+    pub preload_threads: String,
+    /// Opt-in AMD FidelityFX FSR frame-generation swap-chain wrapper (experimental).
+    pub amd_fsr_swapchain: bool,
     pub console: ConsoleModel,
     pub input_mode: InputMode,
     pub direct_storage_ordering: DirectStorageOrdering,
@@ -76,6 +84,10 @@ impl Default for LauncherConfig {
             cache_directory: PathBuf::new(),
             pipeline_directory: PathBuf::new(),
             data_directory: PathBuf::new(),
+            mods_directory: PathBuf::new(),
+            sdl_directory: PathBuf::new(),
+            preload_threads: "auto".to_owned(),
+            amd_fsr_swapchain: false,
             console: ConsoleModel::SeriesX,
             input_mode: InputMode::Automatic,
             direct_storage_ordering: DirectStorageOrdering::Weighted,
@@ -96,6 +108,8 @@ impl LauncherConfig {
             cache_directory: cache.clone(),
             pipeline_directory: cache.join("pipelines"),
             data_directory: local.join("data"),
+            mods_directory: root.join("mods"),
+            sdl_directory: root.join("controller-runtime"),
             ..Self::default()
         }
     }
