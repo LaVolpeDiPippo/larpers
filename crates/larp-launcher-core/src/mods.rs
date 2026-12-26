@@ -44,25 +44,31 @@ pub fn mod_directories(larp_executable: &Path) -> Vec<PathBuf> {
     directories
 }
 
-/// Lists active and .off files. Active load order and duplicate precedence match the
-/// runtime: folder order first, then filename sort, deduplicated case-insensitively by name.
+/// Lists active and .off files from the legacy folders in runtime precedence order.
 pub fn scan_mods(larp_executable: &Path) -> Vec<ModFile> {
+    scan_directories(mod_directories(larp_executable))
+}
+
+/// Lists active and .off files with a user-selected package root before the legacy folders.
+/// Each package may have its own subdirectory; symlinks are never followed.
+pub fn scan_mods_in(larp_executable: &Path, custom_directory: &Path) -> Vec<ModFile> {
+    let mut directories = vec![custom_directory.to_path_buf()];
+    directories.extend(mod_directories(larp_executable));
+    scan_directories(directories)
+}
+
+fn scan_directories(directories: Vec<PathBuf>) -> Vec<ModFile> {
     let mut output = Vec::new();
     let mut active_names = HashSet::new();
     let mut load_order = 0usize;
+    let mut seen_directories = HashSet::new();
 
-    for directory in mod_directories(larp_executable) {
-        let Ok(entries) = std::fs::read_dir(&directory) else {
+    for directory in directories {
+        if !seen_directories.insert(directory.clone()) {
             continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let file_type = entry.file_type().ok()?;
-                file_type.is_file().then(|| entry.path())
-            })
-            .filter(|path| mod_details(path).is_some())
-            .collect();
+        }
+        let mut files = Vec::new();
+        collect_mod_files(&directory, 0, &mut files);
         files.sort();
 
         for path in files {
@@ -88,6 +94,29 @@ pub fn scan_mods(larp_executable: &Path) -> Vec<ModFile> {
         }
     }
     output
+}
+
+fn collect_mod_files(directory: &Path, depth: usize, output: &mut Vec<PathBuf>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_mod_files(&path, depth + 1, output);
+        } else if kind.is_file() && mod_details(&path).is_some() {
+            output.push(path);
+        }
+    }
 }
 
 fn mod_details(path: &Path) -> Option<(String, ModKind, bool)> {
