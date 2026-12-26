@@ -74,7 +74,7 @@ pub fn read_resolution(path: &Path) -> io::Result<String> {
     let mut resolution = "default";
     for line in text.lines() {
         if let Some((key, value)) = parse_entry(line) {
-            if key.eq_ignore_ascii_case("resolution") {
+            if key == "resolution" {
                 resolution = if value.is_empty() { "default" } else { value };
             }
         }
@@ -154,9 +154,12 @@ fn set_key(lines: &mut Vec<String>, key: &str, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn scratch() -> PathBuf {
-        let path = std::env::temp_dir().join(format!("larp-launcher-settings-{}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-launcher-settings-{}-{serial}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
