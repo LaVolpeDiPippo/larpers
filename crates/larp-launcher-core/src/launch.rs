@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{ensure, Context, Result};
 
@@ -40,6 +43,97 @@ fn set_path(environment: &mut BTreeMap<OsString, OsString>, key: &str, value: &P
     environment.insert(OsString::from(key), value.as_os_str().to_os_string());
 }
 
+/// Read the release marker without loading a potentially large executable into RAM.
+/// Both the generic and Zen 5 binaries must come from the same build.
+fn embedded_build_id(path: &Path) -> Option<String> {
+    const MARKER: &[u8] = b"LARP-BUILD-ID:";
+    const ID_WITH_TERMINATOR: usize = 28;
+    let mut file = File::open(path).ok()?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut carry = Vec::new();
+    let mut found: Option<String> = None;
+
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        let mut chunk = Vec::with_capacity(carry.len() + read);
+        chunk.extend_from_slice(&carry);
+        chunk.extend_from_slice(&buffer[..read]);
+
+        let mut search_from = 0usize;
+        while search_from + MARKER.len() <= chunk.len() {
+            let Some(relative) = chunk[search_from..]
+                .windows(MARKER.len())
+                .position(|window| window == MARKER)
+            else {
+                break;
+            };
+            let start = search_from + relative + MARKER.len();
+            let end = start + ID_WITH_TERMINATOR;
+            if end <= chunk.len() {
+                let candidate = &chunk[start..end];
+                let valid = candidate[12] == b'-'
+                    && candidate[27] == b';'
+                    && candidate[..12].iter().all(|byte| byte.is_ascii_hexdigit())
+                    && candidate[13..27].iter().all(|byte| byte.is_ascii_digit());
+                if valid {
+                    let id = String::from_utf8(candidate[..27].to_vec()).ok()?;
+                    if found.as_ref().is_some_and(|previous| previous != &id) {
+                        return None;
+                    }
+                    found = Some(id);
+                }
+            }
+            search_from = start;
+        }
+
+        // Retain enough bytes to detect a marker split across two reads.
+        let keep = MARKER.len() + ID_WITH_TERMINATOR;
+        let from = chunk.len().saturating_sub(keep);
+        carry = chunk[from..].to_vec();
+    }
+
+    found
+}
+
+/// Mirrors the PowerShell launcher's guarded Zen 5 selection:
+/// CPU/OS support is probed by the generic executable, and the specialized
+/// executable is used only when both binaries carry the same release marker.
+pub fn select_larp_executable(configured: &Path) -> PathBuf {
+    let is_generic = configured
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("larp.exe"));
+    if !is_generic {
+        return configured.to_path_buf();
+    }
+
+    let Some(directory) = configured.parent() else {
+        return configured.to_path_buf();
+    };
+    let zen5 = directory.join("larp-znver5.exe");
+    if !zen5.is_file() {
+        return configured.to_path_buf();
+    }
+
+    let compatible = Command::new(configured)
+        .arg("check-znver5")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !compatible {
+        return configured.to_path_buf();
+    }
+
+    match (embedded_build_id(configured), embedded_build_id(&zen5)) {
+        (Some(generic_id), Some(zen5_id)) if generic_id == zen5_id => zen5,
+        _ => configured.to_path_buf(),
+    }
+}
+
 /// Builds the child process plan without starting the game or changing any files.
 /// Resolution is intentionally not an environment variable: it lives in the same
 /// settings.ini that F10 edits, so a saved F10 value is not pinned by the launcher.
@@ -57,7 +151,7 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
     ensure!(!config.pipeline_directory.as_os_str().is_empty(), "Imposta la cartella pipeline.");
     ensure!(!config.mods_directory.as_os_str().is_empty(), "Imposta la cartella mod.");
 
-    let executable = config.larp_executable.clone();
+    let executable = select_larp_executable(&config.larp_executable);
     let game_executable = config.game_directory.join(GAME_EXE);
     let arguments = vec![
         OsString::from("run"),
@@ -238,6 +332,24 @@ mod tests {
             ..LauncherConfig::default()
         };
         (root, config)
+    }
+
+    #[test]
+    fn embedded_build_id_is_found_even_when_marker_crosses_a_read_boundary() {
+        let path = std::env::temp_dir().join(format!(
+            "larp-build-id-{}-{}.exe",
+            std::process::id(),
+            17
+        ));
+        let id = format!("{}-{}", "a".repeat(12), "1".repeat(14));
+        let mut contents = vec![b'x'; (64 * 1024) - 7];
+        contents.extend_from_slice(b"LARP-BUILD-ID:");
+        contents.extend_from_slice(id.as_bytes());
+        contents.push(b';');
+        std::fs::write(&path, contents).unwrap();
+
+        assert_eq!(embedded_build_id(&path).as_deref(), Some(id.as_str()));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
