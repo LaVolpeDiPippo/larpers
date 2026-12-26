@@ -477,10 +477,7 @@ impl App {
 
     fn open_mod_folder(&mut self) {
         self.update_config_from_fields();
-        let directory = mods::mod_directories(&self.config.larp_executable)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| self.root.join("mods"));
+        let directory = self.config.mods_directory.clone();
         if let Err(error) = std::fs::create_dir_all(&directory) {
             self.status = format!("Impossibile creare la cartella mod: {error}");
             return;
@@ -546,7 +543,7 @@ impl App {
 
         ui.add_space(18.0);
         ui.horizontal(|ui| {
-            let can_launch = self.child.is_none();
+            let can_launch = self.child.is_none() && self.preload_child.is_none();
             if ui
                 .add_enabled(can_launch, egui::Button::new(egui::RichText::new("GIOCA").size(20.0)))
                 .clicked()
@@ -607,13 +604,67 @@ impl App {
     }
 
     fn draw_performance(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Prestazioni e misure");
+        ui.heading("Prestazioni, shader e pipeline");
         ui.checkbox(
             &mut self.config.gpu_profiling,
             "Profiling GPU dettagliato (LARP_CARD_TIMES)",
         );
         ui.label("Aggiunge timestamp GPU a draw, dispatch e attività delle code. Usalo per sessioni brevi: la misurazione aggiunge lavoro.");
-        ui.label("Il monitoraggio sessione è già disponibile nel runtime; questo interruttore non modifica profili del driver.");
+        ui.separator();
+
+        ui.label(egui::RichText::new("Precompilazione offline").strong());
+        ui.label("LARP riproduce e compila le pipeline registrate durante sessioni precedenti, senza avviare il gioco. Non può inventare pipeline mai osservate: per coprire nuove scene, esplorale prima in gioco.");
+        egui::ComboBox::from_id_salt("preload-threads")
+            .selected_text(match self.config.preload_threads.as_str() {
+                "low" => "Thread: Basso",
+                "medium" => "Thread: Medio",
+                "high" => "Thread: Alto",
+                "max" => "Thread: Massimo",
+                _ => "Thread: Automatico (CPU/RAM)",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.config.preload_threads, "auto".to_owned(), "Automatico (CPU/RAM)");
+                ui.selectable_value(&mut self.config.preload_threads, "low".to_owned(), "Basso");
+                ui.selectable_value(&mut self.config.preload_threads, "medium".to_owned(), "Medio");
+                ui.selectable_value(&mut self.config.preload_threads, "high".to_owned(), "Alto");
+                ui.selectable_value(&mut self.config.preload_threads, "max".to_owned(), "Massimo");
+            });
+        ui.horizontal(|ui| {
+            let can_preload = self.child.is_none() && self.preload_child.is_none();
+            if ui.add_enabled(can_preload, egui::Button::new("Precompila shader e pipeline offline")).clicked() {
+                self.start_preload();
+            }
+            if ui.button("Apri log").clicked() {
+                if let Some(path) = self.preload_log_path.as_ref() {
+                    Self::open_path(path);
+                } else {
+                    self.open_logs();
+                }
+            }
+        });
+        if self.preload_child.is_some() {
+            ui.label(egui::RichText::new("Precompilazione in corso…").color(egui::Color32::LIGHT_BLUE));
+        }
+        let progress_path = self.config.pipeline_directory.join("offline-preload-progress.txt");
+        if let Ok(progress) = std::fs::read_to_string(&progress_path) {
+            ui.label("Ultimo stato del preloader:");
+            ui.monospace(progress.lines().take(8).collect::<Vec<_>>().join("\n"));
+        }
+        if let Some(path) = &self.preload_log_path {
+            ui.label(egui::RichText::new(format!("Log: {}", path.display())).small());
+        }
+
+        ui.separator();
+        ui.label(egui::RichText::new("Presentazione AMD").strong());
+        ui.checkbox(
+            &mut self.config.amd_fsr_swapchain,
+            "Swapchain AMD FidelityFX (FSR Frame Generation, sperimentale)",
+        );
+        ui.label("Quando attiva, LARP chiede al runtime AMD FidelityFX di gestire la swapchain di presentazione per FSR Frame Generation. Non è una swapchain AMD generica: richiede un runtime FSR FG compatibile e può ricadere sulla swapchain standard se il provider non è disponibile. È disattivata per impostazione predefinita.");
+
+        ui.separator();
+        ui.label(egui::RichText::new("Diagnostica").strong());
+        ui.label("Il monitoraggio sessione è già disponibile nel runtime; il profiling GPU dettagliato non modifica profili del driver.");
         if ui.button("Salva impostazioni").clicked() {
             if let Err(error) = self.save_config() {
                 self.status = format!("Salvataggio non riuscito: {error:#}");
@@ -634,7 +685,7 @@ impl App {
             if ui.button("Apri cartella mod").clicked() {
                 self.open_mod_folder();
             }
-            if ui.button("Aggiorna elenco").clicked() {
+            if ui.button("Aggiorna installate").clicked() {
                 self.refresh_mods();
             }
             if changed && !self.safe_mode {
@@ -649,14 +700,75 @@ impl App {
         if self.safe_mode {
             ui.label("La modalità sicura disattiva le mod per questa sessione.");
         }
-        ui.label("Il loader carica file DLL e ASI già presenti. Un file .off è escluso dal loader.");
-        ui.add_space(8.0);
 
+        Self::path_field(ui, "Cartella mod dedicata", &mut self.mods_directory, true, false);
+        ui.label("Il loader cerca ricorsivamente DLL e ASI in questa cartella. Ogni pacchetto viene installato in una sottocartella separata; le cartelle legacy restano disponibili.");
+        ui.separator();
+
+        ui.label(egui::RichText::new("Installa da GitHub o ZIP").strong());
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.mod_source_url)
+                .desired_width(470.0)
+                .hint_text("https://github.com/autore/mod"));
+            if ui.button("Installa repository").clicked() {
+                self.install_repository(self.mod_source_url.trim().to_owned(), None);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Importa archivio ZIP…").clicked() {
+                self.pick_zip_install();
+            }
+            ui.checkbox(&mut self.allow_unverified_mods, "Consento mod community senza checksum verificato");
+        });
+        ui.label("Il launcher scarica gli asset della Release GitHub (ZIP, DLL o ASI), non esegue script del repository. Per gli asset con digest SHA-256 verifica il file; per ZIP locali o release senza digest richiede il consenso esplicito.");
+        ui.label("DLL e ASI sono codice nativo: installa solo mod di cui ti fidi. L'estrattore blocca path traversal, link simbolici, eseguibili e DLL proxy di sistema.");
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Catalogo community").strong());
+            if ui.button("Aggiorna catalogo online").clicked() {
+                self.refresh_catalogue();
+            }
+            if self.catalogue_receiver.is_some() {
+                ui.spinner();
+            }
+        });
+        let catalogue = self.catalogue.clone();
+        if catalogue.is_empty() {
+            ui.label("Nessuna voce caricata. Il catalogo è filtrato usando il tracker delle segnalazioni.");
+        } else {
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for entry in catalogue {
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&entry.name).strong());
+                            ui.label(egui::RichText::new(&entry.category).weak().small());
+                            if ui.button("Installa").clicked() {
+                                self.install_repository(entry.repo.clone(), Some(entry.name.clone()));
+                            }
+                        });
+                        if !entry.description.is_empty() {
+                            ui.label(&entry.description);
+                        }
+                        ui.label(egui::RichText::new(format!(
+                            "{} · {} · release {}",
+                            entry.repo,
+                            if entry.licence.is_empty() { "licenza non dichiarata" } else { &entry.licence },
+                            if entry.latest_tag.is_empty() { "ultima" } else { &entry.latest_tag },
+                        )).small().weak());
+                    });
+                }
+            });
+        }
+        ui.separator();
+
+        ui.label(egui::RichText::new("Mod installate").strong());
+        ui.label("Il loader carica i file DLL/ASI presenti; i file .off sono disattivati. L'ordine e i duplicati mostrati seguono la precedenza effettiva del runtime.");
         let items = self.mods.clone();
         if items.is_empty() {
             ui.label("Nessuna mod DLL/ASI trovata nelle cartelle riconosciute.");
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
             for item in items {
                 ui.horizontal(|ui| {
                     let mut enabled = item.enabled;
@@ -679,8 +791,7 @@ impl App {
                 ui.separator();
             }
         });
-        ui.add_space(8.0);
-        ui.label("Installazione da archivio, catalogo, dipendenze PE e rollback non sono ancora inclusi in questa prima fase.");
+        ui.label("Le cartelle separate evitano collisioni di file e rendono ogni mod gestibile singolarmente. Non possono però rimappare i tasti interni a DLL di terze parti: per eventuali hotkey condivise controlla la documentazione della mod. I duplicati di DLL/ASI vengono segnalati perché il loader ne caricherebbe una sola.");
     }
 
     fn path_field(
@@ -718,6 +829,17 @@ impl App {
         Self::path_field(ui, "Cache shader", &mut self.cache_directory, true, false);
         Self::path_field(ui, "Cache pipeline", &mut self.pipeline_directory, true, false);
         Self::path_field(ui, "Dati / salvataggi", &mut self.data_directory, true, false);
+        Self::path_field(ui, "Runtime controller SDL3", &mut self.sdl_directory, true, false);
+        ui.horizontal(|ui| {
+            if ui.button("Installa runtime SDL3 ufficiale").clicked() {
+                self.install_sdl_runtime();
+            }
+            if ui.button("Apri cartella SDL3").clicked() {
+                Self::open_path(Path::new(&self.sdl_directory));
+            }
+        });
+        ui.label("DualShock 4, DualSense e DualSense Edge hanno già supporto HID nativo via USB/Bluetooth: non richiedono driver aggiuntivi. SDL3 amplia la compatibilità con gamepad generici e controller non esposti da XInput; il download installa solo SDL3.dll (libreria user-mode verificata), non un driver di sistema.");
+        ui.label("Per i controller che richiedono un mapping specifico puoi usare il driver ufficiale del produttore o Steam Input. Evita di attivare contemporaneamente più remapper che creano pad virtuali.");
         ui.separator();
 
         egui::ComboBox::from_id_salt("console-model")
@@ -762,7 +884,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_game();
-        ui.request_repaint_after(Duration::from_millis(500));
+        self.poll_preload();
+        self.poll_background_tasks();
+        ui.request_repaint_after(Duration::from_millis(350));
         egui::Panel::top("launcher-header").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("LARP Launcher");
@@ -770,6 +894,8 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new("Windows · Direct3D 12").weak());
                 if self.child.is_some() {
                     ui.label(egui::RichText::new("IN ESECUZIONE").color(egui::Color32::from_rgb(130, 220, 150)));
+                } else if self.preload_child.is_some() {
+                    ui.label(egui::RichText::new("PRECOMPILAZIONE").color(egui::Color32::LIGHT_BLUE));
                 }
             });
         });
