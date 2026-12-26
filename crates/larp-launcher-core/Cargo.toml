@@ -12,6 +12,9 @@ anyhow.workspace = true
 larp-game.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+reqwest.workspace = true
+zip.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true
