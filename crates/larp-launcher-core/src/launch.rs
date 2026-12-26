@@ -114,16 +114,15 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
         environment.insert(OsString::from("LARP_NO_MODS"), OsString::from("1"));
     }
 
+    // The existing normal launcher enables DRED even without the GPU profiling BAT.
+    // The profiling option adds the expensive per-draw/dispatch timestamps and keeps
+    // the session watch explicitly enabled for a short diagnostic run.
+    environment.insert(OsString::from("LARP_D3D12_DRED"), OsString::from("1"));
     if config.gpu_profiling {
         environment.insert(OsString::from("LARP_CARD_TIMES"), OsString::from("1"));
         environment.insert(OsString::from("LARP_SESSION_WATCH"), OsString::from("1"));
-        environment.insert(OsString::from("LARP_D3D12_DRED"), OsString::from("1"));
     } else {
-        remove_environment.extend(
-            ["LARP_CARD_TIMES", "LARP_D3D12_DRED"]
-                .into_iter()
-                .map(OsString::from),
-        );
+        remove_environment.push(OsString::from("LARP_CARD_TIMES"));
     }
 
     let binary_directory = executable.parent().unwrap_or(root);
@@ -218,6 +217,20 @@ mod tests {
         assert_eq!(plan.environment.get(OsStr::new("LARP_DSTORAGE_ORDERING")).unwrap(), "fifo");
         assert!(plan.environment.contains_key(OsStr::new("LARP_CONTROLS")));
         assert_eq!(plan.arguments[3], "series-s");
+        assert_eq!(plan.environment.get(OsStr::new("LARP_D3D12_DRED")).unwrap(), "1");
+        assert!(plan.remove_environment.iter().any(|key| key == "LARP_CARD_TIMES"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gpu_profiling_adds_card_timestamps_without_touching_driver_profiles() {
+        let (root, mut config) = test_paths();
+        config.gpu_profiling = true;
+        let plan = build_launch_plan(&config, &root).unwrap();
+        assert_eq!(plan.environment.get(OsStr::new("LARP_CARD_TIMES")).unwrap(), "1");
+        assert_eq!(plan.environment.get(OsStr::new("LARP_SESSION_WATCH")).unwrap(), "1");
+        assert_eq!(plan.environment.get(OsStr::new("LARP_D3D12_DRED")).unwrap(), "1");
+        assert!(!plan.environment.contains_key(OsStr::new("LARP_NV_PROFILE")));
         let _ = std::fs::remove_dir_all(root);
     }
 
