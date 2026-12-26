@@ -55,6 +55,7 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
     ensure!(!config.cache_directory.as_os_str().is_empty(), "Imposta la cartella cache.");
     ensure!(!config.data_directory.as_os_str().is_empty(), "Imposta la cartella dati/salvataggi.");
     ensure!(!config.pipeline_directory.as_os_str().is_empty(), "Imposta la cartella pipeline.");
+    ensure!(!config.mods_directory.as_os_str().is_empty(), "Imposta la cartella mod.");
 
     let executable = config.larp_executable.clone();
     let game_executable = config.game_directory.join(GAME_EXE);
@@ -78,6 +79,10 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
         "LARP_LOG_FILE",
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
+        "LARP_FSR_FG_PROXY",
+        "LARP_SDL_PATH",
+        "LARP_MODS_DIR",
+        "LARP_PRELOAD_THREADS",
     ]
     .into_iter()
     .map(OsString::from)
@@ -92,6 +97,26 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
         OsString::from("LARP_DSTORAGE_ORDERING"),
         OsString::from(config.direct_storage_ordering.argument()),
     );
+
+    // The configured folder is searched before the legacy mods folders. The runtime
+    // recursively scans it, preserving a separate subdirectory for every installed package.
+    set_path(&mut environment, "LARP_MODS_DIR", &config.mods_directory);
+
+    // SDL3 is an optional user-mode controller runtime, not a kernel driver. The
+    // game already has native XInput and PlayStation HID support without this file.
+    if config.sdl_directory.join("SDL3.dll").is_file() {
+        set_path(&mut environment, "LARP_SDL_PATH", &config.sdl_directory);
+    } else {
+        remove_environment.push(OsString::from("LARP_SDL_PATH"));
+    }
+
+    // AMD's FidelityFX FSR frame-generation swap-chain wrapper remains opt-in:
+    // it is experimental and only applies when the AMD FSR FG runtime is available.
+    if config.amd_fsr_swapchain {
+        environment.insert(OsString::from("LARP_FSR_FG_PROXY"), OsString::from("1"));
+    } else {
+        remove_environment.push(OsString::from("LARP_FSR_FG_PROXY"));
+    }
 
     match config.input_mode {
         crate::config::InputMode::Automatic => {
@@ -168,6 +193,7 @@ pub fn create_launch_directories(plan: &LaunchPlan, config: &LauncherConfig) -> 
         &config.cache_directory,
         &config.data_directory,
         &config.pipeline_directory,
+        &config.mods_directory,
         &plan.log_directory,
     ] {
         std::fs::create_dir_all(path)
