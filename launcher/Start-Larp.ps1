@@ -325,27 +325,6 @@ $threadLabel.Location=New-Object System.Drawing.Point(22,553); $threadLabel.Size
 $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='DropDownList'
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
-$outputResolutionLabel = New-Object System.Windows.Forms.Label
-$outputResolutionLabel.Text='Risoluzione uscita'
-$outputResolutionLabel.Location=New-Object System.Drawing.Point(22,584)
-$outputResolutionLabel.Size=New-Object System.Drawing.Size(100,22)
-$form.Controls.Add($outputResolutionLabel)
-$outputResolution = New-Object System.Windows.Forms.ComboBox
-$outputResolution.DropDownStyle='DropDownList'
-[void]$outputResolution.Items.AddRange(@(
-    'Auto (monitor principale)',
-    '1920x1080',
-    '2560x1440',
-    '3440x1440',
-    '3840x2160',
-    '5120x1440'
-))
-$outputResolution.SelectedIndex=0
-$outputResolution.Location=New-Object System.Drawing.Point(125,579)
-$outputResolution.Size=New-Object System.Drawing.Size(250,26)
-$form.Controls.Add($outputResolution)
-$outputResolutionTip = New-Object System.Windows.Forms.ToolTip
-$outputResolutionTip.SetToolTip($outputResolution, 'Auto usa la risoluzione fisica attiva del monitor, non le dimensioni logiche ridotte dallo scaling Windows. Viene applicata prima della creazione della swapchain.')
 $fgHelp = New-Object System.Windows.Forms.Label
 $fgHelp.Text='Frame Generation: gestiscila dal menu F10; su AMD richiede Upscaler = FSR.'
 $fgHelp.Location=New-Object System.Drawing.Point(282,550)
@@ -467,7 +446,6 @@ function Read-Settings {
         CacheDirectory=$script:Boxes.CacheDirectory.Text.Trim(); PipelineDirectory=$script:Boxes.PipelineDirectory.Text.Trim();
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
-        OutputResolution=[string]$outputResolution.SelectedItem;
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem; LogMode=$selectedLogMode;
         FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
         PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
@@ -656,6 +634,9 @@ function Start-Larp([bool]$Preload) {
         $env:LARP_CACHE_DIR=$settings.CacheDirectory
         $env:LARP_DATA_DIR=$settings.DataDirectory
         $env:LARP_PIPELINE_CACHE_DIR=$settings.PipelineDirectory
+        # LARP gives these environment variables precedence over settings.ini.
+        # Clear inherited overrides so the in-game F10 menu remains authoritative.
+        Remove-Item Env:\LARP_NATIVE_OUTPUT,Env:\LARP_NATIVE_SIZE,Env:\LARP_RESOLUTION -ErrorAction SilentlyContinue
         if (-not $Preload) {
             $ordering = [string]$settings.DirectStorageOrdering
             if ($script:DStorageOrderingValues -notcontains $ordering) { $ordering = 'weighted' }
@@ -666,29 +647,7 @@ function Start-Larp([bool]$Preload) {
             Remove-Item Env:\LARP_DSTORAGE_ORDERING -ErrorAction SilentlyContinue
         }
         if (-not $Preload) {
-            $chosenResolution = [string]$settings.OutputResolution
-            if ([string]::IsNullOrWhiteSpace($chosenResolution) -or $chosenResolution -eq 'Auto (monitor principale)') {
-                $chosenResolution = Get-PrimaryDisplayResolution
-                if ([string]::IsNullOrWhiteSpace($chosenResolution)) {
-                    throw 'Non riesco a rilevare la risoluzione fisica del monitor. Scegli una risoluzione manuale nel launcher.'
-                }
-                $resolutionSource = 'monitor principale'
-            } else {
-                $resolutionSource = 'selezione manuale'
-            }
-            if ($chosenResolution -notmatch '^(?<w>[0-9]{3,5})x(?<h>[0-9]{3,5})$') {
-                throw "Risoluzione non valida: $chosenResolution."
-            }
-            $resolutionWidth = [int]$Matches['w']
-            $resolutionHeight = [int]$Matches['h']
-            if ($resolutionWidth -lt 640 -or $resolutionHeight -lt 480 -or
-                $resolutionWidth -gt 16384 -or $resolutionHeight -gt 8640) {
-                throw "Risoluzione fuori dai limiti supportati: $chosenResolution."
-            }
-            $env:LARP_RESOLUTION = $chosenResolution
-            $log.AppendText(("Risoluzione di rendering: {0} ({1}); applicata prima della creazione della swapchain." -f $chosenResolution,$resolutionSource) + [Environment]::NewLine)
-        } else {
-            Remove-Item Env:\LARP_RESOLUTION -ErrorAction SilentlyContinue
+            $log.AppendText("Risoluzione: gestiscila dal menu F10; la scelta viene salvata in settings.ini e applicata al prossimo avvio.`r`n")
         }
         # AMD's release option is kept in options.ini; the runtime consumes the
         # same value through LARP_FSR_FG_VERSION. Blank/missing leaves any
@@ -950,17 +909,6 @@ $timer.Add_Tick({
     } } catch {} }
 })
 if ($null -ne $config) {
-    if ($config.PSObject.Properties['OutputResolution']) {
-        $savedResolution = [string]$config.OutputResolution
-        if (-not [string]::IsNullOrWhiteSpace($savedResolution)) {
-            $resolutionIndex = $outputResolution.Items.IndexOf($savedResolution)
-            if ($resolutionIndex -lt 0 -and $savedResolution -match '^[0-9]{3,5}x[0-9]{3,5}$') {
-                [void]$outputResolution.Items.Add($savedResolution)
-                $resolutionIndex = $outputResolution.Items.IndexOf($savedResolution)
-            }
-            if ($resolutionIndex -ge 0) { $outputResolution.SelectedIndex = $resolutionIndex }
-        }
-    }
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
