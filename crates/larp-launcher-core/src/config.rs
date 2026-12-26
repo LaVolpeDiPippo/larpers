@@ -146,7 +146,10 @@ fn load_with_legacy(path: &Path, legacy_path: &Path, root: &Path) -> (LauncherCo
     if legacy_path.is_file() {
         return match std::fs::read(legacy_path)
             .context("reading legacy PowerShell launcher settings")
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).context("parsing legacy PowerShell launcher settings"))
+            .and_then(|bytes| {
+                let json = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+                serde_json::from_slice::<Value>(json).context("parsing legacy PowerShell launcher settings")
+            })
         {
             Ok(value) => {
                 let config = import_legacy_settings(&value, root);
@@ -328,7 +331,9 @@ mod tests {
             "DirectStorageOrdering": "fifo",
             "OutputResolution": "2560x1440"
         }"#;
-        std::fs::write(&legacy, raw).unwrap();
+        // Windows PowerShell 5 writes JSON with a UTF-8 BOM when using Set-Content -Encoding UTF8.
+        let raw_with_bom = format!("\u{FEFF}{raw}");
+        std::fs::write(&legacy, raw_with_bom.as_bytes()).unwrap();
 
         let (config, note) = load_with_legacy(&native, &legacy, &root);
         assert_eq!(config.larp_executable, PathBuf::from(r"C:\Larp\bin\larp.exe"));
@@ -342,7 +347,7 @@ mod tests {
         assert!(note.unwrap().contains("rimasto invariato"));
 
         config.save(&native).unwrap();
-        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), raw);
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), raw_with_bom);
         assert!(native.is_file());
         let _ = std::fs::remove_dir_all(root);
     }
