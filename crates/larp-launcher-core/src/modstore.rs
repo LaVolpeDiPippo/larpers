@@ -726,6 +726,88 @@ mod tests {
         assert!(safe_relative_path("/root/plugin.dll").is_err());
     }
 
+    fn unique_test_root(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "larp-modstore-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn write_package_manifest(directory: &Path, name: &str) {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(
+            directory.join("larp-mod.json"),
+            serde_json::json!({
+                "name": name,
+                "source": "test fixture",
+                "checksum_verified": true
+            }).to_string(),
+        ).unwrap();
+    }
+
+    #[test]
+    fn managed_package_can_be_disabled_enabled_listed_and_removed() {
+        let root = unique_test_root("lifecycle");
+        let package = root.join("sample-mod");
+        write_package_manifest(&package, "Sample Mod");
+        fs::write(package.join("one.dll"), b"one").unwrap();
+        fs::write(package.join("two.asi"), b"two").unwrap();
+
+        let listed = installed_packages(&root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Sample Mod");
+        assert_eq!(listed[0].plugin_files, 2);
+        assert_eq!(listed[0].enabled_files, 2);
+
+        set_package_enabled(&root, &package, false).unwrap();
+        assert!(package.join("one.dll.off").is_file());
+        assert!(package.join("two.asi.off").is_file());
+        assert_eq!(installed_packages(&root).unwrap()[0].enabled_files, 0);
+
+        set_package_enabled(&root, &package, true).unwrap();
+        assert!(package.join("one.dll").is_file());
+        assert!(package.join("two.asi").is_file());
+        assert_eq!(installed_packages(&root).unwrap()[0].enabled_files, 2);
+
+        remove_installed_package(&root, &package).unwrap();
+        assert!(!package.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_activation_refuses_a_plugin_name_collision() {
+        let root = unique_test_root("collision");
+        let first = root.join("first-mod");
+        let second = root.join("second-mod");
+        write_package_manifest(&first, "First");
+        write_package_manifest(&second, "Second");
+        fs::write(first.join("shared.dll"), b"first").unwrap();
+        fs::write(second.join("shared.dll.off"), b"second").unwrap();
+
+        let error = set_package_enabled(&root, &second, true).unwrap_err().to_string();
+        assert!(error.contains("conflitto"));
+        assert!(second.join("shared.dll.off").is_file());
+        assert!(!second.join("shared.dll").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn package_removal_refuses_unmanaged_folders_and_paths_outside_root() {
+        let root = unique_test_root("boundaries");
+        fs::create_dir_all(&root).unwrap();
+        let unmanaged = root.join("unmanaged");
+        fs::create_dir_all(&unmanaged).unwrap();
+        let outside = unique_test_root("outside");
+        write_package_manifest(&outside, "Outside");
+        assert!(remove_installed_package(&root, &unmanaged).is_err());
+        assert!(remove_installed_package(&root, &outside).is_err());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
     #[test]
     fn slug_is_safe_and_stable() {
         assert_eq!(slugify("My Cool Mod!"), "my-cool-mod");
