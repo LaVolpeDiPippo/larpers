@@ -793,18 +793,27 @@ impl App {
             let mods_root = self.config.mods_directory.clone();
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    let mut enabled = package.plugin_files > 0 && package.enabled_files > 0;
-                    let response = ui.checkbox(&mut enabled, "");
-                    if response.changed() {
-                        if self.child.is_some() {
-                            self.status = "Chiudi il gioco prima di modificare i pacchetti mod.".to_owned();
-                        } else {
-                            match modstore::set_package_enabled(&mods_root, &package_path, enabled) {
-                                Ok(()) => {
-                                    self.pending_mod_removal = None;
-                                    self.refresh_mods();
+                    if package.plugin_files > 0 && package.enabled_files < package.plugin_files {
+                        if ui.button("Attiva tutto").clicked() {
+                            if self.child.is_some() {
+                                self.status = "Chiudi il gioco prima di modificare i pacchetti mod.".to_owned();
+                            } else {
+                                match modstore::set_package_enabled(&mods_root, &package_path, true) {
+                                    Ok(()) => self.refresh_mods(),
+                                    Err(error) => self.status = format!("Attivazione del pacchetto non riuscita: {error:#}"),
                                 }
-                                Err(error) => self.status = format!("Modifica del pacchetto non riuscita: {error:#}"),
+                            }
+                        }
+                    }
+                    if package.enabled_files > 0 {
+                        if ui.button("Disattiva tutto").clicked() {
+                            if self.child.is_some() {
+                                self.status = "Chiudi il gioco prima di modificare i pacchetti mod.".to_owned();
+                            } else {
+                                match modstore::set_package_enabled(&mods_root, &package_path, false) {
+                                    Ok(()) => self.refresh_mods(),
+                                    Err(error) => self.status = format!("Disattivazione del pacchetto non riuscita: {error:#}"),
+                                }
                             }
                         }
                     }
