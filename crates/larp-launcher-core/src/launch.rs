@@ -353,6 +353,23 @@ mod tests {
     }
 
     #[test]
+    fn embedded_build_id_rejects_executables_with_mixed_release_markers() {
+        let path = std::env::temp_dir().join(format!(
+            "larp-build-id-mismatch-{}.exe",
+            std::process::id()
+        ));
+        let first = format!("{}-{}", "a".repeat(12), "1".repeat(14));
+        let second = format!("{}-{}", "b".repeat(12), "2".repeat(14));
+        let contents = format!(
+            "LARP-BUILD-ID:{first};LARP-BUILD-ID:{second};"
+        );
+        std::fs::write(&path, contents).unwrap();
+
+        assert_eq!(embedded_build_id(&path), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn launch_plan_passes_paths_as_single_arguments_and_does_not_pin_resolution() {
         let (root, config) = test_paths();
         let plan = build_launch_plan(&config, &root).unwrap();
