@@ -247,11 +247,11 @@ impl App {
         Self::open_path(&directory);
     }
 
-    fn draw_sidebar(&mut self, context: &egui::Context) {
-        egui::SidePanel::left("launcher-navigation")
+    fn draw_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("launcher-navigation")
             .resizable(false)
-            .default_width(184.0)
-            .show(context, |ui| {
+            .default_size(184.0)
+            .show(ui, |ui| {
                 ui.add_space(12.0);
                 ui.heading("LARP");
                 ui.label(egui::RichText::new("Launcher").color(egui::Color32::from_gray(190)));
@@ -519,10 +519,10 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_game();
-        context.request_repaint_after(Duration::from_millis(500));
-        egui::TopBottomPanel::top("launcher-header").show(context, |ui| {
+        ui.request_repaint_after(Duration::from_millis(500));
+        egui::Panel::top("launcher-header").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("LARP Launcher");
                 ui.separator();
@@ -532,9 +532,9 @@ impl eframe::App for App {
                 }
             });
         });
-        self.draw_sidebar(context);
+        self.draw_sidebar(ui);
 
-        egui::CentralPanel::default().show(context, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.page {
                 Page::Home => self.draw_home(ui),
                 Page::Graphics => self.draw_graphics(ui),
