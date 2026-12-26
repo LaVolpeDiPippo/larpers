@@ -194,12 +194,16 @@ pub fn load_mfg() {
     }
 }
 
-/// Loads `.dll` and `.asi` mods from `<larp-root>\mods`, `<exe-dir>\mods`, and `%LOCALAPPDATA%\larp\mods`.
+/// Loads .dll and .asi files from the configured package root and the legacy locations.
+/// Packages may live in their own subdirectories; symlinks are not followed.
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
     let mut dirs = Vec::new();
+    if let Some(custom) = std::env::var_os("LARP_MODS_DIR").filter(|value| !value.is_empty()) {
+        dirs.push(PathBuf::from(custom));
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             if let Some(root) = bin_dir.parent() {
@@ -213,27 +217,22 @@ pub fn load_mods() {
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     let mut dlls: Vec<PathBuf> = Vec::new();
 
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        if !seen_dirs.insert(dir.clone()) {
             continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
-                    })
-            })
-            .collect();
+        }
+        let mut found = Vec::new();
+        collect_mod_paths(&dir, 0, &mut found);
         found.sort();
         for path in found {
             if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
                 if seen_names.insert(file_name) {
                     dlls.push(path);
+                } else {
+                    tracing::warn!(path = %path.display(), "mod skipped: another package already supplied a file with this name");
                 }
             }
         }
@@ -253,6 +252,33 @@ pub fn load_mods() {
                 tracing::warn!(mod_name = %name, path = %dll.display(), error = code, "mod failed to load");
                 eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
             }
+        }
+    }
+}
+
+fn collect_mod_paths(directory: &Path, depth: usize, output: &mut Vec<PathBuf>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_mod_paths(&path, depth + 1, output);
+        } else if kind.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi")
+            })
+        {
+            output.push(path);
         }
     }
 }
