@@ -32,14 +32,45 @@ fn parse_entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value))
 }
 
+/// Decodes the same encodings accepted by the LARP runtime: UTF-8 (with or
+/// without BOM), UTF-16 LE/BE with BOM, and replacement for malformed bytes.
+fn decode_settings(bytes: &[u8]) -> String {
+    fn decode_utf16(rest: &[u8], word: fn([u8; 2]) -> u16) -> String {
+        let mut words = rest.chunks_exact(2);
+        let text: String = char::decode_utf16(
+            words.by_ref().map(|pair| word([pair[0], pair[1]])),
+        )
+        .map(|character| character.unwrap_or('\u{FFFD}'))
+        .collect();
+        if words.remainder().is_empty() {
+            text
+        } else {
+            format!("{text}\u{FFFD}")
+        }
+    }
+
+    let text = match bytes {
+        [0xFF, 0xFE, rest @ ..] => decode_utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => decode_utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    };
+    text.strip_prefix('\u{FEFF}')
+        .unwrap_or(&text)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
+fn read_settings_text(path: &Path) -> io::Result<String> {
+    Ok(decode_settings(&std::fs::read(path)?))
+}
+
 /// Reads the last resolution entry, matching the runtime parser's last-value-wins rule.
 pub fn read_resolution(path: &Path) -> io::Result<String> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_settings_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("default".to_owned()),
         Err(error) => return Err(error),
     };
-    let text = text.trim_start_matches('\u{FEFF}');
     let mut resolution = "default";
     for line in text.lines() {
         if let Some((key, value)) = parse_entry(line) {
@@ -60,17 +91,13 @@ pub fn write_resolution(path: &Path, value: &str) -> Result<()> {
         validate_resolution(value)?;
     }
 
-    let original = match std::fs::read_to_string(path) {
+    let original = match read_settings_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = original
-        .trim_start_matches('\u{FEFF}')
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
     set_key(&mut lines, "resolution", value);
 
     let mut output = lines.join(newline);
@@ -135,6 +162,14 @@ mod tests {
         path
     }
 
+    fn utf16(text: &str, little_endian: bool) -> Vec<u8> {
+        let mut bytes = if little_endian { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+        bytes.extend(text.encode_utf16().flat_map(|unit| {
+            if little_endian { unit.to_le_bytes() } else { unit.to_be_bytes() }
+        }));
+        bytes
+    }
+
     #[test]
     fn writes_resolution_without_destroying_other_settings_or_comments() {
         let dir = scratch();
@@ -174,6 +209,27 @@ mod tests {
         let path = dir.join("nested").join("settings.ini");
         write_resolution(&path, "2560x1440").unwrap();
         assert_eq!(read_resolution(&path).unwrap(), "2560x1440");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn decodes_utf16_little_endian_and_big_endian_settings_like_the_runtime() {
+        let dir = scratch();
+        let path = dir.join("settings.ini");
+        let text = "; preserved comment\r\n[picture]\r\nresolution = 1920x1080\r\nupscaler = fsr\r\n";
+        for little_endian in [true, false] {
+            std::fs::write(&path, utf16(text, little_endian)).unwrap();
+            assert_eq!(read_resolution(&path).unwrap(), "1920x1080");
+            write_resolution(&path, "3440x1440").unwrap();
+            let rewritten = std::fs::read_to_string(&path).unwrap();
+            assert!(rewritten.contains("; preserved comment"));
+            assert!(rewritten.contains("resolution = 3440x1440"));
+            assert!(rewritten.contains("upscaler = fsr"));
+            // A second pass also proves the normalized UTF-8 form remains readable.
+            assert_eq!(read_resolution(&path).unwrap(), "3440x1440");
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(dir.join("settings.ini.launcher-backup"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
