@@ -4,6 +4,163 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// Loads OptiScaler as its own DLL (not as Streamline's interposer) and
+/// connects LARP's existing Streamline FG input path to ILION.
+///
+/// Discovery is deliberately limited to the exact OptiScaler.dll filename.
+/// LARP_OPTISCALER_PATH may name that file or its containing directory.
+#[cfg(windows)]
+fn prepare_optiscaler_bridge(title_exe: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
+    };
+
+    const OPTISCALER_DLL: &str = "OptiScaler.dll";
+    let configured = std::env::var_os("LARP_OPTISCALER_PATH").filter(|value| !value.is_empty());
+    let mut candidates = Vec::new();
+
+    if let Some(value) = configured.as_ref() {
+        let path = std::path::PathBuf::from(value);
+        candidates.push(if path.is_dir() { path.join(OPTISCALER_DLL) } else { path });
+    } else {
+        let title_dir = title_exe.parent().unwrap_or(Path::new("."));
+        candidates.push(title_dir.join(OPTISCALER_DLL));
+        candidates.push(title_dir.join("plugins").join(OPTISCALER_DLL));
+        candidates.push(title_dir.join("OptiScaler").join(OPTISCALER_DLL));
+
+        if let Some(process_dir) = std::env::current_exe().ok().and_then(|path| path.parent().map(Path::to_path_buf)) {
+            candidates.push(process_dir.join(OPTISCALER_DLL));
+            candidates.push(process_dir.join("plugins").join(OPTISCALER_DLL));
+        }
+    }
+
+    let mut selected = None;
+    for candidate in candidates {
+        let is_expected_name = candidate
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(OPTISCALER_DLL));
+        if !is_expected_name || !candidate.is_file() {
+            continue;
+        }
+        match std::fs::canonicalize(&candidate) {
+            Ok(path) => {
+                selected = Some(path);
+                break;
+            }
+            Err(error) => tracing::warn!(
+                path = %candidate.display(),
+                %error,
+                "OptiScaler/ILION: found the DLL but could not resolve its path"
+            ),
+        }
+    }
+
+    let Some(path) = selected else {
+        if configured.is_some() {
+            tracing::warn!(
+                "OptiScaler/ILION: LARP_OPTISCALER_PATH does not point to an existing OptiScaler.dll"
+            );
+        }
+        return false;
+    };
+
+    // Configure the backend before loading ILION or creating any D3D12 device.
+    let backend = std::env::var("LARP_FG_BACKEND")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    let streamline_enabled = match backend.as_deref() {
+        None => {
+            // SAFETY: called at the beginning of larp run, before title/GPU worker threads exist.
+            unsafe { std::env::set_var("LARP_FG_BACKEND", "streamline") };
+            true
+        }
+        Some("streamline" | "sl") => true,
+        Some(value) => {
+            tracing::warn!(
+                backend = value,
+                "OptiScaler/ILION: LARP_FG_BACKEND explicitly selects another backend; ILION will load, but it will not receive LARP's Streamline FG inputs"
+            );
+            false
+        }
+    };
+
+    // LARP normally searches beside larp.exe. Also look beside the title and
+    // OptiScaler, because those are the usual installation folders.
+    let has_streamline_runtime = |directory: &Path| {
+        [
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.reflex.dll",
+            "sl.pcl.dll",
+        ]
+        .iter()
+        .all(|file| directory.join(file).is_file())
+    };
+    if streamline_enabled
+        && std::env::var_os("LARP_STREAMLINE_DIR").is_none()
+        && std::env::var_os("LARP_DLSS_PATH").is_none()
+    {
+        let title_dir = title_exe.parent().unwrap_or(Path::new("."));
+        let mut roots = vec![title_dir.to_path_buf(), path.parent().unwrap_or(title_dir).to_path_buf()];
+        if let Some(process_dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            roots.push(process_dir);
+        }
+        let mut found = None;
+        'roots: for root in roots {
+            for directory in [root.join("streamline"), root.join("dlss"), root.clone()] {
+                if has_streamline_runtime(&directory) {
+                    found = Some(directory);
+                    break 'roots;
+                }
+            }
+        }
+        if let Some(directory) = found {
+            // SAFETY: startup configuration, before any worker threads are started.
+            unsafe { std::env::set_var("LARP_STREAMLINE_DIR", &directory) };
+            tracing::info!(
+                directory = %directory.display(),
+                "OptiScaler/ILION: Streamline runtime found for LARP's FG input bridge"
+            );
+        }
+    }
+
+    let module_name: Vec<u16> = OPTISCALER_DLL.encode_utf16().chain([0]).collect();
+    // Do not load a second copy if another startup hook already loaded it.
+    if !unsafe { GetModuleHandleW(module_name.as_ptr()) }.is_null() {
+        tracing::info!(path = %path.display(), "OptiScaler/ILION: DLL is already loaded");
+        return streamline_enabled;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // Keep the module loaded for the entire title run. ILION installs hooks
+    // and owns process-wide state; unloading it while the title runs is unsafe.
+    let module = unsafe {
+        LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+    };
+    if module.is_null() {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "OptiScaler/ILION: LoadLibraryExW failed; running without the ILION bridge"
+        );
+        return false;
+    }
+
+    tracing::info!(
+        path = %path.display(),
+        "OptiScaler/ILION: loaded as OptiScaler.dll; Streamline hooks can now receive LARP's frame-generation inputs"
+    );
+    streamline_enabled
+}
+
+#[cfg(not(windows))]
+fn prepare_optiscaler_bridge(_title_exe: &Path) -> bool {
+    false
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -18,6 +175,9 @@ pub fn run(
     use larp_hle::{HleResolver, HostPolicy};
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Configure/load ILION before LARP creates its host D3D12 device: ILION
+    // must hook the real Streamline interposer, not replace it.
+    let ilion_bridge = prepare_optiscaler_bridge(exe);
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
     let cfg = larp_core::Config::load()?;
@@ -178,6 +338,19 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    if ilion_bridge {
+        let auto_fg = std::env::var("LARP_ILION_AUTO_FG")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .is_none_or(|value| !matches!(value.as_str(), "0" | "off" | "false" | "no"));
+        if auto_fg {
+            if larp_hle::settings::enable_external_frame_generation_if_unset() {
+                println!("frame generation OptiScaler/ILION: LARP requested 2x (one generated frame); explicit LARP settings still take precedence");
+            } else {
+                println!("frame generation OptiScaler/ILION: keeping the explicit LARP FrameGeneration setting or environment override");
+            }
+        }
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if matches!(res, (3440, 1440) | (5120, 1440)) {
