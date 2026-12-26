@@ -10,7 +10,7 @@ use larp_launcher_core::config::{
     ConsoleModel, DirectStorageOrdering, InputMode, LauncherConfig,
 };
 use larp_launcher_core::display::supported_resolutions;
-use larp_launcher_core::launch::{build_launch_plan, create_launch_directories};
+use larp_launcher_core::launch::{build_launch_plan, create_launch_directories, select_larp_executable};
 use larp_launcher_core::mods::{self, ModFile};
 use larp_launcher_core::modstore::{self, CatalogMod, InstallReport, InstalledPackage};
 use larp_launcher_core::settings;
@@ -315,7 +315,8 @@ impl App {
         };
 
         let progress_path = self.config.pipeline_directory.join("offline-preload-progress.txt");
-        let mut command = Command::new(&self.config.larp_executable);
+        let preload_executable = select_larp_executable(&self.config.larp_executable);
+        let mut command = Command::new(&preload_executable);
         command
             .arg("preload")
             .current_dir(&self.root)
@@ -337,8 +338,12 @@ impl App {
 
         match command.spawn() {
             Ok(child) => {
+                let binary_name = preload_executable
+                    .file_name()
+                    .map(|name| name.to_string_lossy())
+                    .unwrap_or_default();
                 self.status = format!(
-                    "Precompilazione shader/pipeline avviata (PID {}). Può richiedere tempo e memoria; il gioco deve restare chiuso.",
+                    "Precompilazione shader/pipeline avviata con {binary_name} (PID {}). Può richiedere tempo e memoria; il gioco deve restare chiuso.",
                     child.id()
                 );
                 self.preload_log_path = Some(log_path);
@@ -630,11 +635,12 @@ impl App {
         ui.label("LARP riproduce e compila le pipeline registrate durante sessioni precedenti, senza avviare il gioco. Non può inventare pipeline mai osservate: per coprire nuove scene, esplorale prima in gioco.");
         egui::ComboBox::from_id_salt("preload-threads")
             .selected_text(match self.config.preload_threads.as_str() {
-                "low" => "Thread: Basso",
-                "medium" => "Thread: Medio",
-                "high" => "Thread: Alto",
-                "max" => "Thread: Massimo",
-                _ => "Thread: Automatico (CPU/RAM)",
+                "auto" => "Thread: Automatico (CPU/RAM)".to_owned(),
+                "low" => "Thread: Basso".to_owned(),
+                "medium" => "Thread: Medio".to_owned(),
+                "high" => "Thread: Alto".to_owned(),
+                "max" => "Thread: Massimo".to_owned(),
+                value => format!("Thread: {value}"),
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.config.preload_threads, "auto".to_owned(), "Automatico (CPU/RAM)");
@@ -642,6 +648,14 @@ impl App {
                 ui.selectable_value(&mut self.config.preload_threads, "medium".to_owned(), "Medio");
                 ui.selectable_value(&mut self.config.preload_threads, "high".to_owned(), "Alto");
                 ui.selectable_value(&mut self.config.preload_threads, "max".to_owned(), "Massimo");
+                ui.separator();
+                for count in ["4", "6", "8", "12", "16", "24", "32"] {
+                    ui.selectable_value(
+                        &mut self.config.preload_threads,
+                        count.to_owned(),
+                        format!("{count} thread"),
+                    );
+                }
             });
         ui.horizontal(|ui| {
             let can_preload = self.child.is_none() && self.preload_child.is_none();
