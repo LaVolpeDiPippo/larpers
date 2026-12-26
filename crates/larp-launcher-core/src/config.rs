@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 
@@ -112,40 +113,121 @@ impl LauncherConfig {
         Ok(())
     }
 
-    /// A damaged launcher file is preserved as .bad; the defaults are used.
+    /// Loads the native config, or imports known settings from the old PowerShell launcher's
+    /// settings.json. The legacy file is read-only and is never overwritten by the native app.
     pub fn load(path: &Path, root: &Path) -> (Self, Option<String>) {
-        if !path.is_file() {
-            return (Self::for_root(root), None);
-        }
-        match std::fs::read(path)
+        load_with_legacy(path, &legacy_launcher_config_path(), root)
+    }
+}
+
+fn load_with_legacy(path: &Path, legacy_path: &Path, root: &Path) -> (LauncherConfig, Option<String>) {
+    if path.is_file() {
+        return match std::fs::read(path)
             .context("reading launcher settings")
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).context("parsing launcher settings"))
+            .and_then(|bytes| serde_json::from_slice::<LauncherConfig>(&bytes).context("parsing launcher settings"))
         {
             Ok(config) => (config, None),
             Err(error) => {
                 let stamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let bad = path.with_file_name(format!("settings.{stamp}.bad"));
+                let bad = path.with_file_name(format!("native-settings.{stamp}.bad"));
                 let preserved = std::fs::rename(path, &bad).is_ok();
                 let note = if preserved {
-                    format!("Configurazione non valida: spostata in {}. Uso i valori predefiniti. ({error})", bad.display())
+                    format!("Configurazione nativa non valida: spostata in {}. Uso i valori predefiniti. ({error})", bad.display())
                 } else {
-                    format!("Configurazione non valida; uso i valori predefiniti. ({error})")
+                    format!("Configurazione nativa non valida; uso i valori predefiniti. ({error})")
                 };
-                (Self::for_root(root), Some(note))
+                (LauncherConfig::for_root(root), Some(note))
             }
-        }
+        };
     }
+
+    if legacy_path.is_file() {
+        return match std::fs::read(legacy_path)
+            .context("reading legacy PowerShell launcher settings")
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).context("parsing legacy PowerShell launcher settings"))
+        {
+            Ok(value) => {
+                let config = import_legacy_settings(&value, root);
+                (
+                    config,
+                    Some(format!(
+                        "Percorsi e opzioni compatibili importati da {}. Il file originale è rimasto invariato.",
+                        legacy_path.display()
+                    )),
+                )
+            }
+            Err(error) => (
+                LauncherConfig::for_root(root),
+                Some(format!(
+                    "Il vecchio file {} non è leggibile; è rimasto intatto e uso i valori predefiniti. ({error})",
+                    legacy_path.display()
+                )),
+            ),
+        };
+    }
+
+    (LauncherConfig::for_root(root), None)
 }
 
+fn import_legacy_settings(value: &Value, root: &Path) -> LauncherConfig {
+    let mut config = LauncherConfig::for_root(root);
+    for (name, destination) in [
+        ("LarpExecutable", &mut config.larp_executable),
+        ("GameDirectory", &mut config.game_directory),
+        ("CacheDirectory", &mut config.cache_directory),
+        ("PipelineDirectory", &mut config.pipeline_directory),
+        ("DataDirectory", &mut config.data_directory),
+    ] {
+        if let Some(path) = value
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        {
+            *destination = PathBuf::from(path);
+        }
+    }
+
+    match value.get("Console").and_then(Value::as_i64) {
+        Some(0) => config.console = ConsoleModel::SeriesS,
+        Some(1) => config.console = ConsoleModel::SeriesX,
+        _ => {}
+    }
+    match value.get("Input").and_then(Value::as_i64) {
+        Some(0) => config.input_mode = InputMode::Automatic,
+        Some(1) => config.input_mode = InputMode::KeyboardMouse,
+        Some(2) => config.input_mode = InputMode::Gamepad,
+        _ => {}
+    }
+    if let Some(ordering) = value.get("DirectStorageOrdering").and_then(Value::as_str) {
+        config.direct_storage_ordering = if ordering.trim().eq_ignore_ascii_case("fifo") {
+            DirectStorageOrdering::Fifo
+        } else {
+            DirectStorageOrdering::Weighted
+        };
+    }
+    config
+}
+
+/// The native app uses a separate file so the existing PowerShell launcher can keep using
+/// its original settings.json without losing fields the native MVP has not imported yet.
 pub fn launcher_config_path() -> PathBuf {
+    config_directory().join("native-settings.json")
+}
+
+fn legacy_launcher_config_path() -> PathBuf {
+    config_directory().join("settings.json")
+}
+
+fn config_directory() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join(".config")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("LarpLauncher").join("settings.json")
+    base.join("LarpLauncher")
 }
 
 pub fn user_data_root() -> PathBuf {
@@ -216,14 +298,52 @@ mod tests {
         let root = std::env::temp_dir().join(format!("larp-launcher-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let path = root.join("native-settings.json");
+        let legacy = root.join("settings.json");
         let mut config = LauncherConfig::for_root(&root);
         config.game_directory = root.join("GTA VI");
         config.gpu_profiling = true;
         config.save(&path).unwrap();
-        let (loaded, warning) = LauncherConfig::load(&path, &root);
+        let (loaded, warning) = load_with_legacy(&path, &legacy, &root);
         assert_eq!(loaded, config);
         assert!(warning.is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn imports_known_power_shell_settings_without_modifying_the_legacy_file() {
+        let root = std::env::temp_dir().join(format!("larp-launcher-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let native = root.join("native-settings.json");
+        let legacy = root.join("settings.json");
+        let raw = r#"{
+            "LarpExecutable": "C:\\Larp\\bin\\larp.exe",
+            "GameDirectory": "D:\\Games\\GTA VI",
+            "CacheDirectory": "E:\\LarpCache",
+            "PipelineDirectory": "F:\\PSO",
+            "DataDirectory": "G:\\LarpData",
+            "Console": 0,
+            "Input": 1,
+            "DirectStorageOrdering": "fifo",
+            "OutputResolution": "2560x1440"
+        }"#;
+        std::fs::write(&legacy, raw).unwrap();
+
+        let (config, note) = load_with_legacy(&native, &legacy, &root);
+        assert_eq!(config.larp_executable, PathBuf::from(r"C:\Larp\bin\larp.exe"));
+        assert_eq!(config.game_directory, PathBuf::from(r"D:\Games\GTA VI"));
+        assert_eq!(config.cache_directory, PathBuf::from(r"E:\LarpCache"));
+        assert_eq!(config.pipeline_directory, PathBuf::from(r"F:\PSO"));
+        assert_eq!(config.data_directory, PathBuf::from(r"G:\LarpData"));
+        assert_eq!(config.console, ConsoleModel::SeriesS);
+        assert_eq!(config.input_mode, InputMode::KeyboardMouse);
+        assert_eq!(config.direct_storage_ordering, DirectStorageOrdering::Fifo);
+        assert!(note.unwrap().contains("rimasto invariato"));
+
+        config.save(&native).unwrap();
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), raw);
+        assert!(native.is_file());
         let _ = std::fs::remove_dir_all(root);
     }
 }
