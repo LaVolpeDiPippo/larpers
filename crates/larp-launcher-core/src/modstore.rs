@@ -449,13 +449,13 @@ fn plugin_files_in(directory: &Path) -> Result<Vec<(PathBuf, String, bool)>> {
             let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let lower = raw.to_ascii_lowercase();
             let (plugin_name, enabled) = if lower.ends_with(".dll.off") || lower.ends_with(".asi.off") {
-                (&raw[..raw.len() - 4], false)
+                (raw[..raw.len() - 4].to_owned(), false)
             } else {
-                (raw, true)
+                (raw.to_owned(), true)
             };
             let plugin_lower = plugin_name.to_ascii_lowercase();
             if plugin_lower.ends_with(".dll") || plugin_lower.ends_with(".asi") {
-                output.push((path, plugin_name.to_owned(), enabled));
+                output.push((path, plugin_name, enabled));
             }
         }
     }
