@@ -142,8 +142,222 @@ impl App {
         self.mods = mods::scan_mods_in(&self.config.larp_executable, &self.config.mods_directory);
     }
 
+    fn refresh_catalogue(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = modstore::fetch_catalogue().map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+        self.catalogue_receiver = Some(receiver);
+        self.status = "Download del catalogo community in corso...".to_owned();
+    }
+
+    fn install_repository(&mut self, repository: String, display_name: Option<String>) {
+        self.update_config_from_fields();
+        if self.config.mods_directory.as_os_str().is_empty() {
+            self.status = "Seleziona prima la cartella delle mod.".to_owned();
+            return;
+        }
+        let directory = self.config.mods_directory.clone();
+        let allow_unverified = self.allow_unverified_mods;
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = modstore::install_github_mod(
+                &repository,
+                display_name.as_deref(),
+                &directory,
+                allow_unverified,
+            )
+            .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+        self.mod_install_receiver = Some(receiver);
+        self.status = format!("Download e verifica della mod da {repository} in corso...");
+    }
+
+    fn pick_zip_install(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Archivio mod ZIP", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        if !self.allow_unverified_mods {
+            self.status = "Conferma prima l'installazione di ZIP locali non verificati.".to_owned();
+            return;
+        }
+        self.update_config_from_fields();
+        let directory = self.config.mods_directory.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = modstore::install_zip_file(&path, &directory, true)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+        self.mod_install_receiver = Some(receiver);
+        self.status = format!("Importazione di {} in corso...", path.display());
+    }
+
+    fn install_sdl_runtime(&mut self) {
+        self.update_config_from_fields();
+        let directory = self.config.sdl_directory.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let result = modstore::install_sdl3_runtime(&directory)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+        });
+        self.sdl_install_receiver = Some(receiver);
+        self.status = "Download e verifica del runtime controller SDL3 in corso...".to_owned();
+    }
+
+    fn poll_background_tasks(&mut self) {
+        if let Some(receiver) = self.catalogue_receiver.take() {
+            match receiver.try_recv() {
+                Ok(Ok(entries)) => {
+                    self.status = format!("Catalogo aggiornato: {} mod disponibili.", entries.len());
+                    self.catalogue = entries;
+                }
+                Ok(Err(error)) => self.status = format!("Catalogo non disponibile: {error}"),
+                Err(TryRecvError::Empty) => self.catalogue_receiver = Some(receiver),
+                Err(TryRecvError::Disconnected) => self.status = "Download del catalogo interrotto.".to_owned(),
+            }
+        }
+        if let Some(receiver) = self.mod_install_receiver.take() {
+            match receiver.try_recv() {
+                Ok(Ok(report)) => {
+                    self.status = format!(
+                        "Mod '{}' installata in {} ({} plugin, {} file dati; checksum {}).",
+                        report.name,
+                        report.directory.display(),
+                        report.plugin_files,
+                        report.data_files,
+                        if report.checksum_verified { "verificato" } else { "non verificato" },
+                    );
+                    self.refresh_mods();
+                }
+                Ok(Err(error)) => self.status = format!("Installazione mod non riuscita: {error}"),
+                Err(TryRecvError::Empty) => self.mod_install_receiver = Some(receiver),
+                Err(TryRecvError::Disconnected) => self.status = "Installazione mod interrotta.".to_owned(),
+            }
+        }
+        if let Some(receiver) = self.sdl_install_receiver.take() {
+            match receiver.try_recv() {
+                Ok(Ok(path)) => self.status = format!("Runtime SDL3 installato e verificato: {}", path.display()),
+                Ok(Err(error)) => self.status = format!("Installazione SDL3 non riuscita: {error}"),
+                Err(TryRecvError::Empty) => self.sdl_install_receiver = Some(receiver),
+                Err(TryRecvError::Disconnected) => self.status = "Installazione SDL3 interrotta.".to_owned(),
+            }
+        }
+    }
+
+    fn start_preload(&mut self) {
+        if self.child.is_some() || self.preload_child.is_some() {
+            self.status = "Chiudi prima la sessione LARP già in esecuzione.".to_owned();
+            return;
+        }
+        if let Err(error) = self.save_config() {
+            self.status = format!("Impossibile salvare le impostazioni: {error:#}");
+            return;
+        }
+        if !self.config.larp_executable.is_file() {
+            self.status = "Seleziona un larp.exe valido prima della precompilazione.".to_owned();
+            return;
+        }
+        for directory in [
+            &self.config.cache_directory,
+            &self.config.data_directory,
+            &self.config.pipeline_directory,
+        ] {
+            if let Err(error) = std::fs::create_dir_all(directory) {
+                self.status = format!("Impossibile creare {}: {error}", directory.display());
+                return;
+            }
+        }
+
+        let binary_directory = self.config.larp_executable.parent().unwrap_or(&self.root);
+        let log_directory = binary_directory.join("logs");
+        if let Err(error) = std::fs::create_dir_all(&log_directory) {
+            self.status = format!("Impossibile creare la cartella dei log: {error}");
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis());
+        let log_path = log_directory.join(format!("preload-{stamp}.log"));
+        let stdout = match File::create(&log_path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("Impossibile creare il log di precompilazione: {error}");
+                return;
+            }
+        };
+        let stderr = match stdout.try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                self.status = format!("Impossibile duplicare il log di precompilazione: {error}");
+                return;
+            }
+        };
+
+        let progress_path = self.config.pipeline_directory.join("offline-preload-progress.txt");
+        let mut command = Command::new(&self.config.larp_executable);
+        command
+            .arg("preload")
+            .current_dir(&self.root)
+            .env("LARP_ROOT", &self.root)
+            .env("LARP_GAME_DIR", &self.config.game_directory)
+            .env("LARP_CACHE_DIR", &self.config.cache_directory)
+            .env("LARP_DATA_DIR", &self.config.data_directory)
+            .env("LARP_PIPELINE_CACHE_DIR", &self.config.pipeline_directory)
+            .env("LARP_PRELOAD_PROGRESS_FILE", &progress_path)
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr));
+        if self.config.preload_threads == "auto" {
+            command.env_remove("LARP_PRELOAD_THREADS");
+        } else {
+            command.env("LARP_PRELOAD_THREADS", &self.config.preload_threads);
+        }
+        command.env_remove("LARP_PRELOAD");
+        command.env_remove("LARP_PRELOAD_CPU");
+
+        match command.spawn() {
+            Ok(child) => {
+                self.status = format!(
+                    "Precompilazione shader/pipeline avviata (PID {}). Può richiedere tempo e memoria; il gioco deve restare chiuso.",
+                    child.id()
+                );
+                self.preload_log_path = Some(log_path);
+                self.preload_child = Some(child);
+            }
+            Err(error) => self.status = format!("Avvio della precompilazione non riuscito: {error}"),
+        }
+    }
+
+    fn poll_preload(&mut self) {
+        let finished = match self.preload_child.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => None,
+                Err(error) => {
+                    self.status = format!("Errore durante il controllo della precompilazione: {error}");
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(status) = finished {
+            self.preload_child = None;
+            self.status = match status.code() {
+                Some(0) => "Precompilazione offline completata. Le pipeline registrate sono nella cache.".to_owned(),
+                Some(code) => format!("Precompilazione terminata con codice {code}. Consulta il log."),
+                None => "Precompilazione interrotta da Windows.".to_owned(),
+            };
+        }
+    }
+
     fn start_game(&mut self) {
-        if self.child.is_some() {
+        if self.child.is_some() || self.preload_child.is_some() {
             self.status = "LARP è già in esecuzione da questo launcher.".to_owned();
             return;
         }
