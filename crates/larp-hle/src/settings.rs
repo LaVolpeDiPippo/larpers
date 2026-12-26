@@ -714,6 +714,33 @@ pub fn load(path: PathBuf) {
     larp_gpu::on_alt_enter(alt_enter_switched);
 }
 
+/// Enables one generated frame for an external Streamline consumer (OptiScaler/ILION)
+/// only when neither the title settings nor an environment override chose a value.
+/// This is a per-run default; it does not write or modify the user's settings file.
+pub fn enable_external_frame_generation_if_unset() -> bool {
+    let mut guard = state();
+    let Some(settings) = guard.as_mut() else { return false };
+    let Some(option) = settings
+        .opts
+        .iter_mut()
+        .find(|option| matches!(option.def.target, Target::FrameGeneration))
+    else {
+        return false;
+    };
+
+    // An explicit choice, including "off", always wins.
+    if option.wanted.is_some() || option.env.is_some() {
+        return false;
+    }
+    let Some(index) = option.def.choices.iter().position(|choice| choice.value == 1.0) else {
+        return false;
+    };
+
+    option.running = Some(index);
+    larp_gpu::dlssfg::ask(1);
+    true
+}
+
 /// The window changed modes on its own message-loop thread after Alt+Enter.
 fn alt_enter_switched(borderless: bool) {
     if let Some(state) = state().as_mut() {
