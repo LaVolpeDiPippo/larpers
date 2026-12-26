@@ -182,7 +182,10 @@ mod tests {
     use crate::config::{ConsoleModel, DirectStorageOrdering, InputMode};
 
     fn test_paths() -> (PathBuf, LauncherConfig) {
-        let root = std::env::temp_dir().join(format!("larp-launch-plan-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("larp-launch-plan-{}-{serial}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let binary = root.join("bin");
         let game = root.join("Game with spaces");
