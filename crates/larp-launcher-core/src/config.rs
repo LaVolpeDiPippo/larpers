@@ -81,7 +81,10 @@ fn normalize_preload_threads(value: &str) -> String {
     let value = value.trim().to_ascii_lowercase();
     match value.as_str() {
         "" | "auto" | "automatico" => "auto".to_owned(),
-        "low" | "medium" | "high" | "max" => value,
+        "low" => "low".to_owned(),
+        "medium" => "medium".to_owned(),
+        "high" => "high".to_owned(),
+        "max" => "max".to_owned(),
         "med" => "medium".to_owned(),
         "full" => "max".to_owned(),
         _ if value
