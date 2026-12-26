@@ -129,7 +129,7 @@ jobs:
         run: test -s dist/larp-launcher.exe
 
       - name: Publish GitHub pre-release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: launcher-v0.1.0-preview
           target_commitish: ${{ github.sha }}
