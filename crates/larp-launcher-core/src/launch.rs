@@ -151,8 +151,14 @@ pub fn build_launch_plan(config: &LauncherConfig, root: &Path) -> Result<LaunchP
     }
 
     let binary_directory = executable.parent().unwrap_or(root);
+    // Cargo's build.rs writes compiled replacements to target/shader-replace,
+    // one directory above target/<profile>. Packaged builds keep them beside
+    // the executable; the source tree is only a last-resort fallback (it holds
+    // HLSL sources, not the compiled DXIL files the runtime can load).
     let shader_replace = [
         binary_directory.join("shader-replace"),
+        binary_directory.parent().map(|target| target.join("shader-replace")).unwrap_or_default(),
+        root.join("shader-replace"),
         root.join("shaders").join("replace"),
     ]
     .into_iter()
