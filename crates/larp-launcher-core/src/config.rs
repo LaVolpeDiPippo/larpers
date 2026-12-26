@@ -76,6 +76,24 @@ pub struct LauncherConfig {
     pub gpu_profiling: bool,
 }
 
+
+fn normalize_preload_threads(value: &str) -> String {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "auto" | "automatico" => "auto".to_owned(),
+        "low" | "medium" | "high" | "max" => value,
+        "med" => "medium".to_owned(),
+        "full" => "max".to_owned(),
+        _ if value
+            .parse::<usize>()
+            .is_ok_and(|count| (1..=32).contains(&count)) =>
+        {
+            value
+        }
+        _ => "auto".to_owned(),
+    }
+}
+
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
@@ -106,9 +124,7 @@ impl LauncherConfig {
         if self.sdl_directory.as_os_str().is_empty() {
             self.sdl_directory = root.join("controller-runtime");
         }
-        if !matches!(self.preload_threads.as_str(), "auto" | "low" | "medium" | "high" | "max") {
-            self.preload_threads = "auto".to_owned();
-        }
+        self.preload_threads = normalize_preload_threads(&self.preload_threads);
     }
 
     pub fn for_root(root: &Path) -> Self {
@@ -223,6 +239,10 @@ fn import_legacy_settings(value: &Value, root: &Path) -> LauncherConfig {
         }
     }
 
+    if let Some(threads) = value.get("Threads").and_then(Value::as_str) {
+        config.preload_threads = normalize_preload_threads(threads);
+    }
+
     match value.get("Console").and_then(Value::as_i64) {
         Some(0) => config.console = ConsoleModel::SeriesS,
         Some(1) => config.console = ConsoleModel::SeriesX,
@@ -328,6 +348,15 @@ mod tests {
     }
 
     #[test]
+    fn preload_thread_settings_keep_legacy_presets_and_bound_numeric_values() {
+        assert_eq!(normalize_preload_threads("Automatico"), "auto");
+        assert_eq!(normalize_preload_threads("HIGH"), "high");
+        assert_eq!(normalize_preload_threads("32"), "32");
+        assert_eq!(normalize_preload_threads("0"), "auto");
+        assert_eq!(normalize_preload_threads("64"), "auto");
+    }
+
+    #[test]
     fn settings_round_trip_and_keep_the_selected_paths() {
         let root = std::env::temp_dir().join(format!("larp-launcher-config-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -360,7 +389,8 @@ mod tests {
             "Console": 0,
             "Input": 1,
             "DirectStorageOrdering": "fifo",
-            "OutputResolution": "2560x1440"
+            "OutputResolution": "2560x1440",
+            "Threads": "32"
         }"#;
         // Windows PowerShell 5 writes JSON with a UTF-8 BOM when using Set-Content -Encoding UTF8.
         let raw_with_bom = format!("\u{FEFF}{raw}");
@@ -375,6 +405,7 @@ mod tests {
         assert_eq!(config.console, ConsoleModel::SeriesS);
         assert_eq!(config.input_mode, InputMode::KeyboardMouse);
         assert_eq!(config.direct_storage_ordering, DirectStorageOrdering::Fifo);
+        assert_eq!(config.preload_threads, "32");
         assert!(note.unwrap().contains("rimasto invariato"));
 
         config.save(&native).unwrap();
