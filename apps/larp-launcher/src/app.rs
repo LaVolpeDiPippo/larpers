@@ -12,7 +12,7 @@ use larp_launcher_core::config::{
 use larp_launcher_core::display::supported_resolutions;
 use larp_launcher_core::launch::{build_launch_plan, create_launch_directories};
 use larp_launcher_core::mods::{self, ModFile};
-use larp_launcher_core::modstore::{self, CatalogMod, InstallReport};
+use larp_launcher_core::modstore::{self, CatalogMod, InstallReport, InstalledPackage};
 use larp_launcher_core::settings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct App {
     log_path: Option<PathBuf>,
     preload_log_path: Option<PathBuf>,
     mods: Vec<ModFile>,
+    packages: Vec<InstalledPackage>,
+    pending_mod_removal: Option<PathBuf>,
     safe_mode: bool,
 }
 
@@ -71,6 +73,7 @@ impl App {
         let settings_path = settings::title_settings_path(&config.data_directory, &config.game_directory);
         let resolution = settings::read_resolution(&settings_path).unwrap_or_else(|_| "default".to_owned());
         let mods = mods::scan_mods_in(&config.larp_executable, &config.mods_directory);
+        let packages = modstore::installed_packages(&config.mods_directory).unwrap_or_default();
         let status = warning.clone().unwrap_or_else(|| "Pronto".to_owned());
         Self {
             root,
@@ -98,6 +101,8 @@ impl App {
             log_path: None,
             preload_log_path: None,
             mods,
+            packages,
+            pending_mod_removal: None,
             safe_mode,
         }
     }
@@ -140,6 +145,13 @@ impl App {
     fn refresh_mods(&mut self) {
         self.update_config_from_fields();
         self.mods = mods::scan_mods_in(&self.config.larp_executable, &self.config.mods_directory);
+        self.packages = match modstore::installed_packages(&self.config.mods_directory) {
+            Ok(packages) => packages,
+            Err(error) => {
+                self.status = format!("Elenco pacchetti mod non leggibile: {error:#}");
+                Vec::new()
+            }
+        };
     }
 
     fn refresh_catalogue(&mut self) {
@@ -762,7 +774,73 @@ impl App {
         }
         ui.separator();
 
-        ui.label(egui::RichText::new("Mod installate").strong());
+        ui.label(egui::RichText::new("Pacchetti installati").strong());
+        ui.label("Ogni mod importata dal catalogo, da GitHub o da ZIP resta nella propria cartella. Puoi attivare o disattivare l'intero pacchetto, aprirlo o rimuoverlo.");
+        let packages = self.packages.clone();
+        if packages.is_empty() {
+            ui.label("Non ci sono pacchetti gestiti dal launcher. Le cartelle mod legacy restano intatte.");
+        }
+        for package in packages {
+            let package_path = package.directory.clone();
+            let mods_root = self.config.mods_directory.clone();
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let mut enabled = package.plugin_files > 0 && package.enabled_files > 0;
+                    let response = ui.checkbox(&mut enabled, "");
+                    if response.changed() {
+                        if self.child.is_some() {
+                            self.status = "Chiudi il gioco prima di modificare i pacchetti mod.".to_owned();
+                        } else {
+                            match modstore::set_package_enabled(&mods_root, &package_path, enabled) {
+                                Ok(()) => {
+                                    self.pending_mod_removal = None;
+                                    self.refresh_mods();
+                                }
+                                Err(error) => self.status = format!("Modifica del pacchetto non riuscita: {error:#}"),
+                            }
+                        }
+                    }
+                    ui.label(egui::RichText::new(&package.name).strong());
+                    ui.label(format!("{}/{} plugin attivi", package.enabled_files, package.plugin_files));
+                    if ui.button("Apri").clicked() {
+                        Self::open_path(&package_path);
+                    }
+                    if self.pending_mod_removal.as_ref() == Some(&package_path) {
+                        if ui.button("Conferma rimozione").clicked() {
+                            if self.child.is_some() {
+                                self.status = "Chiudi il gioco prima di rimuovere una mod.".to_owned();
+                            } else {
+                                match modstore::remove_installed_package(&mods_root, &package_path) {
+                                    Ok(()) => {
+                                        self.pending_mod_removal = None;
+                                        self.status = format!("Pacchetto '{}' rimosso.", package.name);
+                                        self.refresh_mods();
+                                    }
+                                    Err(error) => self.status = format!("Rimozione del pacchetto non riuscita: {error:#}"),
+                                }
+                            }
+                        }
+                        if ui.button("Annulla").clicked() {
+                            self.pending_mod_removal = None;
+                        }
+                    } else if ui.button("Rimuovi").clicked() {
+                        self.pending_mod_removal = Some(package_path.clone());
+                    }
+                });
+                ui.label(egui::RichText::new(format!(
+                    "{} · {} · {}",
+                    package.source,
+                    if package.checksum_verified { "SHA-256 verificato" } else { "codice community non verificato" },
+                    package.directory.display()
+                )).small().weak());
+                if package.plugin_files > 0 && package.enabled_files < package.plugin_files {
+                    ui.colored_label(egui::Color32::YELLOW, "Pacchetto disattivato o parzialmente attivo.");
+                }
+            });
+        }
+        ui.separator();
+
+        ui.label(egui::RichText::new("File DLL/ASI rilevati").strong());
         ui.label("Il loader carica i file DLL/ASI presenti; i file .off sono disattivati. L'ordine e i duplicati mostrati seguono la precedenza effettiva del runtime.");
         let items = self.mods.clone();
         if items.is_empty() {
