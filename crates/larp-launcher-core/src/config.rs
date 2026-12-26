@@ -98,6 +98,19 @@ impl Default for LauncherConfig {
 }
 
 impl LauncherConfig {
+    /// Fill paths introduced after an older native-settings.json was written.
+    fn normalize_paths(&mut self, root: &Path) {
+        if self.mods_directory.as_os_str().is_empty() {
+            self.mods_directory = root.join("mods");
+        }
+        if self.sdl_directory.as_os_str().is_empty() {
+            self.sdl_directory = root.join("controller-runtime");
+        }
+        if !matches!(self.preload_threads.as_str(), "auto" | "low" | "medium" | "high" | "max") {
+            self.preload_threads = "auto".to_owned();
+        }
+    }
+
     pub fn for_root(root: &Path) -> Self {
         let local = user_data_root();
         let cache = local.join("cache");
@@ -140,7 +153,10 @@ fn load_with_legacy(path: &Path, legacy_path: &Path, root: &Path) -> (LauncherCo
             .context("reading launcher settings")
             .and_then(|bytes| serde_json::from_slice::<LauncherConfig>(&bytes).context("parsing launcher settings"))
         {
-            Ok(config) => (config, None),
+            Ok(mut config) => {
+                config.normalize_paths(root);
+                (config, None)
+            },
             Err(error) => {
                 let stamp = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -225,6 +241,7 @@ fn import_legacy_settings(value: &Value, root: &Path) -> LauncherConfig {
             DirectStorageOrdering::Weighted
         };
     }
+    config.normalize_paths(root);
     config
 }
 
