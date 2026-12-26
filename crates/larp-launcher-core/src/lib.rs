@@ -7,6 +7,7 @@ pub mod config;
 pub mod display;
 pub mod launch;
 pub mod mods;
+pub mod modstore;
 pub mod settings;
 
 pub use config::{ConsoleModel, DirectStorageOrdering, InputMode, LauncherConfig};
