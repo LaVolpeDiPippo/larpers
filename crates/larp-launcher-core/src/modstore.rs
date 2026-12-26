@@ -57,6 +57,17 @@ pub struct InstallReport {
     pub checksum_verified: bool,
 }
 
+/// One managed package in the launcher's dedicated mod directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub directory: PathBuf,
+    pub source: String,
+    pub checksum_verified: bool,
+    pub plugin_files: usize,
+    pub enabled_files: usize,
+}
+
 #[derive(Clone, Debug)]
 struct ReleaseAsset {
     name: String,
@@ -414,6 +425,173 @@ fn existing_plugin_names(mods_directory: &Path) -> Result<HashSet<String>> {
         }
     }
     Ok(names)
+}
+
+fn plugin_files_in(directory: &Path) -> Result<Vec<(PathBuf, String, bool)>> {
+    let mut pending = vec![(directory.to_path_buf(), 0usize)];
+    let mut output = Vec::new();
+    while let Some((current, depth)) = pending.pop() {
+        ensure!(depth <= 16, "cartella mod troppo annidata");
+        for entry in fs::read_dir(&current).with_context(|| format!("reading {}", current.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push((path, depth + 1));
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let lower = raw.to_ascii_lowercase();
+            let (plugin_name, enabled) = if lower.ends_with(".dll.off") || lower.ends_with(".asi.off") {
+                (&raw[..raw.len() - 4], false)
+            } else {
+                (raw, true)
+            };
+            let plugin_lower = plugin_name.to_ascii_lowercase();
+            if plugin_lower.ends_with(".dll") || plugin_lower.ends_with(".asi") {
+                output.push((path, plugin_name.to_owned(), enabled));
+            }
+        }
+    }
+    output.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(output)
+}
+
+fn managed_package_path(mods_directory: &Path, package_directory: &Path) -> Result<(PathBuf, PathBuf)> {
+    let root = fs::canonicalize(mods_directory)
+        .with_context(|| format!("reading mod directory {}", mods_directory.display()))?;
+    let metadata = fs::symlink_metadata(package_directory)
+        .with_context(|| format!("reading package {}", package_directory.display()))?;
+    ensure!(metadata.file_type().is_dir() && !metadata.file_type().is_symlink(), "il pacchetto deve essere una cartella reale, non un collegamento simbolico");
+    let package = fs::canonicalize(package_directory)
+        .with_context(|| format!("resolving package {}", package_directory.display()))?;
+    ensure!(package.parent() == Some(root.as_path()), "puoi gestire solo pacchetti direttamente dentro la cartella mod selezionata");
+    ensure!(package.join("larp-mod.json").is_file(), "la cartella non contiene il manifesto di un pacchetto gestito da LARP");
+    Ok((root, package))
+}
+
+/// Lists packages installed by this launcher. Folders without our manifest remain untouched.
+pub fn installed_packages(mods_directory: &Path) -> Result<Vec<InstalledPackage>> {
+    if !mods_directory.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut packages = Vec::new();
+    for entry in fs::read_dir(mods_directory).with_context(|| format!("reading {}", mods_directory.display()))? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let directory = entry.path();
+        let manifest = directory.join("larp-mod.json");
+        if !manifest.is_file() {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(
+            &fs::read(&manifest).with_context(|| format!("reading {}", manifest.display()))?
+        ).with_context(|| format!("parsing {}", manifest.display()))?;
+        let plugin_files = plugin_files_in(&directory)?;
+        let total = plugin_files.len();
+        let enabled_files = plugin_files.iter().filter(|(_, _, enabled)| *enabled).count();
+        let fallback = directory.file_name().and_then(|n| n.to_str()).unwrap_or("Community mod");
+        packages.push(InstalledPackage {
+            name: value.get("name").and_then(Value::as_str).unwrap_or(fallback).to_owned(),
+            directory,
+            source: value.get("source").and_then(Value::as_str).unwrap_or("origine non specificata").to_owned(),
+            checksum_verified: value.get("checksum_verified").and_then(Value::as_bool).unwrap_or(false),
+            plugin_files: total,
+            enabled_files,
+        });
+    }
+    packages.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(packages)
+}
+
+/// Turns every DLL/ASI in a package on or off as one operation. Activation is refused
+/// when it would shadow another active plugin with the same basename. Failed renames roll back.
+pub fn set_package_enabled(mods_directory: &Path, package_directory: &Path, enabled: bool) -> Result<()> {
+    let (root, package) = managed_package_path(mods_directory, package_directory)?;
+    let files = plugin_files_in(&package)?;
+    ensure!(!files.is_empty(), "il pacchetto non contiene DLL o ASI gestibili");
+
+    let external_names = if enabled {
+        let mut names = HashSet::new();
+        let mut pending = vec![root.clone()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(&current).with_context(|| format!("reading {}", current.display()))? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if kind.is_dir() {
+                    if path != package {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                if !kind.is_file() {
+                    continue;
+                }
+                let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let lower = raw.to_ascii_lowercase();
+                if lower.ends_with(".dll") || lower.ends_with(".asi") {
+                    names.insert(lower);
+                }
+            }
+        }
+        names
+    } else {
+        HashSet::new()
+    };
+
+    let mut moves = Vec::new();
+    let mut target_names = HashSet::new();
+    for (path, plugin_name, was_enabled) in files {
+        if was_enabled == enabled {
+            continue;
+        }
+        let key = plugin_name.to_ascii_lowercase();
+        ensure!(target_names.insert(key.clone()), "il pacchetto contiene due plugin con lo stesso nome");
+        if enabled {
+            ensure!(!external_names.contains(&key), "conflitto: un altro pacchetto attivo contiene già {plugin_name}");
+        }
+        let old_name = path.file_name().context("plugin senza nome file")?.to_string_lossy().into_owned();
+        let new_name = if enabled {
+            old_name[..old_name.len() - 4].to_owned()
+        } else {
+            format!("{old_name}.off")
+        };
+        let destination = path.with_file_name(new_name);
+        ensure!(!destination.exists(), "destinazione già esistente: {}", destination.display());
+        moves.push((path, destination));
+    }
+
+    let mut completed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in moves {
+        if let Err(error) = fs::rename(&from, &to) {
+            for (original, renamed) in completed.iter().rev() {
+                let _ = fs::rename(renamed, original);
+            }
+            return Err(error).with_context(|| format!("rinomina di {} non riuscita; ripristinate le modifiche precedenti", from.display()));
+        }
+        completed.push((from, to));
+    }
+    Ok(())
+}
+
+/// Removes only a direct child carrying this launcher's package manifest.
+pub fn remove_installed_package(mods_directory: &Path, package_directory: &Path) -> Result<()> {
+    let (_, package) = managed_package_path(mods_directory, package_directory)?;
+    fs::remove_dir_all(&package).with_context(|| format!("removing {}", package.display()))?;
+    Ok(())
 }
 
 fn install_payload(
