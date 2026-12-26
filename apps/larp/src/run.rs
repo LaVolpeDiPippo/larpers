@@ -99,9 +99,12 @@ fn prepare_optiscaler_bridge(title_exe: &Path) -> bool {
         .iter()
         .all(|file| directory.join(file).is_file())
     };
+    let has_streamline_override = |name: &str| {
+        std::env::var_os(name).is_some_and(|value| !value.is_empty())
+    };
     if streamline_enabled
-        && std::env::var_os("LARP_STREAMLINE_DIR").is_none()
-        && std::env::var_os("LARP_DLSS_PATH").is_none()
+        && !has_streamline_override("LARP_STREAMLINE_DIR")
+        && !has_streamline_override("LARP_DLSS_PATH")
     {
         let title_dir = title_exe.parent().unwrap_or(Path::new("."));
         let mut roots = vec![title_dir.to_path_buf(), path.parent().unwrap_or(title_dir).to_path_buf()];
