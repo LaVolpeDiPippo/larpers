@@ -672,7 +672,15 @@ impl App {
             &mut self.config.amd_fsr_swapchain,
             "Swapchain AMD FidelityFX (FSR Frame Generation, sperimentale)",
         );
-        ui.label("Quando attiva, LARP chiede al runtime AMD FidelityFX di gestire la swapchain di presentazione per FSR Frame Generation. Non è una swapchain AMD generica: richiede un runtime FSR FG compatibile e può ricadere sulla swapchain standard se il provider non è disponibile. È disattivata per impostazione predefinita.");
+        ui.label("Quando attiva, LARP chiede al runtime AMD FidelityFX di gestire la swapchain DX12 per FSR Frame Generation. È il wrapper di presentazione AMD, non una sostituzione generica della swapchain per ogni renderer; DLSS e gli altri generatori restano sul proprio percorso. Se manca il provider compatibile, LARP mantiene la swapchain standard.");
+        let fsr_loader = self.config.larp_executable.parent()
+            .map(|directory| directory.join("fsr").join("amd_fidelityfx_loader_dx12.dll"));
+        if fsr_loader.as_ref().is_some_and(|path| path.is_file()) {
+            ui.label(egui::RichText::new("Runtime AMD FidelityFX rilevato accanto a larp.exe.").color(egui::Color32::LIGHT_GREEN));
+        } else {
+            ui.colored_label(egui::Color32::YELLOW, "Runtime AMD FidelityFX non rilevato in bin\\fsr: il wrapper resterà sul percorso standard finché le librerie compatibili non saranno installate.");
+        }
+        ui.colored_label(egui::Color32::YELLOW, "Integrazione sperimentale: la stabilità del wrapper FSR 4.x non è ancora stata verificata su tutte le GPU RX 9000. Attivala solo se il runtime e il driver sono compatibili e controlla i log in caso di device removed.");
 
         ui.separator();
         ui.label(egui::RichText::new("Diagnostica").strong());
