@@ -2,40 +2,7 @@
 //! It is disabled in this NVIDIA-targeted branch and never loads
 //! `amdxc64.dll`. The no-op setting functions preserve callers' interfaces.
 //!
-/*
-   Original AMD implementation follows for source-history/reference purposes:
-   asks the AMD driver (`amdxc64.dll`,
-//! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
-//! the title reads input.
-//!
-//! Ported from `eikkapine/jaxe` snapshot `amd` `09023980`, via RedHex
-//! `9ef8e0d3`.
-//!
-//! The SDK asks for its `Update` immediately before the application reads
-//! the frame's input, which for this title is the start of a game tick on
-//! its update thread (`apps/larp` `hooks::ingame_ticking`, before
-//! `reflex::tick_begin`). The submit thread runs the frame a tick or two
-//! after the update that read the input, so a call there would pace the
-//! wrong frame; the update thread is where Reflex sleeps for the same
-//! reason ([`crate::reflex`]). Outside the game (menus, the loading screen)
-//! no tick runs and the driver is not called: the last mode it was given
-//! stands until the next tick.
-//!
-//! - Off by default: nothing is looked for, loaded or called unless
-//!   `LARP_ANTILAG2=1` is set by the launcher. The driver is loaded lazily
-//!   on the first game tick that needs it.
-//! - Automatically off while frame generation runs (Anti-Lag 2 and
-//!   generated frames both pace the queue): the driver is told off once as
-//!   soon as [`crate::dlssfg`] or Streamline's DLSS-G generates, and on
-//!   again once it stops.
-//! - A silent no-op, logged once, when the AMD driver extension is
-//!   unavailable: a card of another make (`amdxc64.dll` not loaded) or a
-//!   driver that does not export `AmdExtD3DCreateInterface`/refuses the
-//!   interface. The tick path then costs one atomically-loaded flag.
-//!
-//! Windows only; on other targets the module is empty (the caller is the
-//! Windows-only title hook in `apps/larp`).
-*/
+
 
 #![cfg(windows)]
 
