@@ -2151,27 +2151,17 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset is off in the
-/// NVIDIA branch. This AMD-specific default is intentionally not carried
-/// into the NVIDIA profile.
+/// AMD-specific shader workarounds are intentionally unavailable in this
+/// NVIDIA-targeted branch. Environment variables inherited from an AMD
+/// installation cannot re-enable them.
 fn coherent_views_enabled() -> bool {
     false
 }
 
-/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
-/// memory fence (`dx.op.barrier(2)`): off by default in the NVIDIA branch;
-/// an explicit `LARP_BVH_FENCES=1` remains available for diagnostics.
 pub fn bvh_fences_enabled() -> bool {
     false
 }
 
-/// `LARP_UNIFORM_FIRST_LANE`: AMD scalarization workaround is disabled in this
-/// NVIDIA-targeted branch, including explicit inherited environment overrides.
-/// `LARP_UNIFORM_FIRST_LANE`: preserve `WaveReadLaneFirst` for values that the
-/// whole-wave analysis proves uniform. AMD's compiler can treat VGPR results
-/// from memory loads as divergent without this explicit scalarization, causing
-/// excessive VGPR and scratch spilling. Enabled by default on native Windows AMD;
-/// `0`/ `1` override it.
 pub fn uniform_first_lane_enabled() -> bool {
     false
 }
@@ -2184,11 +2174,6 @@ pub(super) fn uniform_first_lane_for(
     false
 }
 
-/// Whether dynamic, uniform pixel-shader heap indices/// Whether dynamic, uniform pixel-shader heap indices are scalarized before the heap clamp.
-/// Windows AMD drivers can miscompile a VGPR descriptor index in `createHandleFromHeap`
-/// (RDNA 2/3/4, including the Tourist Trap pair in #2711); WaveReadLaneFirst keeps the
-/// index scalar. Compute shaders are deliberately not changed.
-/// Enabled by default on Windows AMD only; `LARP_HEAP_FIRST_LANE=0|1` overrides it.
 pub fn heap_first_lane_enabled() -> bool {
     false
 }
