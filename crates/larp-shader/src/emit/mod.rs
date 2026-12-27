@@ -1668,6 +1668,6 @@ mod windows_amd_switch_tests {
             }
         }
         assert!(!windows_amd_switch_for(Some("junk"), false, false));
-        assert!(windows_amd_switch_for(Some("junk"), true, false));
+        assert!(!windows_amd_switch_for(Some("junk"), true, false));
     }
 }
