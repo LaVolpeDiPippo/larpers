@@ -759,27 +759,20 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-fn pipeline_wait_budget_for(raw: Option<&str>, amd: bool) -> Option<Duration> {
-    match raw {
-        Some(value) => parse_wait_budget(Some(value)),
-        None if amd => Some(Duration::from_millis(8)),
-        None => None,
-    }
+fn pipeline_wait_budget_for(raw: Option<&str>) -> Option<Duration> {
+    parse_wait_budget(raw)
 }
 
-/// A per-frame wait bound (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
-/// graphics pipelines. Native AMD defaults to 8 ms; other hosts retain the
-/// full wait path unless explicitly configured. Set 0 to disable the bound.
+/// Optional per-frame wait bound (`LARP_PIPELINE_WAIT_MS=<ms>`) for
+/// non-lasting graphics pipelines. Unset means the normal full-wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
-        let default_for_amd = raw.is_none() && amd_host();
-        let budget = pipeline_wait_budget_for(raw.as_deref(), default_for_amd);
+        let budget = pipeline_wait_budget_for(raw.as_deref());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                default_for_amd,
                 "pipelines: non-lasting graphics draws are bounded per frame while their PSO is made"
             );
         } else if raw.is_some() {
@@ -2309,24 +2302,15 @@ fn fit_to_free_ram(counts: (usize, usize), available: Option<u64>) -> (usize, us
     (steady.min(cap), while_held.min(cap))
 }
 
-/// Apply hard installed-RAM, free-RAM and AMD compiler-concurrency limits to
-/// both automatic and explicit worker requests.
+/// Apply installed-RAM and live free-RAM limits to automatic and explicit
+/// worker requests. These memory limits apply equally to every GPU vendor.
 fn safe_worker_counts(
     counts: (usize, usize),
-    _logical: usize,
     ram_gib: Option<u64>,
     available: Option<u64>,
-    amd: bool,
 ) -> (usize, usize) {
     let installed_cap = memory_cap(ram_gib);
-    let mut safe = (counts.0.min(installed_cap), counts.1.min(installed_cap));
-    if amd {
-        // Keep the driver's hard safety ceiling, but let additional workers
-        // stay parked in REQUESTED_ONLY during gameplay. The background cap
-        // is applied by next(), not by shrinking the worker pool itself.
-        safe.0 = safe.0.min(8);
-        safe.1 = safe.1.min(8);
-    }
+    let safe = (counts.0.min(installed_cap), counts.1.min(installed_cap));
     fit_to_free_ram(safe, available)
 }
 
@@ -2417,12 +2401,10 @@ fn worker_count() -> (usize, usize) {
             (default_workers_for(&cpu, ram_gib), hold_workers_for(&cpu, ram_gib))
         }
     };
-    // AMD's compiler can crash under broad parallel compile load. The hard
-    // AMD and memory limits below apply to automatic and explicit requests.
+    // Automatic and explicit requests share the same installed/free-RAM limits.
     let before = (workers, while_held);
     let available = available_physical_ram();
-    let amd = amd_host();
-    (workers, while_held) = safe_worker_counts(before, logical, ram_gib, available, amd);
+    (workers, while_held) = safe_worker_counts(before, ram_gib, available);
     if before != (workers, while_held) {
         tracing::warn!(
             requested = ?asked,
@@ -2432,10 +2414,9 @@ fn worker_count() -> (usize, usize) {
             physical_available_mb = ?available.map(|bytes| bytes >> 20),
             physical_reserve_mb = PHYS_RESERVE >> 20,
             per_worker_budget_mb = PHYS_PER_WORKER >> 20,
-            amd,
             workers,
             while_held,
-            "host pipeline worker request clamped by installed/free RAM and AMD safety limits"
+            "host pipeline worker request clamped by installed/free RAM limits"
         );
     }
     tracing::info!(
@@ -3012,8 +2993,11 @@ fn is_bad_key(key: &str) -> bool {
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_COMPILER_GUARD")
-            .map_or_else(|_| amd_host(), |value| value.trim() != "0")
+        // The compiler fault guard was introduced for AMD's compiler path.
+        // In this NVIDIA profile it is disabled unless explicitly requested.
+        std::env::var("LARP_COMPILER_GUARD").is_ok_and(|value| {
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
     })
 }
 
@@ -3409,15 +3393,11 @@ mod tests {
     }
 
     #[test]
-    fn amd_graphics_pipeline_wait_defaults_to_eight_ms_and_is_overridable() {
+    fn pipeline_wait_budget_is_explicit_only_in_the_nvidia_profile() {
+        assert_eq!(pipeline_wait_budget_for(None), None);
+        assert_eq!(pipeline_wait_budget_for(Some("0")), None);
         assert_eq!(
-            pipeline_wait_budget_for(None, true),
-            Some(Duration::from_millis(8))
-        );
-        assert_eq!(pipeline_wait_budget_for(None, false), None);
-        assert_eq!(pipeline_wait_budget_for(Some("0"), true), None);
-        assert_eq!(
-            pipeline_wait_budget_for(Some("12"), true),
+            pipeline_wait_budget_for(Some("12")),
             Some(Duration::from_millis(12))
         );
     }
@@ -3685,18 +3665,23 @@ mod available_ram_worker_tests {
     fn pipeline_workers_scale_to_free_physical_ram() {
         assert_eq!(fit_to_free_ram((8, 12), None), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(24 * GIB)), (8, 12));
-        // Ten GiB remain after the reserve: enough for all twelve 768 MiB workers.
         assert_eq!(fit_to_free_ram((8, 12), Some(12 * GIB)), (8, 12));
         assert_eq!(fit_to_free_ram((8, 12), Some(6 * GIB)), (5, 5));
-        assert_eq!(
-            safe_worker_counts((12, 12), 12, Some(15), Some(6_158 << 20), true),
-            (5, 5),
-            "the uploaded RX 9060 XT preload log had 6,158 MiB available at worker startup"
-        );
         assert_eq!(fit_to_free_ram((8, 12), Some(5 * GIB)), (4, 4));
         assert_eq!(fit_to_free_ram((8, 12), Some(3 * GIB)), (1, 1));
         assert_eq!(fit_to_free_ram((8, 12), Some(GIB)), (1, 1));
         assert_eq!(fit_to_free_ram((1, 4), Some(0)), (1, 1));
+    }
+
+    #[test]
+    fn installed_and_available_ram_limit_the_nvidia_pipeline_pool() {
+        // 16 GiB machines are capped at five compiler threads before the
+        // dynamic free-RAM check, regardless of explicit preload requests.
+        assert_eq!(safe_worker_counts((12, 12), Some(15), Some(24 * GIB)), (5, 5));
+        assert_eq!(safe_worker_counts((32, 32), Some(15), Some(8 * GIB)), (5, 5));
+        assert_eq!(safe_worker_counts((12, 12), Some(15), Some(3 * GIB)), (1, 1));
+        assert_eq!(safe_worker_counts((12, 12), Some(31), Some(24 * GIB)), (8, 8));
+        assert_eq!(safe_worker_counts((1, 1), Some(15), Some(8 * GIB)), (1, 1));
     }
 
     #[test]
@@ -3707,34 +3692,7 @@ mod available_ram_worker_tests {
             assert!(fitted.1 <= 8);
         }
     }
-
-    #[test]
-    fn explicit_worker_requests_cannot_bypass_ram_or_amd_safety_caps() {
-        assert_eq!(
-            safe_worker_counts((12, 12), 12, Some(15), Some(8 * GIB), true),
-            (5, 5)
-        );
-        assert_eq!(
-            safe_worker_counts((12, 12), 12, Some(15), Some(3 * GIB), true),
-            (1, 1)
-        );
-        assert_eq!(
-            safe_worker_counts((32, 32), 12, Some(15), Some(8 * GIB), false),
-            (5, 5)
-        );
-        assert_eq!(
-            safe_worker_counts((12, 12), 12, Some(31), Some(24 * GIB), true),
-            (8, 8),
-            "AMD compiler safety remains capped at eight; the in-world scheduler separately limits background work"
-        );
-        assert_eq!(
-            safe_worker_counts((1, 1), 12, Some(15), Some(8 * GIB), true),
-            (1, 1)
-        );
-    }
 }
-
-
 #[cfg(test)]
 mod worker_hold_role_tests {
     use super::leaves;
