@@ -2151,11 +2151,9 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
-/// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
-/// not, and pays for globally coherent UAVs for nothing). The variable is
-/// read once; the host is asked at each call (it is told when the device
-/// is made).
+/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset is off in the
+/// NVIDIA branch. This AMD-specific default is intentionally not carried
+/// into the NVIDIA profile.
 fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
@@ -2167,9 +2165,8 @@ fn coherent_views_enabled() -> bool {
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
-/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
-/// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
-/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+/// memory fence (`dx.op.barrier(2)`): off by default in the NVIDIA branch;
+/// an explicit `LARP_BVH_FENCES=1` remains available for diagnostics.
 pub fn bvh_fences_enabled() -> bool {
     match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
         Some("1") => true,
@@ -2192,8 +2189,8 @@ pub fn uniform_first_lane_enabled() -> bool {
 }
 
 pub(super) fn uniform_first_lane_for(
-    is_amd: bool,
-    on_wine: bool,
+    _is_amd: bool,
+    _on_wine: bool,
     override_val: Option<&str>,
 ) -> bool {
     match override_val.map(str::trim) {
