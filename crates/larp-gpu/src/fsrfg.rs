@@ -987,14 +987,9 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        // AMD documents async compute as an opt-in pair: the context must
-        // advertise support and each frame's Configure must allow it. Keep
-        // it to the verified RDNA4 proxy path; other cards and the direct
-        // path retain the lower-memory synchronous mode.
-        let async_requested = library == ffx::Library::Amd
-            && proxy()
-            && crate::perf_flags::is_rdna4()
-            && crate::perf_flags::fsr_fg_async();
+        // Keep frame generation synchronous in the NVIDIA branch. The
+        // previous async path was an AMD RDNA4-only experiment.
+        let async_requested = false;
         // Make a fresh ABI chain for each attempt. The API header stays on
         // FFX 4.0.2; the override selects the implementation provider version.
         let create = |pin: Option<u64>, allow_async: bool| -> Result<(u32, ffx::Context), String> {
