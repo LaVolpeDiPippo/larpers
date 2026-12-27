@@ -41,7 +41,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-// mimalloc v3 defaults adapted from the VODKA RDNA build. Faster purging
+// mimalloc v3 defaults for bounded host-side allocation pressure. Faster purging
 // bounds retained Rust heap pages; commit-on-demand limits idle commit charge.
 // The title's CRT allocator, VirtualAlloc calls and D3D12 driver heaps are
 // unaffected. Environment settings still override these defaults.
