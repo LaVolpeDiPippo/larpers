@@ -61,6 +61,12 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const HEAP: u64 = 128 << 20;
 /// Smaller PC-side heaps avoid retaining mostly-empty ReadBack/Shared reserves.
 const SMALL_PC_HEAP: u64 = 32 << 20;
+/// Keep upload heaps at least 64 MiB on smaller adapters to avoid excess churn.
+const SMALL_UPLOAD_HEAP: u64 = 64 << 20;
+/// Smaller cards use 32 MiB card heaps so empty heaps can return VRAM sooner.
+const SMALL_CARD_LIMIT: u64 = 14 << 30;
+/// Upload heaps use the smaller policy only below 10 GiB dedicated VRAM.
+const SMALL_UPLOAD_LIMIT: u64 = 10 << 30;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -90,6 +96,68 @@ pub(crate) enum Kind {
     CardTilesFixed = 4,
 }
 
+fn card_heap_override(raw: Option<&str>) -> Option<u64> {
+    match raw?.trim() {
+        "32" => Some(32 << 20),
+        "64" => Some(64 << 20),
+        "128" => Some(128 << 20),
+        _ => None,
+    }
+}
+
+fn card_heap_size_for(dedicated_vram: u64, override_size: Option<u64>) -> u64 {
+    override_size.unwrap_or_else(|| {
+        if dedicated_vram != 0 && dedicated_vram < SMALL_CARD_LIMIT {
+            SMALL_PC_HEAP
+        } else {
+            HEAP
+        }
+    })
+}
+
+fn upload_heap_size_for(dedicated_vram: u64) -> u64 {
+    if dedicated_vram != 0 && dedicated_vram < SMALL_UPLOAD_LIMIT {
+        SMALL_UPLOAD_HEAP
+    } else {
+        HEAP
+    }
+}
+
+fn card_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let dedicated_vram = crate::host::host().map_or(0, |host| host.dedicated_video_memory());
+        let raw = std::env::var("LARP_CARD_HEAP_MB").ok();
+        let override_size = card_heap_override(raw.as_deref());
+        if let Some(raw) = raw.as_deref()
+            && override_size.is_none()
+        {
+            tracing::warn!(value = raw, "LARP_CARD_HEAP_MB expects 32, 64 or 128; using automatic sizing");
+        }
+        let size = card_heap_size_for(dedicated_vram, override_size);
+        tracing::info!(
+            dedicated_vram_mb = dedicated_vram >> 20,
+            heap_mb = size >> 20,
+            "card buffer heap size selected"
+        );
+        size
+    })
+}
+
+fn upload_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let dedicated_vram = crate::host::host().map_or(0, |host| host.dedicated_video_memory());
+        let size = upload_heap_size_for(dedicated_vram);
+        tracing::info!(
+            dedicated_vram_mb = dedicated_vram >> 20,
+            heap_mb = size >> 20,
+            "upload buffer heap size selected"
+        );
+        size
+    })
+}
+
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
@@ -102,9 +170,10 @@ impl Kind {
 
     fn heap_size(self) -> u64 {
         match self {
+            Kind::Card => card_heap_size(),
+            Kind::Upload => upload_heap_size(),
             Kind::CardTilesFixed => FIXED_TILE_HEAP,
             Kind::ReadBack | Kind::Shared => SMALL_PC_HEAP,
-            Kind::Card | Kind::Upload => HEAP,
         }
     }
 }
@@ -838,8 +907,9 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod rx9060_fixed_tile_tests {
     use super::{
-        FIXED_TILE_HEAP, HEAP, Kind, SMALL_PC_HEAP, pc_spare_idle,
-        rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices,
+        FIXED_TILE_HEAP, HEAP, Kind, SMALL_CARD_LIMIT, SMALL_PC_HEAP, SMALL_UPLOAD_HEAP,
+        SMALL_UPLOAD_LIMIT, card_heap_override, card_heap_size_for, pc_spare_idle,
+        rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices, upload_heap_size_for,
     };
 
     #[test]
@@ -854,9 +924,26 @@ mod rx9060_fixed_tile_tests {
     fn system_memory_heaps_are_smaller_than_frame_and_card_heaps() {
         assert_eq!(Kind::ReadBack.heap_size(), SMALL_PC_HEAP);
         assert_eq!(Kind::Shared.heap_size(), SMALL_PC_HEAP);
-        assert_eq!(Kind::Upload.heap_size(), HEAP);
-        assert_eq!(Kind::Card.heap_size(), HEAP);
+        assert_eq!(upload_heap_size_for(8 << 30), SMALL_UPLOAD_HEAP);
+        assert_eq!(upload_heap_size_for(16 << 30), HEAP);
+        assert_eq!(card_heap_size_for(12 << 30, None), SMALL_PC_HEAP);
+        assert_eq!(card_heap_size_for(16 << 30, None), HEAP);
         assert_eq!(Kind::CardTilesFixed.heap_size(), FIXED_TILE_HEAP);
+    }
+
+    #[test]
+    fn card_heap_override_accepts_only_supported_sizes() {
+        assert_eq!(card_heap_override(Some("32")), Some(32 << 20));
+        assert_eq!(card_heap_override(Some(" 64 ")), Some(64 << 20));
+        assert_eq!(card_heap_override(Some("128")), Some(128 << 20));
+        assert_eq!(card_heap_override(None), None);
+        assert_eq!(card_heap_override(Some("48")), None);
+    }
+
+    #[test]
+    fn card_heap_override_wins_over_automatic_adapter_sizing() {
+        assert_eq!(card_heap_size_for(8 << 30, Some(128 << 20)), 128 << 20);
+        assert_eq!(card_heap_size_for(16 << 30, Some(32 << 20)), 32 << 20);
     }
 
     #[test]
