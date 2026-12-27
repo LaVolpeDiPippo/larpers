@@ -1575,14 +1575,16 @@ mod no_live_quads_tests {
     }
 
     #[test]
-    fn a_list_takes_the_programs_it_names_only_on_any_host() {
+    fn a_named_hash_list_cannot_enable_the_amd_workaround() {
         let asked = parse_no_live_quads(Some(" C10E7D95D8266D2A , 43fc2af1f70920f1,c10e7d95d8266d2a,"));
         assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
         for amd in [false, true] {
-            assert!(asked.takes(amd, A) && asked.takes(amd, B));
-            assert!(!asked.takes(amd, A + 1));
+            assert!(!asked.takes(amd, A));
+            assert!(!asked.takes(amd, B));
             assert!(!asked.takes(amd, C));
         }
+        assert_eq!(asked.key(true), None);
+        assert_eq!(asked.key(false), None);
     }
 
     #[test]
