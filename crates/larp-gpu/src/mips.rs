@@ -498,11 +498,20 @@ impl Pool {
                 continue;
             }
             let blocks = &mut self.free[class];
-            while cap <= limit.saturating_sub(bytes) {
-                let Some(address) = blocks.pop() else { break };
+            while let Some(address) = blocks.last().copied() {
+                // Let one oversized class through when a batch is empty. A
+                // single 128 MiB block must not remain cached for four seconds
+                // merely because it cannot be split into smaller allocations.
+                if bytes != 0 && cap > limit.saturating_sub(bytes) {
+                    break;
+                }
+                blocks.pop();
                 released.push((address, cap));
                 bytes += cap;
                 self.bytes -= cap;
+                if bytes >= limit {
+                    break;
+                }
             }
             if bytes >= limit {
                 break;
@@ -3622,20 +3631,18 @@ mod read_pool_tests {
         assert!(pool.give(5, 128 << 10, 0x3000));
         assert_eq!(pool.bytes, 224 << 10);
 
+        // One large block is released whole even when it exceeds this batch's
+        // byte budget; larger class blocks are never split or partially reused.
         let first = pool.trim_some(32 << 10);
-        assert_eq!(first, [(0x1000, 32 << 10)]);
-        assert_eq!(pool.bytes, 192 << 10);
+        assert_eq!(first, [(0x3000, 128 << 10)]);
+        assert_eq!(pool.bytes, 96 << 10);
 
-        // A 64 KiB block cannot fit the 32 KiB budget, so it remains cached.
-        assert!(pool.trim_some(32 << 10).is_empty());
-        assert_eq!(pool.bytes, 192 << 10);
-
-        let second = pool.trim_some(64 << 10);
+        let second = pool.trim_some(32 << 10);
         assert_eq!(second, [(0x2000, 64 << 10)]);
-        assert_eq!(pool.bytes, 128 << 10);
+        assert_eq!(pool.bytes, 32 << 10);
 
-        let final_batch = pool.trim_some(128 << 10);
-        assert_eq!(final_batch, [(0x3000, 128 << 10)]);
+        let final_batch = pool.trim_some(32 << 10);
+        assert_eq!(final_batch, [(0x1000, 32 << 10)]);
         assert_eq!(pool.bytes, 0);
         assert!(pool.free.iter().all(Vec::is_empty));
     }
