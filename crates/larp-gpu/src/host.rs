@@ -14587,6 +14587,15 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// Dedicated VRAM reported by the active DXGI adapter, in bytes.
+    /// A zero or unavailable value leaves heap sizing on its conservative default.
+    pub(crate) fn dedicated_video_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .map_or(0, |desc| desc.DedicatedVideoMemory)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
