@@ -3294,17 +3294,17 @@ mod tests {
         assert_eq!(default_workers_for(&generic(1), Some(7)), 2);
         assert_eq!(default_workers_for(&generic(4), Some(127)), 3);
 
-        // A Zen 5 6C/12T profile requests 9 compile workers. A 16 GiB
-        // machine may use five when the 2 GiB reserve and per-worker budget fit.
-        let zen5 = larp_core::cpu::Tuning {
-            compile_steady: 9,
-            compile_burst: 12,
+        // The i5-13400F target requests eight workers, but a 16 GiB
+        // system caps both gameplay and menu pools at five concurrent compilers.
+        let i5_13400f = larp_core::cpu::Tuning {
+            compile_steady: 8,
+            compile_burst: 8,
             in_world: 2,
             in_world_requested: 3,
-            offline: 12,
+            offline: 8,
         };
-        assert_eq!(default_workers_for(&zen5, Some(15)), 5);
-        assert_eq!(hold_workers_for(&zen5, Some(15)), 5);
+        assert_eq!(default_workers_for(&i5_13400f, Some(15)), 5);
+        assert_eq!(hold_workers_for(&i5_13400f, Some(15)), 5);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
