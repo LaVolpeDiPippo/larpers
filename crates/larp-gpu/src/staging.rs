@@ -33,6 +33,10 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Bound idle upload arenas retained by each staging queue.
+const MAX_IDLE_ARENAS: usize = 4;
+/// Under host memory pressure, release the current arena after a longer idle grace period.
+const CURRENT_IDLE_MS: u64 = 10_000;
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -56,6 +60,17 @@ struct Arena {
     usage: Usage,
 }
 
+impl Arena {
+    fn append(&mut self, piece: u64) -> u64 {
+        let at = self.used;
+        debug_assert!(at + piece <= ARENA);
+        self.used += piece;
+        self.usage.waiting += 1;
+        self.usage.idle_since = None;
+        at
+    }
+}
+
 #[derive(Default)]
 struct Usage {
     /// Pieces cut and not yet taken by a submission.
@@ -71,8 +86,12 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -82,6 +101,8 @@ pub(crate) struct Staging {
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Consecutive small dedicated uploads before probing arena allocation again.
+    small_dedicated: u8,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -97,14 +118,40 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, small_dedicated: 0, name, made }
     }
 
-    /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
-    /// memory not yet made, what is wanted, which the caller makes with its
-    /// lock let go and cuts from with [`Staging::cut_with`].
-    pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+    /// When the current arena fills, optionally use the tightest unused tail
+    /// before restarting an arena whose previous submissions have completed.
+    /// A busy prefix is never rewound or overwritten.
+    fn next_arena(&mut self, piece: u64, finished: u64, tails: bool) -> Option<usize> {
+        let mut free = None;
+        let mut best = None;
+        for (i, slot) in self.arenas.iter().enumerate() {
+            let Some(arena) = slot else { continue };
+            if arena.usage.reusable(finished) {
+                free.get_or_insert(i);
+                if !tails {
+                    break;
+                }
+            } else if tails
+                && arena.used + piece <= ARENA
+                && best.is_none_or(|(_, used)| arena.used >= used)
+            {
+                best = Some((i, arena.used));
+            }
+        }
+        if let Some((i, _)) = best {
+            return Some(i);
+        }
+        let i = free?;
+        self.arenas[i].as_mut().unwrap().used = 0;
+        Some(i)
+    }
+
+    /// Select upload backing. A small dedicated buffer is tried after
+    /// repeated arena-allocation failures, with periodic arena retries.
+    fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
         if len > ARENA_PIECE_MOST {
@@ -112,38 +159,44 @@ impl Staging {
         }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
-            let finished = crate::host::finished();
-            let free = self
-                .arenas
-                .iter()
-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
-            let Some(i) = free else {
-                return Err(want(false));
+            static TAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let tails = *TAILS.get_or_init(|| {
+                std::env::var_os("LARP_UPLOAD_TAILS").is_some_and(|value| value == "1")
+            });
+            let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
+                return Err(want(self.small_dedicated >= 2));
             };
-            self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
         }
+        Ok(piece)
+    }
+
+    fn accepted_dedicated(&mut self, bytes: u64) {
+        if bytes <= ARENA_PIECE_MOST {
+            self.small_dedicated = if self.small_dedicated == 8 { 1 } else { self.small_dedicated + 1 };
+        }
+    }
+
+    /// Upload memory for `len` bytes. Makes nothing while the caller's lock
+    /// is held; `Want` describes what must be allocated outside that lock.
+    pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+        let piece = self.prepare_cut(len)?;
         Ok(self.cut_current(piece))
     }
 
-    /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
-    /// no lock held): a buffer of its own is the piece; an arena is added
-    /// to the arenas, becomes the current one if that has no room for the
-    /// piece, and the piece is cut from the current one. `Err(made)`, with
-    /// nothing changed, where `made` cannot hold the piece (an arena for a
-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
-    /// `len`): never for the `len` of the [`Want`] it was made for. The
-    /// caller drops it with its lock let go.
+    /// Cut from upload memory made outside the staging lock.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
         if made.own {
             if made.len < len {
                 return Err(made);
             }
+            self.accepted_dedicated(made.len);
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
+        self.small_dedicated = 0;
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
@@ -158,14 +211,14 @@ impl Staging {
         Ok(self.cut_current(piece))
     }
 
-    /// [`Staging::cut_with`] of `made` where there is some and it holds the
-    /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
-    /// for the caller to drop with its lock let go.
+    /// Use a supplied allocation if it fits; otherwise request the backing
+    /// normally. Unused supplied memory remains with the caller to drop
+    /// after releasing its lock.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
-        match made.take().map(|m| self.cut_with(len, m)) {
+        match made.take().map(|allocation| self.cut_with(len, allocation)) {
             Some(Ok(piece)) => Ok(piece),
-            Some(Err(m)) => {
-                *made = Some(m);
+            Some(Err(allocation)) => {
+                *made = Some(allocation);
                 self.cut(len)
             }
             None => self.cut(len),
@@ -176,39 +229,49 @@ impl Staging {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
-        let a = self.arenas[i].as_mut().unwrap();
-        let at = a.used;
-        a.used += piece;
-        a.usage.waiting += 1;
-        a.usage.idle_since = None;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+        let arena = self.arenas[i].as_mut().unwrap();
+        let at = arena.append(piece);
+        // SAFETY: the piece lies within this arena's mapped range.
+        Piece { buffer: arena.buffer.clone(), offset: at, data: unsafe { arena.data.add(at as usize) }, arena: Some(i) }
     }
 
-    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
-    /// submission `number`: the arena is used again once that one has
-    /// finished. Nothing for a buffer of its own.
-    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
-        if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
-            usage.waiting = usage.waiting.saturating_sub(1);
-            usage.sent_in = usage.sent_in.max(number);
-        }
-    }
-
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Release excess idle arenas and, under sustained RAM pressure, the
+    /// current arena after its in-flight uploads have completed.
+    /// Returned D3D12 resources are dropped by the caller outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let low_ram = crate::host::host_memory_pressure();
+        let mut idle = 0usize;
         let mut released = Vec::new();
+
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+            let Some(arena) = slot.as_mut() else { continue };
+
+            if self.current == Some(i) {
+                if !low_ram {
+                    arena.usage.idle_since = None;
+                    continue;
+                }
+                if !arena.usage.expired_after(finished, now, CURRENT_IDLE_MS) {
+                    continue;
+                }
+                self.current = None;
+            } else if !arena.usage.reusable(finished) {
+                continue;
+            } else if idle < MAX_IDLE_ARENAS && !arena.usage.expired(finished, now) {
+                idle += 1;
+                continue;
             }
+
+            released.push(slot.take().unwrap().buffer);
+        }
+
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
         }
         released
     }
@@ -224,11 +287,27 @@ pub(crate) struct Want {
 }
 
 impl Want {
-    /// Makes it on the host, with no lock of the user's held (the host's
-    /// call may wait). `None` if the host made no upload buffer.
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+
+    /// Allocate outside the staging lock. For small uploads, fall back
+    /// between a full arena and an exact-size dedicated buffer.
     pub(crate) fn make(self) -> Option<Made> {
+        self.make_with(Self::allocate)
+    }
+
+    fn make_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        if self.len > ARENA_PIECE_MOST {
+            return make(self);
+        }
+        let retry = Self { own: !self.own, ..self };
+        make(self).or_else(|| make(retry))
+    }
+
+    fn allocate(self) -> Option<Made> {
+        let bytes = self.bytes();
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
