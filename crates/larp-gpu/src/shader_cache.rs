@@ -30,10 +30,6 @@ static PACK: OnceLock<Pack> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// Learned pixel shaders whose device removal was recorded through DRED.
-const LEARNED_FILE: &str = "no-live-quads-learned.txt";
-static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
-
 /// Keeps translated shaders in `dir` from now on.
 /// Translate a container through the same persistent cache used by the runtime.
 /// This warms the translation entry only; it does not create a D3D12 pipeline.
@@ -47,23 +43,6 @@ pub fn cache_ready() -> bool {
 }
 
 pub fn use_shader_cache(dir: PathBuf) {
-    let learned_path = dir.join(LEARNED_FILE);
-    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            (line.len() == 16).then(|| u64::from_str_radix(line, 16).ok()).flatten()
-        })
-        .collect();
-    if !learned.is_empty() {
-        tracing::info!(
-            programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
-            "shader translation: pixel programs from earlier device removals use the safer AMD form ({LEARNED_FILE})"
-        );
-    }
-    larp_shader::emit::set_learned_no_live_quads(learned);
-    let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir.clone()) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -152,37 +131,8 @@ pub fn flush() {
     }
 }
 
-/// Records new pixel programs from DRED's stopped command lists. The safer
-/// translation is learned only on AMD hosts and only when device removal
-/// gave us a real pixel-program hash.
-pub(crate) fn learn_from_removal(programs: &[u64]) {
-    if programs.is_empty() || !larp_shader::emit::host_is_amd_now() {
-        return;
-    }
-    let Some(path) = LEARNED_PATH.get() else { return };
-    let known: std::collections::HashSet<u64> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| u64::from_str_radix(line.trim(), 16).ok())
-        .collect();
-    let mut new: Vec<u64> = programs.iter().copied().filter(|hash| !known.contains(hash)).collect();
-    new.sort_unstable();
-    new.dedup();
-    if new.is_empty() {
-        return;
-    }
-    let content: String = new.iter().map(|hash| format!("{hash:016x}\n")).collect();
-    let result = std::fs::OpenOptions::new().create(true).append(true).open(path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()));
-    let names = new.iter().map(|hash| format!("{hash:016x}")).collect::<Vec<_>>().join(",");
-    match result {
-        Ok(()) => tracing::error!(
-            programs = %names,
-            "device removal: pixel programs noted for the safer translation on the next start ({LEARNED_FILE})"
-        ),
-        Err(error) => tracing::warn!(programs = %names, "device removal: pixel programs could not be saved: {error}"),
-    }
-}
+/// AMD-only DRED shader learning is not used in the NVIDIA branch.
+pub(crate) fn learn_from_removal(_programs: &[u64]) {}
 
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
@@ -224,9 +174,6 @@ fn build() -> &'static [u8; 32] {
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // RDNA4 uses a different, adapter-gated f32-to-f16 shader lowering.
-        hash.update(&[u8::from(crate::perf_flags::is_rdna4())]);
-        hash.update(&larp_shader::emit::rdna4_float().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then), whether AMD BVH atomic fences are active, and the
         // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
@@ -248,14 +195,6 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
-            hash.update(&[0]);
-        }
-        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = larp_shader::emit::no_live_quads_key() {
-            hash.update(b"LARP_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
