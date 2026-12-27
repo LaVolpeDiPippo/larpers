@@ -47,9 +47,9 @@ During bulk pipeline compilation the limiter gives those threads the full proces
 
 These are conservative test starting points, not a measured preset for this exact PC:
 
-- Start with the Series S graphics profile / equivalent lower-memory preset.
+- Start with the **Performance** graphics preset for a GPU with up to 8 GB VRAM (the uploaded Vodka Continued guide recommends this tier), then raise settings only after checking memory use.
 - Prefer DLSS Super Resolution over FSR when both are available. Start at 1920×1080 with DLSS Quality; use Balanced or Performance when moving to 2560×1440 if GPU load or VRAM pressure is high.
-- Use DLSS Frame Generation 2× only after the non-generated frame rate and frame pacing are stable. Frame Generation increases displayed FPS, not the underlying simulation/render rate.
+- Treat DLSS Frame Generation as optional and test it separately: the uploaded Vodka 1.1.2 notes say its attempted NVIDIA FG crash workaround did not help and was disabled again. Frame Generation increases displayed FPS, not the underlying simulation/render rate.
 - Keep high-memory ray-tracing / Ray Reconstruction options off initially; raise them one at a time while watching the VRAM budget and frame times.
 - With 16 GB system RAM, leave the automatic pipeline worker and streaming limits enabled. Avoid forcing `LARP_PRELOAD_THREADS=max` or keeping large pipeline sets resident if Windows starts paging.
 
@@ -64,7 +64,7 @@ These are conservative test starting points, not a measured preset for this exac
 
 - [Tequila](https://github.com/recompdev/tequila) is the closest NVIDIA-focused comparison: its current README identifies it as an NVIDIA RTX-only D3D12 runtime, and its recommended hardware table places 8–10 GB VRAM / 16 GB RAM in the entry tier. Its release notes describe work on texture-upload pacing, Intel P/E-core scheduling, lower VRAM usage on 8 GB cards and trimming cold driver-cache mappings under RAM pressure. Those ideas informed this branch's conservative RAM limits and optional compiler-thread control; Tequila's code was not copied wholesale.
 - [Vodka Continued](https://github.com/vodka-continued/vodka-continued) is the main source ZIP supplied for this task. Its 1.1.2 published comparison reports an 8 GB-limited RTX 4070 SUPER test at 1440p, DLSS Quality and Series X settings: approximately 4% higher average FPS than 1.1.1, with 1% lows and peak VRAM unchanged at 6.6 GB. This is not a benchmark of an RTX 4060 and must not be used to predict its FPS.
-- The ZIP's `driver_threads.rs` was adapted here. Its much larger `drivercache.rs` is tightly coupled to Vodka's own RAM accounting, pipeline scheduling and startup hooks, so it was not copied into LARP without a separate port and validation.
+- The ZIP's `driver_threads.rs` was adapted here. The ZIP README recommends the Performance preset for GPUs up to 8 GB and reports +18% FPS with 0.4 GB less VRAM in one city-flight comparison; it also clearly says the project was tested on only one PC, an RTX 4070 SUPER, so these numbers are not a prediction for the RTX 4060. The ZIP's much larger `drivercache.rs` is tightly coupled to Vodka's own RAM accounting, pipeline scheduling and startup hooks, so it was not copied into LARP without a separate port and validation.
 - [PC Games Hardware's Tequila 0.6.0 report](https://www.pcgameshardware.de/GTA-6-Spiel-55239/News/C-Port-Tequila-Ray-Tracing-GeForce-RTX-1563301/) describes Tequila's NVIDIA-only ray-tracing work and notes that Rockstar has not announced an official PC version. These are community compatibility/recompilation projects, not an official Rockstar PC release.
 
 ## Validation status
