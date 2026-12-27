@@ -100,7 +100,7 @@ fn bind(mask: usize) -> usize {
             return 0;
         }
         let mut entry: THREADENTRY32 = std::mem::zeroed();
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             if entry.th32OwnerProcessID == me {
@@ -125,7 +125,7 @@ fn bind(mask: usize) -> usize {
                     CloseHandle(thread);
                 }
             }
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
             more = Thread32Next(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
