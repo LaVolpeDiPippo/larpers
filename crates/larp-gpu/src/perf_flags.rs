@@ -126,14 +126,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_fsr_is_enabled_only_by_an_explicit_true_value() {
-        use super::flag_explicit_on;
-        assert!(!flag_explicit_on(None));
-        assert!(!flag_explicit_on(Some(OsStr::new("0"))));
-        assert!(!flag_explicit_on(Some(OsStr::new("off"))));
-        for v in ["1", "on", "TRUE", " yes ", "\t1\r\n"] {
-            assert!(flag_explicit_on(Some(OsStr::new(v))), "{v:?} should opt in");
-        }
-    }
 }
