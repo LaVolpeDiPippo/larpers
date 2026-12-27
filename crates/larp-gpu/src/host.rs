@@ -2386,7 +2386,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) if discrete_nvidia_adapter(
                         vendor,
-                        desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory),
+                        desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory as u64),
                     ) => {
                         tracing::info!(
                             adapter = %name,
