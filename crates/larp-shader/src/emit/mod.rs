@@ -198,9 +198,9 @@ fn on_wine() -> bool {
     })
 }
 
-/// The AMD-package native-Windows translator defaults from LarpCity v1.4.
-/// Keep these optimizations AMD-specific in this build: other vendors and Wine
-/// retain their native translation unless a user explicitly overrides a switch.
+/// AMD-package native-Windows translator defaults from LarpCity v1.4.
+/// All such defaults are disabled in this NVIDIA-targeted branch; explicit
+/// per-switch overrides remain available for controlled diagnostics.
 pub const WINDOWS_AMD_DEFAULTS: bool = false;
 
 fn windows_amd_switch_for(
@@ -663,9 +663,8 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// The other form is the one a program falls back to when the first does not translate:
 /// a killed lane is no quad partner past the kill, so derivatives at the edge of an
 /// alpha-tested surface can differ.
-/// The pixel programs an AMD host translates with their killed lanes leaving at the kill
-/// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
-/// larp's issue 353, one from larp-amd's issue 119 on an RX 6600), in order. Every such
+/// The pixel programs the AMD build translated with their killed lanes leaving at the kill
+/// by default. The NVIDIA branch deliberately does not enable that AMD-only workaround.
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
 const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xc10e_7d95_d826_6d2a];
@@ -741,7 +740,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, _host_amd: bool, hash: u64) -> bool {
         match self {
             // The AMD-only crash workaround is not enabled by this branch.
             NoLiveQuads::ByHost => false,
@@ -753,7 +752,7 @@ impl NoLiveQuads {
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, _host_amd: bool) -> Option<String> {
         match self {
             NoLiveQuads::ByHost => None,
             NoLiveQuads::None => None,
