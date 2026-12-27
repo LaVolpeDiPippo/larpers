@@ -2155,77 +2155,53 @@ pub(super) fn host_is_amd() -> bool {
 /// NVIDIA branch. This AMD-specific default is intentionally not carried
 /// into the NVIDIA profile.
 fn coherent_views_enabled() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
-        Ok("0") => Some(false),
-        Ok("1") => Some(true),
-        _ => None,
-    });
-    asked.unwrap_or(false)
+    false
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
 /// memory fence (`dx.op.barrier(2)`): off by default in the NVIDIA branch;
 /// an explicit `LARP_BVH_FENCES=1` remains available for diagnostics.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => false,
-    }
+    false
 }
 
+/// `LARP_UNIFORM_FIRST_LANE`: AMD scalarization workaround is disabled in this
+/// NVIDIA-targeted branch, including explicit inherited environment overrides.
 /// `LARP_UNIFORM_FIRST_LANE`: preserve `WaveReadLaneFirst` for values that the
 /// whole-wave analysis proves uniform. AMD's compiler can treat VGPR results
 /// from memory loads as divergent without this explicit scalarization, causing
 /// excessive VGPR and scratch spilling. Enabled by default on native Windows AMD;
 /// `0`/ `1` override it.
 pub fn uniform_first_lane_enabled() -> bool {
-    uniform_first_lane_for(
-        host_is_amd(),
-        super::on_wine(),
-        std::env::var("LARP_UNIFORM_FIRST_LANE").ok().as_deref(),
-    )
+    false
 }
 
 pub(super) fn uniform_first_lane_for(
     _is_amd: bool,
     _on_wine: bool,
-    override_val: Option<&str>,
+    _override_val: Option<&str>,
 ) -> bool {
-    match override_val.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => false,
-    }
+    false
 }
 
-/// Whether dynamic, uniform pixel-shader heap indices are scalarized before the heap clamp.
+/// Whether dynamic, uniform pixel-shader heap indices/// Whether dynamic, uniform pixel-shader heap indices are scalarized before the heap clamp.
 /// Windows AMD drivers can miscompile a VGPR descriptor index in `createHandleFromHeap`
 /// (RDNA 2/3/4, including the Tourist Trap pair in #2711); WaveReadLaneFirst keeps the
 /// index scalar. Compute shaders are deliberately not changed.
 /// Enabled by default on Windows AMD only; `LARP_HEAP_FIRST_LANE=0|1` overrides it.
 pub fn heap_first_lane_enabled() -> bool {
-    heap_first_lane_for(
-        host_is_amd(),
-        super::on_wine(),
-        std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
-    )
+    false
 }
 
 pub(super) fn heap_first_lane_for(
     _is_amd: bool,
     _on_wine: bool,
-    override_val: Option<&str>,
+    _override_val: Option<&str>,
 ) -> bool {
-    match override_val.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => false,
-    }
+    false
 }
 
-/// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
+/// The host GPU's `WaveLaneCountMax`/// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
@@ -15480,15 +15456,14 @@ mod uniform_first_lane_switch_tests {
     }
 
     #[test]
-    fn explicit_overrides_take_precedence() {
+    fn explicit_environment_overrides_cannot_enable_the_amd_workaround() {
         for on_wine in [false, true] {
             for is_amd in [false, true] {
-                assert!(uniform_first_lane_for(is_amd, on_wine, Some(" 1 ")));
-                assert!(!uniform_first_lane_for(is_amd, on_wine, Some(" 0 ")));
+                for value in [Some("1"), Some("0"), Some("invalid"), None] {
+                    assert!(!uniform_first_lane_for(is_amd, on_wine, value));
+                }
             }
         }
-        assert!(!uniform_first_lane_for(true, false, Some("invalid")));
-        assert!(!uniform_first_lane_for(false, false, Some("invalid")));
     }
 }
 
