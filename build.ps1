@@ -1,8 +1,6 @@
 #requires -Version 5.1
 [CmdletBinding()]
-param(
-    [switch]$Zen5
-)
+param()
 
 $ErrorActionPreference = 'Stop'
 
@@ -39,17 +37,6 @@ if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
     throw "VsDevCmd.bat non trovato: $vsDevCmd"
 }
 
-if ($Zen5) {
-    $zen5Script = Join-Path $repo 'scripts\build-zen5.ps1'
-    if (-not (Test-Path -LiteralPath $zen5Script -PathType Leaf)) {
-        throw "Zen 5 build script not found: $zen5Script"
-    }
-    $buildCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $zen5Script
-}
-else {
-    $buildCommand = 'cargo build --release -p larp'
-}
-
 # VsDevCmd configures PATH, INCLUDE and LIB for this child process only.
 # No machine/user environment variables are changed permanently.
 $cmdFile = Join-Path $env:TEMP ('larp-build-{0}.cmd' -f [Guid]::NewGuid().ToString('N'))
@@ -59,20 +46,14 @@ $cmdLines = @(
     'if errorlevel 1 exit /b %errorlevel%'
     'where.exe link.exe >nul 2>&1'
     'if errorlevel 1 exit /b 9009'
-    $buildCommand
+    'cargo build --release -p larp'
     'exit /b %errorlevel%'
 )
 
 Push-Location -LiteralPath $repo
 try {
     Set-Content -LiteralPath $cmdFile -Value $cmdLines -Encoding ASCII
-    if ($Zen5) {
-        Write-Host 'Avvio della build standard + AMD Zen 5 tramite MSVC...'
-    }
-    else {
-        Write-Host 'Avvio di cargo build --release -p larp tramite MSVC...'
-    }
-
+    Write-Host 'Avvio di cargo build --release -p larp tramite MSVC...'
     & $env:ComSpec /d /c ('"{0}"' -f $cmdFile)
     $buildExitCode = $LASTEXITCODE
 }
