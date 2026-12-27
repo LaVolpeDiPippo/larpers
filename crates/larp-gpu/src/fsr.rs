@@ -31,6 +31,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
 use crate::ffx::{self, Header};
@@ -103,6 +104,175 @@ const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 /// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` (0x20).
 const AUTO_EXPOSURE: u32 = 1 << 5;
+
+const RESOURCE_NAMES: [&str; 7] = [
+    "color", "depth", "motion-vectors", "exposure",
+    "reactive-mask", "transparency-composition-mask", "output",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResourceAudit {
+    title_named: bool,
+    title_size: [u32; 2],
+    title_format: u32,
+    title_state: u32,
+    host_size: Option<[u64; 2]>,
+    host_format: Option<i32>,
+    host_dimension: Option<i32>,
+    host_samples: Option<[u32; 2]>,
+    host_mips: Option<u16>,
+    host_flags: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InputContract {
+    render: [u32; 2],
+    upscale: [u32; 2],
+    vectors_at_display_resolution: bool,
+    vectors_jittered: bool,
+    depth_inverted: bool,
+    auto_exposure: bool,
+    resources: [ResourceAudit; 7],
+    vectors_scale_bits: [u32; 2],
+    planes_bits: [u32; 2],
+    fov_bits: u32,
+}
+
+static LAST_INPUT_CONTRACT: Mutex<Option<InputContract>> = Mutex::new(None);
+static INPUT_AUDIT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+fn detailed_input_audit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FSR_INPUT_AUDIT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+fn dimensions_cover(actual: [u64; 2], required: [u32; 2]) -> bool {
+    actual[0] >= u64::from(required[0]) && actual[1] >= u64::from(required[1])
+}
+
+fn resource_audit(title: &ffx::Resource, host: Option<&ID3D12Resource>) -> ResourceAudit {
+    let actual = host.map(|resource| {
+        // SAFETY: the dispatch owns this live host resource until the list is recorded.
+        unsafe { resource.GetDesc() }
+    });
+    ResourceAudit {
+        title_named: !title.resource.is_null(),
+        title_size: [title.description.width, title.description.height],
+        title_format: title.description.format,
+        title_state: title.state,
+        host_size: actual.map(|d| [d.Width, u64::from(d.Height)]),
+        host_format: actual.map(|d| d.Format.0),
+        host_dimension: actual.map(|d| d.Dimension.0),
+        host_samples: actual.map(|d| [d.SampleDesc.Count, d.SampleDesc.Quality]),
+        host_mips: actual.map(|d| d.MipLevels),
+        host_flags: actual.map(|d| d.Flags.0),
+    }
+}
+
+/// Compare the game-native FFX descriptors with the actual D3D12 textures
+/// LARP is about to pass to FSR. This is diagnostic only: it never invents
+/// motion vectors, depth, exposure or camera data.
+fn audit_inputs(
+    title: &DispatchUpscale,
+    context_flags: u32,
+    library: ffx::Library,
+    host: &[Option<&ID3D12Resource>],
+    sent_pre_exposure: f32,
+) {
+    let resources = std::array::from_fn(|i| {
+        resource_audit(&title.resources[i], host.get(i).copied().flatten())
+    });
+    let contract = InputContract {
+        render: title.render,
+        upscale: title.upscale,
+        vectors_at_display_resolution: context_flags & DISPLAY_RESOLUTION_MV != 0,
+        vectors_jittered: context_flags & MV_JITTERED != 0,
+        depth_inverted: context_flags & DEPTH_INVERTED != 0,
+        auto_exposure: context_flags & AUTO_EXPOSURE != 0,
+        resources,
+        vectors_scale_bits: title.vectors_scale.map(f32::to_bits),
+        planes_bits: title.planes.map(f32::to_bits),
+        fov_bits: title.fov.to_bits(),
+    };
+    let changed = {
+        let mut last = LAST_INPUT_CONTRACT.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&contract) {
+            false
+        } else {
+            *last = Some(contract.clone());
+            true
+        }
+    };
+    let frame = INPUT_AUDIT_FRAMES.fetch_add(1, Relaxed) + 1;
+    let detailed = detailed_input_audit() && frame % 120 == 1;
+    if changed || detailed {
+        tracing::info!(
+            frame,
+            upscaler = library.name(),
+            provider = version(library).as_deref().unwrap_or("not-yet-named"),
+            render = format_args!("{}x{}", title.render[0], title.render[1]),
+            upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
+            motion_vectors_at_display_resolution = contract.vectors_at_display_resolution,
+            motion_vectors_jittered = contract.vectors_jittered,
+            depth_inverted = contract.depth_inverted,
+            auto_exposure = contract.auto_exposure,
+            motion_vector_scale = ?title.vectors_scale,
+            jitter = ?title.jitter,
+            frame_ms = title.frame_ms,
+            pre_exposure_sent = sent_pre_exposure,
+            reset = title.reset != 0,
+            planes = ?title.planes,
+            fov_radians = title.fov,
+            sharpness = title.sharpness,
+            resources = ?contract.resources,
+            resource_order = RESOURCE_NAMES,
+            "FSR native game-input contract"
+        );
+    }
+
+    let expected_motion = if contract.vectors_at_display_resolution {
+        title.upscale
+    } else {
+        title.render
+    };
+    for (index, required) in [(1usize, title.render), (2usize, expected_motion), (0usize, title.render)] {
+        let Some(resource) = host.get(index).copied().flatten() else { continue };
+        // SAFETY: as above; the resource is alive for the recorded dispatch.
+        let desc = unsafe { resource.GetDesc() };
+        let actual = [desc.Width, u64::from(desc.Height)];
+        if !dimensions_cover(actual, required) {
+            tracing::warn!(
+                resource = RESOURCE_NAMES[index],
+                actual = format_args!("{}x{}", actual[0], actual[1]),
+                required = format_args!("{}x{}", required[0], required[1]),
+                "FSR input texture is smaller than the resolution it must cover"
+            );
+        }
+    }
+
+    if !title.vectors_scale.iter().all(|v| v.is_finite())
+        || !title.jitter.iter().all(|v| v.is_finite())
+        || !title.frame_ms.is_finite()
+        || !sent_pre_exposure.is_finite()
+        || !title.planes.iter().all(|v| v.is_finite())
+        || !title.fov.is_finite()
+    {
+        tracing::warn!(
+            motion_vector_scale = ?title.vectors_scale,
+            jitter = ?title.jitter,
+            frame_ms = title.frame_ms,
+            pre_exposure = sent_pre_exposure,
+            planes = ?title.planes,
+            fov = title.fov,
+            "FSR received a non-finite temporal or projection parameter"
+        );
+    }
+}
+
 
 /// `LARP_FSR_AUTO_EXPOSURE=0`: strips `AUTO_EXPOSURE` when creating the FSR
 /// upscaler context (port of `lobomfz/VIctory-xmem` PR #442: fixes FSR 4 INT8
