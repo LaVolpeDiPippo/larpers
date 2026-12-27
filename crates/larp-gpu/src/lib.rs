@@ -74,6 +74,7 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod driver_threads;
 mod cullfirst;
 mod perf_flags;
 pub mod dxgi;
