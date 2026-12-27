@@ -736,7 +736,7 @@ fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
 
 impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
-    fn takes(&self, _host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, _host_amd: bool, _hash: u64) -> bool {
         match self {
             // Pixel-quad restructuring is an AMD crash workaround and is
             // disabled in this NVIDIA-targeted branch, even when requested.
