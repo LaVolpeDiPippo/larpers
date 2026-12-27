@@ -2,6 +2,8 @@
 
 See [OptiScaler-ILION frame-generation integration](OPTISCALER-ILION.md) for automatic ILION discovery, Streamline input routing, and configuration.
 
+See [FSR native game-input audit](docs/fsr-input-audit.md) for the actual D3D12 resources passed to FSR and the optional `LARP_FSR_INPUT_AUDIT=1` telemetry.
+
 ## Build on Windows
 
 Use 64-bit Windows PowerShell 5.1 from the repository root:
