@@ -20,6 +20,10 @@ fn parse(value: Option<&str>) -> Option<u32> {
     value?.trim().parse().ok().filter(|n| (1..64).contains(n))
 }
 
+fn is_driver_thread(name: &str) -> bool {
+    name.starts_with("D3D Background Thread")
+}
+
 fn processors(allowed: u64, frame: u64, n: u32) -> u64 {
     let free = if frame == 0 { 0 } else { allowed & !frame };
     if free.count_ones() >= n {
@@ -118,7 +122,7 @@ fn bind(mask: usize) -> usize {
                         }
                         let name = String::from_utf16_lossy(std::slice::from_raw_parts(description, len));
                         LocalFree(description.cast());
-                        if name.starts_with(NAME) && SetThreadAffinityMask(thread, mask) != 0 {
+                        if is_driver_thread(&name) && SetThreadAffinityMask(thread, mask) != 0 {
                             bound += 1;
                         }
                     }
@@ -135,7 +139,7 @@ fn bind(mask: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, processors};
+    use super::{is_driver_thread, parse, processors};
 
     #[test]
     fn only_a_valid_processor_count_enables_the_limiter() {
@@ -143,6 +147,16 @@ mod tests {
             assert_eq!(parse(value), None);
         }
         assert_eq!(parse(Some(" 4 ")), Some(4));
+    }
+
+    #[test]
+    fn matches_only_nvidia_d3d_background_threads() {
+        assert!(is_driver_thread("D3D Background Thread"));
+        assert!(is_driver_thread("D3D Background Thread 0"));
+        assert!(is_driver_thread("D3D Background Thread - Worker"));
+        assert!(!is_driver_thread("D3D12 Background Thread 0"));
+        assert!(!is_driver_thread("Game Render Thread"));
+        assert!(!is_driver_thread("Background Thread"));
     }
 
     #[test]
