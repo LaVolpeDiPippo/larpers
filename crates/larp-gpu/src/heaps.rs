@@ -64,13 +64,6 @@ const MOST: u64 = 32 << 20;
 const STEP: u64 = 64 << 10;
 const FIXED_TILE_HEAP: u64 = 4 << 20;
 const SPARE_IDLE_MS: u64 = 5_000;
-/// Keep an emptied RX 9060 fixed-tile heap alive and out of reuse briefly
-/// after its final sparse mapping is retired.
-const RX9060_FIXED_TILE_QUARANTINE_MS: u64 = 5_000;
-/// A small, reusable cache after the quarantine has elapsed (4 * 4 MiB).
-const RX9060_FIXED_TILE_SPARES: usize = 4;
-const RX9060_FIXED_TILE_PRESSURE_SPARES: usize = 1;
-
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -226,15 +219,11 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 
 /// Run infrequently from allocation/return paths. Keep at most two empty
 /// upload heaps (256 MiB with the normal heap size), but return them promptly
-/// under shared-memory or physical-RAM pressure. RX 9060's fixed ray-tracing
-/// heaps also pass through here so their short quarantine works independently
-/// of the upload-heap tuning flags.
+/// under shared-memory or physical-RAM pressure.
 fn second() {
-    let fixed_tile_quarantine = crate::perf_flags::fixed_tile_quarantine();
     if !crate::perf_flags::upload_heap_retain()
         && !crate::perf_flags::heap_grow_one()
         && !crate::perf_flags::trim_list_buffers()
-        && !fixed_tile_quarantine
     {
         return;
     }
@@ -278,9 +267,6 @@ fn second() {
         // scratch allocations once the card approaches its working target.
         crate::host::trim_idle_list_buffers(now, SPARE_IDLE_MS);
     }
-    if fixed_tile_quarantine {
-        trim_rx9060_fixed_tile_spares(now, fixed_tile_pressure);
-    }
 }
 
 /// Release driver heaps away from the render/present path when possible.
@@ -315,13 +301,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let available = || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let now = crate::host::now_ms();
-        let quarantine_fixed = kind == Kind::CardTilesFixed && crate::perf_flags::fixed_tile_quarantine();
         let fullest = pool.heaps.iter().enumerate().filter_map(|(i, heap)| {
             let heap = heap.as_ref()?;
-            if quarantine_fixed && !rx9060_fixed_tile_reusable(heap.empty_since, now) {
-                return None;
-            }
             let (&at, &bytes) = heap.free.iter().find(|&(_, &bytes)| bytes >= len)?;
             Some((heap.free_bytes, i, at, bytes))
         }).min_by_key(|&(free, ..)| free);
@@ -484,24 +465,16 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        let quarantine_fixed = kind == Kind::CardTilesFixed && crate::perf_flags::fixed_tile_quarantine();
-        if kind == Kind::Card || retain || quarantine_fixed {
+        if kind == Kind::Card || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
-        // Never destroy a just-emptied RX 9060 fixed-tile heap in the return
-        // path. The driver may still be retiring sparse-tile translations
-        // after the host fence; the bounded, aged sweep below releases it.
-        if quarantine_fixed {
-            None
+        if retain && pool.heaps.iter().flatten().filter(|heap| heap.empty()).count() <= UPLOAD_LIMIT {
+            return;
+        }
+        if pool.heaps.iter().enumerate().any(|(i, heap)| i != heap_index && heap.as_ref().is_some_and(Heap::empty)) {
+            pool.heaps[heap_index].take()
         } else {
-            if retain && pool.heaps.iter().flatten().filter(|heap| heap.empty()).count() <= UPLOAD_LIMIT {
-                return;
-            }
-            if pool.heaps.iter().enumerate().any(|(i, heap)| i != heap_index && heap.as_ref().is_some_and(Heap::empty)) {
-                pool.heaps[heap_index].take()
-            } else {
-                None
-            }
+            None
         }
     };
     // Drop the resource heap outside the allocator lock.
@@ -518,298 +491,6 @@ fn release(kind: Kind, released: Option<Heap>) {
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
-}
-
-/// Empty RX 9060 fixed-tile heaps cannot be reused until their quarantine has
-/// elapsed. Non-empty heaps (None) and all other adapters retain the old path.
-fn rx9060_fixed_tile_reusable(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_none_or(|since| now.saturating_sub(since) >= RX9060_FIXED_TILE_QUARANTINE_MS)
-}
-
-/// Which old empty heaps to release: keep the newest requested number of idle spares.
-fn rx9060_fixed_tile_retire_indices(mut idle: Vec<(u64, usize)>, keep: usize) -> Vec<usize> {
-    idle.sort_unstable_by_key(|&(since, index)| (since, index));
-    let retire = idle.len().saturating_sub(keep);
-    idle.into_iter().take(retire).map(|(_, index)| index).collect()
-}
-
-/// Release only aged, completely empty fixed-tile heaps. The five-second
-/// quarantine never shrinks: pressure reduces only the reusable spare count.
-fn trim_rx9060_fixed_tile_spares(now: u64, pressure: bool) {
-    let idle_ms = RX9060_FIXED_TILE_QUARANTINE_MS;
-    let keep = if pressure {
-        RX9060_FIXED_TILE_PRESSURE_SPARES
-    } else {
-        RX9060_FIXED_TILE_SPARES
-    };
-    let released = {
-        let mut pools = pools();
-        let pool = &mut pools[Kind::CardTilesFixed as usize];
-        let idle: Vec<(u64, usize)> = pool.heaps.iter().enumerate().filter_map(|(index, slot)| {
-            let heap = slot.as_ref()?;
-            if !heap.empty() {
-                return None;
-            }
-            let since = heap.empty_since?;
-            (now.saturating_sub(since) >= idle_ms).then_some((since, index))
-        }).collect();
-        rx9060_fixed_tile_retire_indices(idle, keep)
-            .into_iter()
-            .filter_map(|index| pool.heaps.get_mut(index).and_then(Option::take))
-            .collect::<Vec<_>>()
-    };
-    for heap in released {
-        release(Kind::CardTilesFixed, Some(heap));
-    }
-}
-
-/// Return a cold, empty card heap to VRAM when the allocator reports a
-/// tight local budget. A racing take clears the idle marker under this lock.
-pub(crate) fn trim_idle_card_spare() {
-    let Some(figures) = crate::cardmem::figures() else { return };
-    if figures.used < figures.target() {
-        return;
-    }
-    let now = crate::host::now_ms();
-    let released = {
-        let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|heap| spare_idle(heap.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
-}
-
-/// The piece a placed buffer lies in, given back when the host destroys the
-/// buffer: private data of the buffer, a minimal COM object (its first
-/// field the table of `IUnknown`'s three methods). Its bytes are counted in
-/// `pool` (`crate::hostmem`) while it is taken.
-#[repr(C)]
-struct Piece {
-    methods: &'static Methods,
-    refs: AtomicU32,
-    pool: crate::hostmem::Pool,
-    kind: Kind,
-    heap: usize,
-    at: u64,
-    len: u64,
-}
-
-#[repr(C)]
-struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-static METHODS: Methods = Methods { query: Piece::query, add_ref: Piece::add_ref, release: Piece::release };
-
-/// The key of a [`Piece`] in a buffer's private data.
-const KEY: GUID = GUID::from_u128(0x8f3a_2c51_6d0b_4e7a_9c14_5b2e_71d8_a6f3);
-
-impl Piece {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-        if out.is_null() {
-            return windows::Win32::Foundation::E_POINTER;
-        }
-        // SAFETY: the caller's pointers; `this` is a live `Piece`.
-        unsafe {
-            if !iid.is_null() && *iid == IUnknown::IID {
-                Piece::add_ref(this);
-                *out = this;
-                return windows::Win32::Foundation::S_OK;
-            }
-            *out = std::ptr::null_mut();
-        }
-        windows::Win32::Foundation::E_NOINTERFACE
-    }
-
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Piece`.
-        unsafe { &*this.cast::<Piece>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Piece`.
-        let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
-            let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
-            crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind, piece.heap, piece.at, piece.len);
-        }
-        left
-    }
-}
-
-/// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
-/// starting in `state` with `flags`; `None` where it is too large for one
-/// or no heap can be made (the caller makes a committed one, as before).
-/// Its bytes are not zeroed.
-#[track_caller]
-pub(crate) fn buffer(
-    device: &ID3D12Device,
-    kind: Kind,
-    pool: crate::hostmem::Pool,
-    size: u64,
-    state: D3D12_RESOURCE_STATES,
-    flags: D3D12_RESOURCE_FLAGS,
-) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
-        return None;
-    }
-    let (heap, number, at) = take(device, kind, len)?;
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
-    let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind, number, at, len);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = ?placed.err(),
-                size,
-                kind = kind as usize,
-                "a buffer could not be placed in a heap of ours: committed instead (said once)"
-            );
-        });
-        return None;
-    };
-    let piece = Box::into_raw(Box::new(Piece {
-        methods: &METHODS,
-        refs: AtomicU32::new(1),
-        pool,
-        kind,
-        heap: number,
-        at,
-        len,
-    }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
-    crate::hostmem::piece(pool, kind.place(), len);
-    COUNT[0].fetch_add(1, Ordering::Relaxed);
-    Some(buffer)
-}
-
-/// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved
-/// resource are mapped to (`crate::sparse`). Counted in its pool (`crate::hostmem`) while it is
-/// held, and given back when it is dropped: its holder drops it only once no tile is mapped to
-/// it and no submission that may use it is running, so a piece is never another buffer's while
-/// the card may reach it through a mapping.
-/// A piece that was one buffer's is another's only in a later submission: D3D12 needs no
-/// aliasing barrier there ("the synchronization definition of ExecuteCommandLists is equivalent
-/// to an aliasing barrier", `CreatePlacedResource`), and a buffer needs no initialization.
-pub(crate) struct Tiles {
-    heap: ID3D12Heap,
-    number: usize,
-    at: u64,
-    len: u64,
-    kind: Kind,
-    pool: crate::hostmem::Pool,
-}
-
-// SAFETY: D3D12 heaps are free-threaded.
-unsafe impl Send for Tiles {}
-// SAFETY: as above.
-unsafe impl Sync for Tiles {}
-
-impl Tiles {
-    /// The heap it lies in.
-    pub(crate) fn heap(&self) -> &ID3D12Heap {
-        &self.heap
-    }
-
-    /// Its offset in the heap, in bytes (on 64 KiB, a tile's size).
-    pub(crate) fn at(&self) -> u64 {
-        self.at
-    }
-}
-
-impl Drop for Tiles {
-    fn drop(&mut self) {
-        crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind, self.number, self.at, self.len);
-    }
-}
-
-/// Small ray-tracing structures and position-pool tiles never move. Keep
-/// their frees out of the 128 MiB frame-buffer heaps.
-fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
-    match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => Kind::CardTilesFixed,
-        kind => kind,
-    }
-}
-
-/// A piece of `len` bytes (whole 64 KiB tiles, at most the largest piece a buffer is cut from)
-/// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
-/// has room and none can be made.
-pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
-        return None;
-    }
-    let kind = fixed_kind(kind, pool, len);
-    let (heap, number, at) = take(device, kind, len)?;
-    crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
-}
-
-/// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
-pub(crate) fn counts() -> [u64; 5] {
-    let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
-    [
-        COUNT[0].load(Ordering::Relaxed),
-        COUNT[1].load(Ordering::Relaxed),
-        COUNT[2].load(Ordering::Relaxed),
-        heaps,
-        COUNT[3].load(Ordering::Relaxed),
-    ]
-}
-
-#[cfg(test)]
-mod rx9060_fixed_tile_tests {
-    use super::{rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices};
-
-    #[test]
-    fn fixed_tile_heap_is_not_reused_until_its_quarantine_elapses() {
-        assert!(rx9060_fixed_tile_reusable(None, 0));
-        assert!(!rx9060_fixed_tile_reusable(Some(100), 5_099));
-        assert!(rx9060_fixed_tile_reusable(Some(100), 5_100));
-        assert!(!rx9060_fixed_tile_reusable(Some(5_000), 9_999));
-        assert!(rx9060_fixed_tile_reusable(Some(5_000), 10_000));
-    }
-
-    #[test]
-    fn fixed_tile_trim_releases_oldest_spares_and_keeps_a_bounded_recent_reserve() {
-        let idle = vec![(40, 4), (10, 1), (30, 3), (20, 2), (50, 5)];
-        assert_eq!(rx9060_fixed_tile_retire_indices(idle.clone(), 2), [1, 2, 3]);
-        assert_eq!(rx9060_fixed_tile_retire_indices(idle.clone(), 4), [1]);
-        assert!(rx9060_fixed_tile_retire_indices(idle, 8).is_empty());
-    }
 }
 
 #[cfg(test)]
