@@ -71,7 +71,7 @@ if (-not $isAdministrator) {
 # Do not add a workload or --includeRecommended: those would install unrelated tools.
 $buildToolsPath = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools'
 $bootstrapper = Join-Path $env:TEMP ('Larp-VS-BuildTools-{0}.exe' -f [Guid]::NewGuid().ToString('N'))
-$bootstrapperUrl = 'https://aka.ms/vs/18/release/vs_BuildTools.exe'
+$bootstrapperUrl = 'https://aka.ms/vs/stable/vs_buildtools.exe'
 
 try {
     Write-Host 'Download dei Microsoft Visual Studio Build Tools 2026...'
