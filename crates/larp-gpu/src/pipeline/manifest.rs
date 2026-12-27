@@ -22,7 +22,7 @@ const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
-const RUNTIME_ONLY: [&str; 56] = [
+const RUNTIME_ONLY: [&str; 70] = [
     "LARP_PRELOAD",
     "LARP_COPY_SLAB",
     "LARP_TEXEVENT_THREADS",
@@ -80,6 +80,25 @@ const RUNTIME_ONLY: [&str; 56] = [
     "LARP_LEAVE_OUT",
     "LARP_WARM_BAD",
     "LARP_PIPELINE_LIBRARY",
+    "LARP_NO_LIVE_QUADS",
+    "LARP_RDNA4",
+    "LARP_RDNA4_F16",
+    "LARP_RDNA4_FLOAT",
+    "LARP_BVH_FENCES",
+    "LARP_HEAP_FIRST_LANE",
+    "LARP_COHERENT_VIEWS",
+    "LARP_JOIN_EDGES",
+    "LARP_LOOP_EXIT",
+    "LARP_LOOP_TAILS",
+    "LARP_UNIFORM_FIRST_LANE",
+    "LARP_ROOT_CONSTANTS_FIRST",
+    "LARP_AMD_LEAVE_OUT",
+    "LARP_AMD_GLASS_PREPASS",
+    "LARP_AMD_FIXED_TILE_QUARANTINE",
+    "LARP_FSR_FG_PROXY",
+    "LARP_FSR_FG_ASYNC",
+    "LARP_ANTILAG2",
+    "LARP_FSR_SWAPCHAIN_VERSION",
 ];
 
 fn identity_environment_variable(key: &str) -> bool {
@@ -505,8 +524,31 @@ mod tests {
     }
 
     #[test]
-    fn shader_and_vkd3d_environment_switches_remain_in_the_manifest_identity() {
-        assert!(identity_environment_variable("LARP_NO_LIVE_QUADS"));
+    fn disabled_amd_switches_do_not_invalidate_the_pipeline_manifest() {
+        for key in [
+            "LARP_NO_LIVE_QUADS",
+            "LARP_RDNA4",
+            "LARP_RDNA4_F16",
+            "LARP_RDNA4_FLOAT",
+            "LARP_BVH_FENCES",
+            "LARP_HEAP_FIRST_LANE",
+            "LARP_COHERENT_VIEWS",
+            "LARP_JOIN_EDGES",
+            "LARP_LOOP_EXIT",
+            "LARP_LOOP_TAILS",
+            "LARP_UNIFORM_FIRST_LANE",
+            "LARP_ROOT_CONSTANTS_FIRST",
+            "LARP_AMD_LEAVE_OUT",
+            "LARP_AMD_GLASS_PREPASS",
+            "LARP_AMD_FIXED_TILE_QUARANTINE",
+            "LARP_FSR_FG_PROXY",
+            "LARP_FSR_FG_ASYNC",
+            "LARP_ANTILAG2",
+            "LARP_FSR_SWAPCHAIN_VERSION",
+        ] {
+            assert!(!identity_environment_variable(key), "{key} is disabled in this branch");
+        }
+        assert!(identity_environment_variable("LARP_SHADER_OPT"));
         assert!(identity_environment_variable("VKD3D_CONFIG"));
         assert!(!identity_environment_variable("PATH"));
     }
