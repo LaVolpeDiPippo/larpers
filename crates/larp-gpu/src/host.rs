@@ -807,6 +807,24 @@ fn host_commit_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
     floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
 }
 
+/// Hysteresis for cache retention: enter at the configured floor, and leave
+/// only after both physical RAM and process commit recover another GiB.
+/// A failed OS sample keeps the previous state rather than releasing caches.
+fn host_memory_pressure_for(
+    headroom: Option<(u64, u64)>,
+    physical_floor_mb: u64,
+    commit_floor_mb: u64,
+    was_pressure: bool,
+) -> bool {
+    let Some((physical, commit)) = headroom else { return was_pressure };
+    let exit_margin_mb = if was_pressure { 1024 } else { 0 };
+    let physical_low = physical_floor_mb != 0
+        && (physical >> 20) < physical_floor_mb.saturating_add(exit_margin_mb);
+    let commit_low = commit_floor_mb != 0
+        && (commit >> 20) < commit_floor_mb.saturating_add(exit_margin_mb);
+    physical_low || commit_low
+}
+
 /// Whether the process is close enough to its DXGI non-local budget that
 /// reusable host-side caches should be shed. Enter at 12.5% headroom and
 /// leave only after 20% headroom; small budgets use bounded absolute
@@ -826,7 +844,7 @@ fn shared_budget_pressure_for(budget: u64, used: u64, was_pressure: bool) -> boo
     headroom < reserve
 }
 
-/// Whether physical RAM is below its adaptive retention floor.
+/// Whether physical RAM or process commit headroom is below its retention floor.
 static HOST_RAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// Whether the GPU's non-local/shared-memory budget is tight.
 static SHARED_MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
@@ -845,8 +863,8 @@ pub(crate) fn host_memory_pressure() -> bool {
     HOST_MEMORY_PRESSURE.load(Ordering::Relaxed)
 }
 
-/// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
-/// run's physical-RAM floor. Consulted only where a copy is optional.
+/// Whether a new host copy may be made now: physical-RAM and process-commit
+/// headroom are both above their configured floors. Consulted only where a copy is optional.
 pub(crate) fn host_ram_ok() -> bool {
     let headroom = memory_headroom();
     let (physical, commit) = headroom.map_or((None, None), |(physical, commit)| {
@@ -880,6 +898,35 @@ mod host_commit_floor_tests {
         assert!(!host_commit_ok_for(Some(2_900 << 20), 3072));
         assert!(host_commit_ok_for(Some(3072 << 20), 3072));
         assert!(!host_commit_ok_for(Some(3071 << 20), 3072));
+    }
+}
+
+#[cfg(test)]
+mod host_memory_pressure_tests {
+    use super::host_memory_pressure_for;
+
+    #[test]
+    fn pressure_enters_at_the_floor_and_exits_one_gib_above_it() {
+        let floors = (2048, 3072);
+        assert!(host_memory_pressure_for(Some(((2047u64) << 20, 8 << 30)), floors.0, floors.1, false));
+        assert!(host_memory_pressure_for(Some((8 << 30, (3071u64) << 20)), floors.0, floors.1, false));
+        assert!(!host_memory_pressure_for(Some(((2048u64) << 20, (3072u64) << 20)), floors.0, floors.1, false));
+
+        assert!(host_memory_pressure_for(Some(((3071u64) << 20, (4095u64) << 20)), floors.0, floors.1, true));
+        assert!(!host_memory_pressure_for(Some(((3072u64) << 20, (4096u64) << 20)), floors.0, floors.1, true));
+    }
+
+    #[test]
+    fn unknown_headroom_keeps_the_previous_state() {
+        assert!(host_memory_pressure_for(None, 2048, 3072, true));
+        assert!(!host_memory_pressure_for(None, 2048, 3072, false));
+    }
+
+    #[test]
+    fn zero_floors_disable_each_pressure_gate() {
+        assert!(!host_memory_pressure_for(Some((0, 0)), 0, 0, false));
+        assert!(!host_memory_pressure_for(Some((0, 0)), 0, 3072, false));
+        assert!(!host_memory_pressure_for(Some((8 << 30, 0)), 2048, 0, false));
     }
 }
 
@@ -967,12 +1014,18 @@ fn sweep() {
     let commit_available = headroom.map(|(_, commit)| commit);
     let ram_ok = host_ram_ok_for(available, host_ram_floor_mb());
     let commit_ok = host_commit_ok_for(commit_available, host_commit_floor_mb());
+    let ram_was_pressure = HOST_RAM_PRESSURE.load(Ordering::Relaxed);
+    let ram_pressure = host_memory_pressure_for(
+        headroom,
+        host_ram_floor_mb(),
+        host_commit_floor_mb(),
+        ram_was_pressure,
+    );
     let shared = host().and_then(|h| h.video_memory()).map(|[_, _, budget, used]| (budget, used));
     let shared_was_pressure = SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed);
     let shared_pressure = shared
         .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, shared_was_pressure));
     SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
-    let ram_pressure = !ram_ok || !commit_ok;
     HOST_RAM_PRESSURE.store(ram_pressure, Ordering::Relaxed);
     let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
     let pressure = ram_pressure || shared_pressure;
