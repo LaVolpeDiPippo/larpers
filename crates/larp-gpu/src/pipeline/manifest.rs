@@ -81,8 +81,6 @@ const RUNTIME_ONLY: [&str; 56] = [
     "LARP_COMPILER_GUARD",
     "LARP_KEEP_DRAWN",
     "LARP_LEAVE_OUT",
-    "LARP_AMD_LEAVE_OUT",
-    "LARP_AMD_GLASS_PREPASS",
     "LARP_WARM_BAD",
     "LARP_PIPELINE_LIBRARY",
 ];
@@ -502,8 +500,6 @@ mod tests {
             "LARP_COMPILER_GUARD",
             "LARP_KEEP_DRAWN",
             "LARP_LEAVE_OUT",
-            "LARP_AMD_LEAVE_OUT",
-            "LARP_AMD_GLASS_PREPASS",
             "LARP_WARM_BAD",
             "LARP_PIPELINE_LIBRARY",
             "LARP_LOG_FILE",
