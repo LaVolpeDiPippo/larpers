@@ -4,11 +4,10 @@
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
 //! of the title's.
 //!
-//! By default it is driven by hand (`frame-interpolation-api.md`, "Dispatch
-//! frame generation"): AMD's replacement swap chain is not made, since
-//! [`crate::dlssfg`] shows and paces the pictures itself. The opt-in
-//! `LARP_FSR_FG_PROXY=1` path instead lets AMD wrap and present the swap
-//! chain while its callbacks record generation. In the direct path the
+//! In this NVIDIA-targeted branch, AMD's replacement swap chain is never
+//! created: [`crate::dlssfg`] shows and paces the pictures itself. The
+//! direct path keeps FidelityFX frame generation available as an optional
+//! fallback where a compatible runtime/provider is installed. In that path the
 //! configuration and preparation name
 //! `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY` (generation has
 //! no flags), keeping the context off the swap chain, as AMD's sample does
@@ -260,10 +259,8 @@ struct WaitForPresents {
     header: Header,
 }
 
-/// AMD's presentation path is opt-in while it is being validated. The
-/// launcher leaves it unchecked by default; direct CLI runs require
-/// LARP_FSR_FG_PROXY=1 explicitly.
-/// The AMD-owned FSR swap-chain wrapper is not used in the NVIDIA branch.
+/// AMD's proprietary replacement swap chain is disabled in this branch.
+
 pub(crate) fn proxy_asked() -> bool {
     false
 }
