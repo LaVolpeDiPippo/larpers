@@ -201,7 +201,7 @@ fn on_wine() -> bool {
 /// The AMD-package native-Windows translator defaults from LarpCity v1.4.
 /// Keep these optimizations AMD-specific in this build: other vendors and Wine
 /// retain their native translation unless a user explicitly overrides a switch.
-pub const WINDOWS_AMD_DEFAULTS: bool = true;
+pub const WINDOWS_AMD_DEFAULTS: bool = false;
 
 fn windows_amd_switch_for(
     value: Option<&str>,
@@ -743,7 +743,8 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd && DEFAULT_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
+            // The AMD-only crash workaround is not enabled by this branch.
+            NoLiveQuads::ByHost => false,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -754,9 +755,7 @@ impl NoLiveQuads {
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| {
-                DEFAULT_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
-            }),
+            NoLiveQuads::ByHost => None,
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -1575,12 +1574,12 @@ mod no_live_quads_tests {
     const OTHER: u64 = 0x0123_4567_89ab_cdef;
 
     #[test]
-    fn unset_takes_only_crash_proven_programs_on_an_amd_host() {
+    fn unset_disables_the_amd_only_workaround_on_every_host() {
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
             for hash in [A, B, C] {
-                assert!(asked.takes(true, hash));
+                assert!(!asked.takes(true, hash));
                 assert!(!asked.takes(false, hash));
             }
             assert!(!asked.takes(true, OTHER));
@@ -1655,8 +1654,8 @@ mod windows_amd_switch_tests {
 
     #[test]
     fn native_windows_defaults_are_scoped_to_amd_build_and_adapter() {
-        assert!(WINDOWS_AMD_DEFAULTS);
-        assert!(windows_amd_switch_for(None, true, false));
+        assert!(!WINDOWS_AMD_DEFAULTS);
+        assert!(!windows_amd_switch_for(None, true, false));
         assert!(!windows_amd_switch_for(None, false, false));
         assert!(!windows_amd_switch_for(None, true, true));
     }
