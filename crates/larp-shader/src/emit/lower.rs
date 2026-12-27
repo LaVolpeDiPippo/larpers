@@ -2163,7 +2163,7 @@ fn coherent_views_enabled() -> bool {
         Ok("1") => Some(true),
         _ => None,
     });
-    asked.unwrap_or_else(host_is_amd)
+    asked.unwrap_or(false)
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
@@ -2174,7 +2174,7 @@ pub fn bvh_fences_enabled() -> bool {
     match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        _ => false,
     }
 }
 
@@ -15476,8 +15476,8 @@ mod uniform_first_lane_switch_tests {
     use super::uniform_first_lane_for;
 
     #[test]
-    fn defaults_to_native_windows_amd_only() {
-        assert!(uniform_first_lane_for(true, false, None));
+    fn amd_shader_workaround_defaults_are_disabled_in_this_branch() {
+        assert!(!uniform_first_lane_for(true, false, None));
         assert!(!uniform_first_lane_for(false, false, None));
         assert!(!uniform_first_lane_for(true, true, None));
     }
@@ -15490,7 +15490,7 @@ mod uniform_first_lane_switch_tests {
                 assert!(!uniform_first_lane_for(is_amd, on_wine, Some(" 0 ")));
             }
         }
-        assert!(uniform_first_lane_for(true, false, Some("invalid")));
+        assert!(!uniform_first_lane_for(true, false, Some("invalid")));
         assert!(!uniform_first_lane_for(false, false, Some("invalid")));
     }
 }
