@@ -290,9 +290,34 @@ impl CpuProfile {
     pub fn tuning(&self) -> Tuning {
         let t = &self.topology;
         let logical = t.logical.max(1);
-        if self.arch == Microarch::Unknown {
+
+        // NVIDIA branch: apply CPU-specific scheduling only to Intel hosts.
+        // AMD Zen tuning from the RDNA4 profile is deliberately not carried
+        // into this branch; other vendors retain the conservative generic pool.
+        if self.vendor != Vendor::Intel || self.arch == Microarch::Unknown {
             return Tuning::generic(logical);
         }
+
+        // Target profile: Core i5-13400F (6 P-cores + 4 E-cores, 16 threads).
+        // Keep two background compilers in play and one extra worker for
+        // pipelines the render thread is waiting on. The pipeline manager
+        // applies the installed/free-RAM cap separately (5 workers maximum
+        // on a 16 GiB system, fewer when Windows reports low free memory).
+        if self.brand.to_ascii_lowercase().contains("i5-13400f")
+            && self.arch == Microarch::AlderLake
+            && t.p_cores == 6
+            && t.e_cores == 4
+            && logical >= 16
+        {
+            return Tuning {
+                compile_steady: 8,
+                compile_burst: 8,
+                in_world: 2,
+                in_world_requested: 3,
+                offline: 8,
+            };
+        }
+
         let compute = self.compute();
         let total = compute.total();
 
@@ -689,8 +714,19 @@ mod tests {
     fn cpu(arch: Microarch, p: usize, e: usize, smt: bool) -> CpuProfile {
         let smt_cores = if smt { p } else { 0 };
         CpuProfile {
-            vendor: Vendor::Other,
-            brand: String::new(),
+            vendor: if matches!(
+                arch,
+                Microarch::Zen1 | Microarch::Zen2 | Microarch::Zen3 | Microarch::Zen4 | Microarch::Zen5
+            ) {
+                Vendor::Amd
+            } else {
+                Vendor::Intel
+            },
+            brand: if arch == Microarch::AlderLake && p == 6 && e == 4 {
+                "13th Gen Intel Core i5-13400F".to_owned()
+            } else {
+                String::new()
+            },
             family: 0,
             model: 0,
             arch,
@@ -749,9 +785,22 @@ mod tests {
     }
 
     #[test]
-    fn sizes_by_compute_not_threads() {
-        // Ryzen 5 5600X: 6C/12T Zen 3, MiniXS #501's 2 in play.
-        let t = cpu(Microarch::Zen3, 6, 0, true).tuning();
+    fn amd_hosts_use_generic_worker_counts_in_the_nvidia_branch() {
+        // The RX 9060 XT / Zen 5 tuning belongs to the AMD branch, not this one.
+        for (arch, p, e, smt) in [
+            (Microarch::Zen3, 6, 0, true),
+            (Microarch::Zen4, 8, 0, true),
+            (Microarch::Zen5, 16, 0, true),
+        ] {
+            let profile = cpu(arch, p, e, smt);
+            assert_eq!(profile.vendor, Vendor::Amd);
+            assert_eq!(profile.tuning(), Tuning::generic(profile.topology.logical));
+        }
+    }
+
+    #[test]
+    fn targets_the_i5_13400f_hybrid_layout() {
+        let t = cpu(Microarch::AlderLake, 6, 4, true).tuning();
         assert_eq!(
             (
                 t.compile_steady,
@@ -760,26 +809,16 @@ mod tests {
                 t.in_world_requested,
                 t.offline
             ),
-            (9, 12, 2, 3, 12)
+            (8, 8, 2, 3, 8)
         );
-        // Ryzen 7 7800X3D: 8C/16T Zen 4.
-        let t = cpu(Microarch::Zen4, 8, 0, true).tuning();
-        assert_eq!((t.compile_steady, t.in_world, t.offline), (12, 2, 16));
-        // Ryzen 9 9950X: 16C/32T Zen 5, 24 workers at most.
-        let t = cpu(Microarch::Zen5, 16, 0, true).tuning();
-        assert_eq!(
-            (t.compile_steady, t.compile_burst, t.in_world, t.offline),
-            (24, 24, 4, 24)
-        );
-        // Core i7-13700K: 8P+8E, 24 threads; leaves 4 P threads in play.
+    }
+
+    #[test]
+    fn keeps_intel_scheduling_for_other_core_layouts() {
+        // Core i7-13700K: 8P+8E, 24 threads.
         let t = cpu(Microarch::AlderLake, 8, 8, true).tuning();
         assert_eq!(
-            (
-                t.compile_steady,
-                t.compile_burst,
-                t.in_world,
-                t.in_world_requested
-            ),
+            (t.compile_steady, t.compile_burst, t.in_world, t.in_world_requested),
             (20, 24, 4, 4)
         );
         // Core i5-12400: 6P, no E cores.
@@ -788,13 +827,7 @@ mod tests {
         // Core i5-7600K: 4C/4T Skylake, a low-end part keeps half.
         let t = cpu(Microarch::Skylake, 4, 0, false).tuning();
         assert_eq!(
-            (
-                t.compile_steady,
-                t.compile_burst,
-                t.in_world,
-                t.in_world_requested,
-                t.offline
-            ),
+            (t.compile_steady, t.compile_burst, t.in_world, t.in_world_requested, t.offline),
             (2, 4, 1, 2, 3)
         );
     }
