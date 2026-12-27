@@ -192,14 +192,10 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// queue goes behind them ([`Host::behind_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// Radeon drivers need an explicit ordering point when new tile mappings
-// can race a copy to another chunk of the same reserved resource.
-fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
-    match setting.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => amd,
-    }
+// The AMD-specific tile/copy ordering default is not used in the NVIDIA branch.
+// An explicit override remains available for diagnostics on unusual drivers.
+fn new_tiles_after_copies(_amd: bool, setting: Option<&str>) -> bool {
+    matches!(setting.map(str::trim), Some("1"))
 }
 
 #[cfg(test)]
@@ -207,9 +203,9 @@ mod tile_copy_tests {
     use super::new_tiles_after_copies;
 
     #[test]
-    fn new_mappings_default_to_copy_ordering_only_on_amd() {
+    fn new_mappings_do_not_enable_the_amd_specific_default() {
         for setting in [None, Some(""), Some("unknown")] {
-            assert!(new_tiles_after_copies(true, setting));
+            assert!(!new_tiles_after_copies(true, setting));
             assert!(!new_tiles_after_copies(false, setting));
         }
     }
