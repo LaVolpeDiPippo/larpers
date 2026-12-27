@@ -2199,7 +2199,7 @@ pub(super) fn uniform_first_lane_for(
     match override_val.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => is_amd && !on_wine,
+        _ => false,
     }
 }
 
@@ -2224,7 +2224,7 @@ pub(super) fn heap_first_lane_for(
     match override_val.map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => is_amd && !on_wine,
+        _ => false,
     }
 }
 
