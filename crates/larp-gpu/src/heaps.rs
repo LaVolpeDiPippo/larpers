@@ -300,7 +300,7 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     };
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().name("larp-upload-release".into())
+        std::thread::Builder::new().name("larp-heap-release".into())
             .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
     });
     match worker {
@@ -327,9 +327,8 @@ pub(crate) fn trim_idle_pc_spares(now: u64) {
         let mut released = Vec::new();
         for kind in [Kind::ReadBack, Kind::Shared] {
             let pool = &mut pools[kind as usize];
-            if !pool.growth.allowed(now) {
-                continue;
-            }
+            // Growth backoff concerns new heaps, not whether an already-empty
+            // heap can safely be returned to Windows.
             let index = pool.heaps.iter().position(|slot| {
                 slot.as_ref().is_some_and(|heap| {
                     heap.empty() && pc_spare_idle(heap.empty_since, now)
