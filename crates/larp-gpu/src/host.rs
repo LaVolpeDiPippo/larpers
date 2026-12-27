@@ -688,15 +688,20 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Physical-RAM and commit headroom on the host, in bytes.
+fn memory_headroom() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullAvailPageFile))
+}
+
+/// Available physical RAM on the host, in bytes.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    memory_headroom().map(|(physical, _)| physical)
 }
 
 /// Total physical RAM on the host in bytes. Used once to scale the default
@@ -774,9 +779,31 @@ fn host_ram_floor_from(value: Option<&str>, total_mb: Option<u64>) -> u64 {
         .min(1 << 26)
 }
 
+/// The least free commit headroom, in MiB, before trimming reusable host
+/// buffers (`LARP_HOST_COMMIT_FLOOR_MB`; 0 disables the gate).
+/// Three GiB matches the runtime's low-memory reserve policy.
+fn host_commit_floor_mb() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        host_commit_floor_from(std::env::var("LARP_HOST_COMMIT_FLOOR_MB").ok().as_deref())
+    })
+}
+
+fn host_commit_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(3 * 1024)
+        .min(1 << 26)
+}
+
 /// Whether new host copies may be made with `avail` bytes of free
 /// physical RAM: always when the floor is off or RAM could not be asked.
 fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
+}
+
+/// Whether the system can still commit at least `floor_mb` more bytes.
+fn host_commit_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
     floor_mb == 0 || avail.map_or(true, |a| (a >> 20) >= floor_mb)
 }
 
@@ -821,7 +848,39 @@ pub(crate) fn host_memory_pressure() -> bool {
 /// Whether a new host copy may be made now: [`host_ram_ok_for`] at the
 /// run's physical-RAM floor. Consulted only where a copy is optional.
 pub(crate) fn host_ram_ok() -> bool {
-    host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
+    let headroom = memory_headroom();
+    let (physical, commit) = headroom.map_or((None, None), |(physical, commit)| {
+        (Some(physical), Some(commit))
+    });
+    host_ram_ok_for(physical, host_ram_floor_mb())
+        && host_commit_ok_for(commit, host_commit_floor_mb())
+}
+
+#[cfg(test)]
+mod host_commit_floor_tests {
+    use super::{host_commit_floor_from, host_commit_ok_for};
+
+    #[test]
+    fn the_commit_floor_defaults_to_three_gib_and_honours_overrides() {
+        assert_eq!(host_commit_floor_from(None), 3 * 1024);
+        assert_eq!(host_commit_floor_from(Some(" 4096 ")), 4096);
+        assert_eq!(host_commit_floor_from(Some("0")), 0);
+        assert_eq!(host_commit_floor_from(Some("invalid")), 3 * 1024);
+    }
+
+    #[test]
+    fn unavailable_commit_and_a_zero_floor_do_not_block_allocations() {
+        assert!(host_commit_ok_for(None, 3072));
+        assert!(host_commit_ok_for(Some(0), 0));
+        assert!(host_commit_ok_for(None, 0));
+    }
+
+    #[test]
+    fn low_commit_headroom_is_treated_as_memory_pressure() {
+        assert!(!host_commit_ok_for(Some(2_900 << 20), 3072));
+        assert!(host_commit_ok_for(Some(3072 << 20), 3072));
+        assert!(!host_commit_ok_for(Some(3071 << 20), 3072));
+    }
 }
 
 #[cfg(test)]
@@ -903,14 +962,17 @@ fn sweep() {
     {
         return;
     }
-    let available = available_physical_ram();
+    let headroom = memory_headroom();
+    let available = headroom.map(|(physical, _)| physical);
+    let commit_available = headroom.map(|(_, commit)| commit);
     let ram_ok = host_ram_ok_for(available, host_ram_floor_mb());
+    let commit_ok = host_commit_ok_for(commit_available, host_commit_floor_mb());
     let shared = host().and_then(|h| h.video_memory()).map(|[_, _, budget, used]| (budget, used));
     let shared_was_pressure = SHARED_MEMORY_PRESSURE.load(Ordering::Relaxed);
     let shared_pressure = shared
         .is_some_and(|(budget, used)| shared_budget_pressure_for(budget, used, shared_was_pressure));
     SHARED_MEMORY_PRESSURE.store(shared_pressure, Ordering::Relaxed);
-    let ram_pressure = !ram_ok;
+    let ram_pressure = !ram_ok || !commit_ok;
     HOST_RAM_PRESSURE.store(ram_pressure, Ordering::Relaxed);
     let was_pressure = HOST_MEMORY_PRESSURE.swap(ram_pressure || shared_pressure, Ordering::Relaxed);
     let pressure = ram_pressure || shared_pressure;
@@ -919,7 +981,10 @@ fn sweep() {
         tracing::warn!(
             available_mb = available.map(|bytes| bytes >> 20),
             floor_mb = host_ram_floor_mb(),
-            ram_pressure,
+            commit_available_mb = commit_available.map(|bytes| bytes >> 20),
+            commit_floor_mb = host_commit_floor_mb(),
+            ram_pressure = !ram_ok,
+            commit_pressure = !commit_ok,
             shared_pressure,
             shared_budget_mb = shared.map(|(budget, _)| budget >> 20),
             shared_used_mb = shared.map(|(_, used)| used >> 20),
