@@ -93,7 +93,6 @@ fn bind(mask: usize) -> usize {
         THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
     };
 
-    const NAME: &str = "D3D Background Thread";
     let mut bound = 0;
     // SAFETY: the snapshot and opened thread handles are closed here. The
     // thread-description buffer is owned by the system and freed with LocalFree.
