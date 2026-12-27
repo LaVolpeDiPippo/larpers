@@ -926,8 +926,13 @@ mod rx9060_fixed_tile_tests {
         assert_eq!(Kind::Shared.heap_size(), SMALL_PC_HEAP);
         assert_eq!(upload_heap_size_for(8 << 30), SMALL_UPLOAD_HEAP);
         assert_eq!(upload_heap_size_for(16 << 30), HEAP);
+        assert_eq!(upload_heap_size_for(SMALL_UPLOAD_LIMIT - 1), SMALL_UPLOAD_HEAP);
+        assert_eq!(upload_heap_size_for(SMALL_UPLOAD_LIMIT), HEAP);
         assert_eq!(card_heap_size_for(12 << 30, None), SMALL_PC_HEAP);
         assert_eq!(card_heap_size_for(16 << 30, None), HEAP);
+        assert_eq!(card_heap_size_for(SMALL_CARD_LIMIT - 1, None), SMALL_PC_HEAP);
+        assert_eq!(card_heap_size_for(SMALL_CARD_LIMIT, None), HEAP);
+        assert_eq!(card_heap_size_for(0, None), HEAP);
         assert_eq!(Kind::CardTilesFixed.heap_size(), FIXED_TILE_HEAP);
     }
 
