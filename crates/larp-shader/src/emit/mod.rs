@@ -199,8 +199,8 @@ fn on_wine() -> bool {
 }
 
 /// AMD-package native-Windows translator defaults from LarpCity v1.4.
-/// All such defaults are disabled in this NVIDIA-targeted branch; explicit
-/// per-switch overrides remain available for controlled diagnostics.
+/// These transformations are disabled in this NVIDIA-targeted branch;
+/// inherited environment variables cannot re-enable them.
 pub const WINDOWS_AMD_DEFAULTS: bool = false;
 
 fn windows_amd_switch_for(
