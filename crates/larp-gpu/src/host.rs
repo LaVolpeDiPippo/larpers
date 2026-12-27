@@ -2333,12 +2333,31 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none.
+/// Whether a DXGI adapter is a discrete NVIDIA GPU.
+fn discrete_nvidia_adapter(vendor: u32, dedicated_video_memory: u64) -> bool {
+    vendor == 0x10de && dedicated_video_memory > 0
+}
+
+#[cfg(test)]
+mod nvidia_adapter_selection_tests {
+    use super::discrete_nvidia_adapter;
+
+    #[test]
+    fn only_a_discrete_nvidia_adapter_is_preferred() {
+        assert!(discrete_nvidia_adapter(0x10de, 8 << 30));
+        assert!(!discrete_nvidia_adapter(0x10de, 0));
+        assert!(!discrete_nvidia_adapter(0x1002, 16 << 30));
+        assert!(!discrete_nvidia_adapter(0x8086, 1 << 30));
+    }
+}
+
+/// Prefer a discrete NVIDIA adapter for the NVIDIA profile. On hybrid or
+/// multi-GPU systems, keep the first other compatible adapter as a fallback
+/// rather than accidentally selecting an integrated AMD/Intel GPU ahead of
+/// an RTX card. Every selected device must support enhanced barriers.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    let mut fallback: Option<(ID3D12Device, String, u32, u64)> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -2365,14 +2384,22 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
+                    Ok(()) if discrete_nvidia_adapter(
+                        vendor,
+                        desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory),
+                    ) => {
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
                             vram_mb,
-                            "host device: selected high-performance adapter"
+                            "host device: selected discrete NVIDIA adapter"
                         );
                         return Ok(dev);
+                    }
+                    Ok(()) => {
+                        if fallback.is_none() {
+                            fallback = Some((dev, name.clone(), vendor, vram_mb));
+                        }
                     }
                     Err(e) => {
                         tracing::info!(
@@ -2397,6 +2424,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                 }
             }
         }
+    }
+    if let Some((device, name, vendor, vram_mb)) = fallback {
+        tracing::info!(
+            adapter = %name,
+            vendor = format_args!("{vendor:#06x}"),
+            vram_mb,
+            "host device: no compatible discrete NVIDIA adapter found; using high-performance fallback"
+        );
+        return Ok(device);
     }
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
