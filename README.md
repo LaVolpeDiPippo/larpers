@@ -2,6 +2,8 @@
 
 See [OptiScaler-ILION frame-generation integration](OPTISCALER-ILION.md) for automatic ILION discovery, Streamline input routing, and configuration.
 
+See [memory and GPU heap policy](docs/memory-management.md) for RAM/commit pressure controls, adaptive heap sizing, and upload-staging options.
+
 ## Build on Windows
 
 Use 64-bit Windows PowerShell 5.1 from the repository root:
