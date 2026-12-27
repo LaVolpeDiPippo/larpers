@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -449,6 +449,8 @@ const MEMORY_ALIGN: usize = 64;
 const POOL_MIN_SHIFT: u32 = 12;
 const POOL_CLASSES: usize = 20;
 const POOL_BYTES: usize = 128 << 20;
+/// Grow the release batch in 32 MiB steps during sustained pressure.
+const POOL_TRIM_STEP: usize = 32 << 20;
 
 fn class_of(len: usize) -> Option<(usize, usize)> {
     let cap = len.max(1).checked_next_power_of_two()?.max(1 << POOL_MIN_SHIFT);
@@ -484,41 +486,70 @@ impl Pool {
         true
     }
 
-    /// Frees every idle block. Active readers own separate Arc references and are untouched.
-    fn clear(&mut self) -> usize {
-        let released = self.bytes;
-        for (class, blocks) in self.free.iter_mut().enumerate() {
+    /// Detach up to `limit` bytes of idle blocks. Prefer larger blocks,
+    /// but leave a block untouched when it cannot fit in this sweep's budget.
+    /// The caller performs the actual deallocation after releasing the pool lock.
+    fn trim_some(&mut self, limit: usize) -> Vec<(usize, usize)> {
+        let mut released = Vec::new();
+        let mut bytes = 0usize;
+        for class in (0..POOL_CLASSES).rev() {
             let cap = 1usize << (POOL_MIN_SHIFT + class as u32);
-            let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN)
-                .expect("a mip read-pool class layout");
-            for address in blocks.drain(..) {
-                // SAFETY: every address was allocated with this class's exact layout
-                // and is in the idle pool, so no live Memory refers to it.
-                unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+            if cap > limit.saturating_sub(bytes) {
+                continue;
+            }
+            let blocks = &mut self.free[class];
+            while cap <= limit.saturating_sub(bytes) {
+                let Some(address) = blocks.pop() else { break };
+                released.push((address, cap));
+                bytes += cap;
+                self.bytes -= cap;
+            }
+            if bytes >= limit {
+                break;
             }
         }
-        self.bytes = 0;
         released
     }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
 static POOL_ALLOWED: AtomicBool = AtomicBool::new(true);
+static POOL_PRESSURE_TICKS: AtomicUsize = AtomicUsize::new(0);
 
-/// Called by the host's once-per-second memory sweep. Blocks still in use are never reclaimed.
+/// Called by the host's once-per-second memory sweep. Active readers are
+/// untouched. Idle blocks leave in bounded, growing batches so one large pool
+/// purge does not deallocate every buffer on a single present/sweep tick.
 pub(crate) fn sweep_host_memory(memory_ok: bool) {
     let was_allowed = POOL_ALLOWED.swap(memory_ok, Relaxed);
     if memory_ok {
         if !was_allowed {
+            POOL_PRESSURE_TICKS.store(0, Relaxed);
             tracing::info!("mip read-buffer pool: host memory headroom recovered; bounded reuse resumed");
         }
         return;
     }
-    let released = POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    if was_allowed {
+        POOL_PRESSURE_TICKS.store(0, Relaxed);
+    }
+    let tick = POOL_PRESSURE_TICKS.fetch_add(1, Relaxed).saturating_add(1);
+    let limit = POOL_TRIM_STEP.saturating_mul(tick.min(POOL_BYTES / POOL_TRIM_STEP));
+    let detached = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_some(limit);
+    let released: usize = detached.iter().map(|(_, cap)| *cap).sum();
+
+    // Deallocate after releasing POOL: Memory::drop and the storage workers
+    // must not queue behind allocator/OS work performed while holding it.
+    for (address, cap) in detached {
+        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN)
+            .expect("a mip read-pool class layout");
+        // SAFETY: each detached address was allocated with this class's exact layout,
+        // is no longer in POOL, and no live Memory refers to an idle block.
+        unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+    }
     if released > 0 {
-        tracing::warn!(
+        tracing::debug!(
             released_mb = released >> 20,
-            "mip read-buffer pool: returned idle buffers to the system under host memory pressure"
+            batch_limit_mb = limit >> 20,
+            "mip read-buffer pool: returned an idle buffer batch under host memory pressure"
         );
     }
 }
@@ -534,7 +565,10 @@ impl Memory {
             && POOL_ALLOWED.load(Relaxed)
             && let Some((class, cap)) = class_of(len)
         {
-            let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(class, cap);
+            let reused = {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if POOL_ALLOWED.load(Relaxed) { pool.take(class, cap) } else { None }
+            };
             let at = match reused {
                 Some(at) => at as *mut u8,
                 None => {
@@ -3581,15 +3615,27 @@ mod read_pool_tests {
 
 
     #[test]
-    fn clearing_the_pool_releases_every_idle_block() {
+    fn pool_trim_is_bounded_and_leaves_large_classes_for_a_later_batch() {
         let mut pool = Pool::new();
-        let layout = std::alloc::Layout::from_size_align(32 << 10, super::MEMORY_ALIGN).unwrap();
-        let a = unsafe { std::alloc::alloc_zeroed(layout) };
-        let b = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!a.is_null() && !b.is_null());
-        assert!(pool.give(3, 32 << 10, a as usize));
-        assert!(pool.give(3, 32 << 10, b as usize));
-        assert_eq!(pool.clear(), 64 << 10);
+        assert!(pool.give(3, 32 << 10, 0x1000));
+        assert!(pool.give(4, 64 << 10, 0x2000));
+        assert!(pool.give(5, 128 << 10, 0x3000));
+        assert_eq!(pool.bytes, 224 << 10);
+
+        let first = pool.trim_some(32 << 10);
+        assert_eq!(first, [(0x1000, 32 << 10)]);
+        assert_eq!(pool.bytes, 192 << 10);
+
+        // A 64 KiB block cannot fit the 32 KiB budget, so it remains cached.
+        assert!(pool.trim_some(32 << 10).is_empty());
+        assert_eq!(pool.bytes, 192 << 10);
+
+        let second = pool.trim_some(64 << 10);
+        assert_eq!(second, [(0x2000, 64 << 10)]);
+        assert_eq!(pool.bytes, 128 << 10);
+
+        let final_batch = pool.trim_some(128 << 10);
+        assert_eq!(final_batch, [(0x3000, 128 << 10)]);
         assert_eq!(pool.bytes, 0);
         assert!(pool.free.iter().all(Vec::is_empty));
     }
