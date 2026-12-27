@@ -10,6 +10,7 @@ Hardware target:
 
 - CPU detection recognises the i5-13400F hybrid layout and uses a separate pipeline-worker profile: 8 workers requested during bulk compilation, 2 background workers during gameplay, and up to 3 workers for pipelines the render thread is waiting on. The game's separate render-recording pool remains on its existing CPU-aware default, which selects 8 threads on a 16-logical-processor CPU.
 - The pipeline manager still caps that request by installed and currently free RAM. With 16 GB installed, no more than 5 pipeline compilers can run at once; the dynamic physical-RAM check may reduce that further.
+- D3D12 adapter discovery prefers a compatible discrete NVIDIA adapter before any other high-performance adapter. If no compatible NVIDIA adapter is present, it falls back to the first compatible hardware adapter rather than failing to start.
 - AMD Zen-specific CPU tuning, RDNA4 shader lowering, RX 9060 fixed-tile quarantine, AMD learned pixel-shader fallbacks, the AMD FSR replacement swap chain and Radeon Anti-Lag 2 are disabled/removed from this branch. NVIDIA DLSS Frame Generation remains available through the existing NGX/Streamline paths.
 - Generic D3D12 paths remain: memory-budget tracking, residency, streaming, PSO/shader caches, upload batching, command-list reuse and synchronization.
 - The NVIDIA driver background-thread limiter ported from the uploaded Vodka Continued source is opt-in. It only targets threads named `D3D Background Thread`; it never lowers their priority or pins the game's render thread.
