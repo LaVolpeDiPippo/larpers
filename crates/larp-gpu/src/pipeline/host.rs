@@ -1328,14 +1328,8 @@ fn hoist_user_data(
 /// Only use the root-constant ordering change on a positively identified,
 /// native-Windows RX 9060 adapter. Keep the original root signature on all
 /// other GPUs; LARP_ROOT_CONSTANTS_FIRST=0 is an A/B rollback.
-fn rdna4_root_constants_first_for(is_rx9060: bool, override_value: Option<&str>) -> bool {
-    if !is_rx9060 {
-        return false;
-    }
-    !matches!(
-        override_value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
+fn rdna4_root_constants_first_for(_is_rx9060: bool, _override_value: Option<&str>) -> bool {
+    false
 }
 
 fn rdna4_root_constants_first() -> bool {
