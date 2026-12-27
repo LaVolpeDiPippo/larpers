@@ -8,7 +8,7 @@ Hardware target:
 
 ## What this branch changes
 
-- CPU detection recognises the i5-13400F hybrid layout and uses a separate worker profile: 8 requested workers while the game is held for bulk pipeline compilation, 2 background workers during gameplay, and up to 3 workers for pipelines the render thread is waiting on.
+- CPU detection recognises the i5-13400F hybrid layout and uses a separate pipeline-worker profile: 8 workers requested during bulk compilation, 2 background workers during gameplay, and up to 3 workers for pipelines the render thread is waiting on. The game's separate render-recording pool remains on its existing CPU-aware default, which selects 8 threads on a 16-logical-processor CPU.
 - The pipeline manager still caps that request by installed and currently free RAM. With 16 GB installed, no more than 5 pipeline compilers can run at once; the dynamic physical-RAM check may reduce that further.
 - AMD Zen-specific CPU tuning, RDNA4 shader lowering, RX 9060 fixed-tile quarantine, AMD learned pixel-shader fallbacks and the AMD-only asynchronous FSR frame-generation path are disabled/removed from this branch.
 - Generic D3D12 paths remain: memory-budget tracking, residency, streaming, PSO/shader caches, upload batching, command-list reuse and synchronization.
@@ -63,9 +63,9 @@ These are conservative test starting points, not a measured preset for this exac
 ### GTA VI PC projects reviewed
 
 - [Tequila](https://github.com/recompdev/tequila) is a separate GTA VI recompilation project. Its current v0.4.0 recommended-configuration guide covers NVIDIA, AMD Radeon and Intel Arc GPUs, and 6-core through 16-core-plus CPUs. Relevant comparison points for this target are its medium texture-streaming recommendation for 8–12 GB VRAM, automatic mip-cache tier for 8–12 GB GPUs, hybrid P/E-core scheduling and advice to disable RAM-heavy pipeline retention if a 16 GB system starts running short. Its exact settings and renderer are not interchangeable with LARP, so they informed the profile notes rather than being copied blindly.
-- [Vodka Continued](https://github.com/vodka-continued/vodka-continued) is the main source ZIP supplied for this task. Its 1.1.2 published comparison reports an 8 GB-limited RTX 4070 SUPER test at 1440p, DLSS Quality and Series X settings: approximately 4% higher average FPS than 1.1.1, with 1% lows and peak VRAM unchanged at 6.6 GB. This is not a benchmark of an RTX 4060 and must not be used to predict its FPS.
+- [Vodka Continued](https://github.com/vodka-continued/vodka-continued) is the source ZIP supplied for this task. Its README says 1.1.2 was tested on one PC only: RTX 4070 SUPER, Ryzen 9 7900X3D and 32 GB RAM. Its 1.1.0 notes say the Performance preset for cards up to 8 GB delivered 18% more FPS and used 0.4 GB less VRAM in one city flight. This is useful guidance for an 8 GB card, but it is not an RTX 4060 benchmark and does not predict this PC's FPS.
 - The ZIP's `driver_threads.rs` was adapted here. The much larger `drivercache.rs` is tightly coupled to Vodka's different RAM controller, pipeline scheduler and startup hooks. This branch does **not** claim that file is integrated; a safe port needs to map those contracts to LARP's current memory-pressure and pipeline APIs and then compile/test them.
-- [PC Games Hardware's Tequila 0.6.0 report](https://www.pcgameshardware.de/GTA-6-Spiel-55239/News/C-Port-Tequila-Ray-Tracing-GeForce-RTX-1563301/) describes Tequila's NVIDIA-only ray-tracing work and notes that Rockstar has not announced an official PC version. These are community compatibility/recompilation projects, not an official Rockstar PC release.
+- [PC Games Hardware's Tequila report](https://www.pcgameshardware.de/GTA-6-Spiel-55239/News/C-Port-Tequila-Ray-Tracing-GeForce-RTX-1563301/) covers the project's ray-tracing work; Tequila's current recommended-configuration guide is the better source for its latest cross-vendor hardware and memory recommendations.
 
 ## Validation status
 
