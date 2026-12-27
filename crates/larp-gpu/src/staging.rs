@@ -152,7 +152,8 @@ impl Staging {
     /// Select upload backing. A small dedicated buffer is tried after
     /// repeated arena-allocation failures, with periodic arena retries.
     fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
-        let want = |own| Want { len, own, name: self.name, made: self.made };
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
