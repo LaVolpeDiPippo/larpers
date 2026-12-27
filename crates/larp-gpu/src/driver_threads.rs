@@ -26,14 +26,14 @@ fn is_driver_thread(name: &str) -> bool {
 
 fn processors(allowed: u64, frame: u64, n: u32) -> u64 {
     let free = if frame == 0 { 0 } else { allowed & !frame };
-    if free.count_ones() >= n {
-        return free;
+    let mut selected = if free.count_ones() >= n { free } else { allowed };
+    let limit = n.min(selected.count_ones());
+    // Retain the highest-index logical processors. On hybrid Intel CPUs
+    // these are commonly the E-cores, leaving the P-cores to the game.
+    while selected.count_ones() > limit {
+        selected &= selected - 1;
     }
-    let mut left = allowed;
-    while left.count_ones() > n {
-        left &= left - 1;
-    }
-    left
+    selected
 }
 
 struct Bound {
@@ -159,10 +159,12 @@ mod tests {
     }
 
     #[test]
-    fn prefers_processors_not_used_by_the_frame_and_falls_back_to_last_bits() {
+    fn selects_exactly_the_requested_number_of_free_processors() {
         assert_eq!(processors(0xFF, 0, 2), 0xC0);
-        assert_eq!(processors(0xFF_FFFF, 0xFFF, 4), 0xFF_F000);
+        assert_eq!(processors(0xFF_FFFF, 0xFFF, 4), 0xF0_0000);
+        assert_eq!(processors(0xFF, 0x0F, 2), 0xC0);
         assert_eq!(processors(0b1010_1010, 0, 2), 0b1010_0000);
+        assert_eq!(processors(0b1010_1010, 0b0010_1010, 2), 0b1010_0000);
         assert_eq!(processors(0b11, 0, 6), 0b11);
     }
 }
