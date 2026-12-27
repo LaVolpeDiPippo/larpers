@@ -14593,7 +14593,7 @@ impl Host {
         self.adapter
             .as_ref()
             .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
-            .map_or(0, |desc| desc.DedicatedVideoMemory)
+            .map_or(0, |desc| desc.DedicatedVideoMemory as u64)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
