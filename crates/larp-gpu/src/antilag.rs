@@ -1,5 +1,10 @@
-//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTILAG2=1`; off
-//! by default): asks the AMD driver (`amdxc64.dll`,
+//! AMD Radeon Anti-Lag 2 implementation retained for source compatibility.
+//! It is disabled in this NVIDIA-targeted branch and never loads
+//! `amdxc64.dll`. The no-op setting functions preserve callers' interfaces.
+//!
+/*
+   Original AMD implementation follows for source-history/reference purposes:
+   asks the AMD driver (`amdxc64.dll`,
 //! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
 //! the title reads input.
 //!
@@ -30,6 +35,7 @@
 //!
 //! Windows only; on other targets the module is empty (the caller is the
 //! Windows-only title hook in `apps/larp`).
+*/
 
 #![cfg(windows)]
 
