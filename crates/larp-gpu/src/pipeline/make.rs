@@ -2234,6 +2234,7 @@ fn in_world_requested_cap() -> usize {
 }
 
 fn next(hold_role: Option<(usize, usize)>) -> Option<Arc<Pending>> {
+    crate::driver_threads::sync(bulk_building());
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let cap = in_world_worker_cap();
     let requested_cap = in_world_requested_cap();
