@@ -240,7 +240,7 @@ fn keep_amd_legacy_replacements() -> bool {
 fn skip_amd_legacy_replacement(hash: &str) -> bool {
     use_translation_for_amd_legacy(
         hash,
-        crate::perf_flags::is_rdna4(),
+        false,
         keep_amd_legacy_replacements(),
     )
 }
