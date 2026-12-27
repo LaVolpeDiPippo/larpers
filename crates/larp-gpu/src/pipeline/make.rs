@@ -2647,22 +2647,6 @@ fn say_drained() {
     }
 }
 
-/// Breakable-glass alpha prepass pixel shader that faults in `amdxc64` on
-/// RDNA 4 (RX 9000) and RDNA 2 (RX 6000). Known RDNA 3 (RX 7000) devices keep
-/// the prepass; other/unknown AMD devices use the conservative skip path.
-const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
-
-/// RDNA 3 devices on which the breakable-glass prepass is known to work.
-/// Keep the workaround off these cards to avoid losing the glass effect.
-fn glass_safe_device(device: u32) -> bool {
-    matches!(
-        device,
-        0x744C // Navi 31
-        | 0x747E // Navi 32
-        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
-    )
-}
-
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
@@ -2705,105 +2689,14 @@ fn leave_out() -> &'static [String] {
     })
 }
 
-/// Whether the selected AMD adapter is not in the known-safe RDNA 3 set.
-/// Unknown AMD devices stay conservative; non-AMD devices are unaffected.
-fn amd_glass_prepass_affected() -> bool {
-    static AFFECTED: OnceLock<bool> = OnceLock::new();
-    *AFFECTED.get_or_init(|| {
-        crate::host::host()
-            .and_then(|h| h.adapter_ids())
-            .is_some_and(|(vendor, device)| vendor == 0x1002 && !glass_safe_device(device))
-    })
-}
-
-fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    amd_glass_prepass_affected()
-        && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
-}
-
-/// Mesh program at whose DispatchMesh AMD's RX 9000 driver can lose the
-/// device (DXGI_ERROR_DEVICE_HUNG). Identified from GPU crash breadcrumbs
-/// on RX 9060 XT / RX 9070 XT; left out by default on PCI device IDs 0x75xx.
-const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
-
-/// A second reported RDNA4 mesh program; only left out when explicitly named.
-const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
-
-/// RDNA4/Navi 48/Navi 44 PCI device IDs, independent of driver version.
-fn amd_rx9000(device_id: u32) -> bool {
-    device_id & 0xff00 == 0x7500
-}
-
-/// Parses LARP_AMD_LEAVE_OUT. Unset/default leaves out the known RX9000
-/// mesh shader only on RX9000; off/0/none disables it; a comma-separated
-/// list can combine default, on, and explicit 16-digit shader hashes.
-fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
-    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
-    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
-        return Vec::new();
-    }
-    let mut list = Vec::new();
-    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
-        let add = match token.as_str() {
-            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
-            "default" => continue,
-            "on" | "1" => AMD_MESH_RX9000.to_owned(),
-            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
-            _ => continue,
-        };
-        if !list.contains(&add) {
-            list.push(add);
-        }
-    }
-    list
-}
-
-/// The AMD hashes to omit for this adapter; other vendors always get none.
-fn amd_leave_out() -> &'static [String] {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        let ids = crate::host::host().and_then(|h| h.adapter_ids());
-        match ids {
-            Some((0x1002, device)) => amd_leave_out_list(
-                std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(),
-                amd_rx9000(device),
-            ),
-            _ => Vec::new(),
-        }
-    })
-}
-
-fn amd_leave_out_why(hash: &str) -> &'static str {
-    match hash {
-        AMD_MESH_RX9000 => "AMD RX 9000: known mesh dispatch can lose the device (LARP_AMD_LEAVE_OUT=off draws it)",
-        AMD_MESH_ASKED => "AMD: explicitly named second mesh shader in LARP_AMD_LEAVE_OUT",
-        _ => "AMD: explicitly named shader in LARP_AMD_LEAVE_OUT",
-    }
-}
-
-/// Log the exact shader omissions once, so the workaround is visible.
+/// Logs explicitly requested generic shader omissions once.
 fn say_left_out() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
-        let mut out: Vec<String> = Vec::new();
-        for h in leave_out() {
-            out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
-        }
-        for h in amd_leave_out() {
-            if !leave_out().contains(h) {
-                out.push(format!("{h} ({})", amd_leave_out_why(h)));
-            }
-        }
-        let glass_kept = std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1");
-        if amd_glass_prepass_affected() && !glass_kept {
-            out.push(format!(
-                "{AMD_GLASS_PREPASS} (AMD RDNA 2/4 or unknown-device amdxc64 breakable-glass workaround; LARP_AMD_GLASS_PREPASS=1 keeps it)"
-            ));
-        }
+        let out: Vec<String> = leave_out()
+            .iter()
+            .map(|hash| format!("{hash} (named in LARP_LEAVE_OUT)"))
+            .collect();
         if out.is_empty() {
             tracing::info!("pipelines left out: none");
         } else {
@@ -2818,14 +2711,11 @@ fn say_left_out() {
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     say_left_out();
-    if !shaders.iter().any(|s| s.cull) && !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if !shaders.iter().any(|s| s.cull)
+        && !leave_out().is_empty()
+        && shaders.iter().any(|s| leave_out().contains(&s.hash))
+    {
         return Some("named in LARP_LEAVE_OUT");
-    }
-    if let Some(shader) = shaders.iter().find(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
-        return Some(amd_leave_out_why(&shader.hash));
-    }
-    if amd_glass_left_out(shaders) {
-        return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
     }
     None
 }
@@ -3331,35 +3221,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amd_glass_prepass_defaults_to_known_rdna3_devices_only() {
-        for id in [0x73F0, 0x744C, 0x747E, 0x7480, 0x7483, 0x7499, 0x749F] {
-            assert!(glass_safe_device(id), "{id:#06x}");
-        }
-        // Unknown/other AMD devices, RDNA 2 and RDNA 4 stay on the safe skip path.
-        for id in [
-            0, 0x164E, 0x731F, 0x73A4, 0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF,
-            0x7408, 0x7424, 0x743F, 0x74A1, 0x74FF, 0x7550, 0x7590,
-        ] {
-            assert!(!glass_safe_device(id), "{id:#06x}");
-        }
-    }
+
 
     #[test]
-    fn amd_rx9000_mesh_workaround_is_scoped_by_pci_id_and_overridable() {
-        let rx9000 = |value| amd_leave_out_list(value, true);
-        let other = |value| amd_leave_out_list(value, false);
-        assert!(amd_rx9000(0x7550)); // Navi 48
-        assert!(amd_rx9000(0x7590)); // Navi 44
-        assert!(!amd_rx9000(0x744c)); // RDNA 3
-        assert_eq!(rx9000(None), vec![AMD_MESH_RX9000]);
-        assert_eq!(other(None), Vec::<String>::new());
-        assert!(rx9000(Some("off")).is_empty());
-        assert!(rx9000(Some("0")).is_empty());
-        assert_eq!(other(Some("on")), vec![AMD_MESH_RX9000]);
-        assert_eq!(rx9000(Some("default,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
-        assert_eq!(other(Some("4CC64E0E379E2541")), vec![AMD_MESH_ASKED]);
-        assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz")), vec![AMD_MESH_RX9000]);
-    }
+
 
     #[test]
     fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
