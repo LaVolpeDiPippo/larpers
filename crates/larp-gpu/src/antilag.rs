@@ -109,10 +109,7 @@ impl Drop for Api {
 static WANTED: OnceLock<AtomicBool> = OnceLock::new();
 
 fn wanted_flag() -> &'static AtomicBool {
-    WANTED.get_or_init(|| {
-        let enabled = std::env::var("LARP_ANTILAG2").is_ok_and(|v| v.trim() == "1");
-        AtomicBool::new(enabled)
-    })
+    WANTED.get_or_init(|| AtomicBool::new(false))
 }
 /// The mode last given to the driver ([`MODE_ON`] or [`MODE_OFF`]),
 /// [`NONE`] before the first tick that gave one.
@@ -136,8 +133,8 @@ static GIVING: Mutex<()> = Mutex::new(());
 /// Asks for Anti-Lag 2 (`on`) or for it off, from any thread at any time:
 /// the settings do this at start and the menu while the title runs. The
 /// driver hears it at the next game tick; while off, nothing is loaded.
-pub fn set(on: bool) {
-    wanted_flag().store(on, Relaxed);
+pub fn set(_on: bool) {
+    // AMD Radeon Anti-Lag 2 is intentionally unavailable in the NVIDIA branch.
 }
 
 pub(crate) fn should_run(wanted: bool, fg_enabled: bool) -> bool {
@@ -271,11 +268,10 @@ mod tests {
     use super::{set, should_run, wanted};
 
     #[test]
-    fn antilag2_starts_off_is_asked_and_yields_to_framegen() {
-        // Off until the settings ask; asking loads nothing.
+    fn antilag2_remains_disabled_even_when_requested_by_old_settings() {
         assert!(!wanted());
         set(true);
-        assert!(wanted());
+        assert!(!wanted());
         set(false);
         assert!(!wanted());
 
