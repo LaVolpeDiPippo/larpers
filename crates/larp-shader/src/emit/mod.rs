@@ -669,6 +669,11 @@ const DEFAULT_NO_LIVE_QUADS: [u64; 3] = [0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18
 /// Kept as a no-op so existing internal callers remain source-compatible.
 pub fn set_learned_no_live_quads(_programs: Vec<u64>) {}
 
+/// Whether the active host adapter is AMD. Kept for shared diagnostics.
+pub fn host_is_amd_now() -> bool {
+    lower::host_is_amd()
+}
+
 /// Reports no learned AMD shader exclusions in this branch.
 pub fn learned_takes(_container: &[u8]) -> bool {
     false
