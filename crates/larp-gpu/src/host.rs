@@ -925,7 +925,7 @@ mod host_memory_pressure_tests {
     #[test]
     fn zero_floors_disable_each_pressure_gate() {
         assert!(!host_memory_pressure_for(Some((0, 0)), 0, 0, false));
-        assert!(!host_memory_pressure_for(Some((0, 0)), 0, 3072, false));
+        assert!(!host_memory_pressure_for(Some((0, 8 << 30)), 0, 3072, false));
         assert!(!host_memory_pressure_for(Some((8 << 30, 0)), 2048, 0, false));
     }
 }
