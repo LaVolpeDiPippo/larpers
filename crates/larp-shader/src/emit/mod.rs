@@ -1627,9 +1627,8 @@ mod no_live_quads_tests {
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        let default = Some("43fc2af1f70920f1,59b1ba494f18c894,c10e7d95d8266d2a");
-        assert_eq!(key(None, true).as_deref(), default);
-        assert_eq!(key(Some("junk"), true).as_deref(), default);
+        assert_eq!(key(None, true), None);
+        assert_eq!(key(Some("junk"), true), None);
         assert_eq!(key(Some("default"), true), key(None, true));
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
         assert_eq!(key(Some("1"), true), key(Some("all"), false));
