@@ -2214,8 +2214,8 @@ pub fn heap_first_lane_enabled() -> bool {
 }
 
 pub(super) fn heap_first_lane_for(
-    is_amd: bool,
-    on_wine: bool,
+    _is_amd: bool,
+    _on_wine: bool,
     override_val: Option<&str>,
 ) -> bool {
     match override_val.map(str::trim) {
