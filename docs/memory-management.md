@@ -38,6 +38,17 @@ Completely empty `ReadBack` and `Shared` heaps are eligible for release after
 10 seconds. The sweep skips a busy allocator and releases resources on a
 background worker; active heaps and pieces are never trimmed.
 
+## MIP read buffers
+
+The bounded 128 MiB mip-read buffer pool is enabled by default to reuse
+completed storage-read destinations without zeroing and committing fresh
+buffers for every read. Set `LARP_MIPS_READ_POOL=0` to disable reuse.
+
+Under memory pressure, inactive pool blocks are detached in batches whose
+budget grows from 32 MiB to 128 MiB over successive one-second sweeps. The
+pool lock is released before the blocks are deallocated; active reads are
+never reclaimed.
+
 ## Upload staging
 
 Each staging queue retains at most four idle spare upload arenas. During
