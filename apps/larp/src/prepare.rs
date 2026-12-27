@@ -99,10 +99,8 @@ pub fn run(paths: Vec<PathBuf>, requested_workers: Option<usize>) -> Result<()> 
         .map(|n| n.clamp(1, MAX_WORKERS))
         .unwrap_or_else(|| available.min(DEFAULT_WORKERS).max(1));
 
-    // Match the diagnostic offline translator's target selection.
-    // On RDNA4, set LARP_RDNA4=1 so prewarmed entries match runtime output.
-    let rdna4 = std::env::var("LARP_RDNA4").is_ok_and(|v| v.trim() == "1");
-    larp_shader::emit::pin_host_rdna4(rdna4);
+    // The NVIDIA branch always prepares the generic, non-RDNA4 shader variant.
+    larp_shader::emit::pin_host_rdna4(false);
     if let Some(wave) = std::env::var("LARP_HOST_MAX_WAVE")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -127,10 +125,7 @@ pub fn run(paths: Vec<PathBuf>, requested_workers: Option<usize>) -> Result<()> 
 
     println!("shader preparation: scanning files; no game executable or D3D12 device is started");
     println!("shader cache: {}", shaders.display());
-    println!(
-        "target: {}; set LARP_RDNA4=1 for the RX 9000 / RDNA4 translation variant",
-        if rdna4 { "RDNA4" } else { "generic" }
-    );
+    println!("target: generic (NVIDIA branch; RDNA4-specific translation disabled)");
     println!(
         "workers: {workers}; source-container memory budget: {} MiB",
         QUEUE_BYTES >> 20
