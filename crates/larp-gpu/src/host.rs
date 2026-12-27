@@ -2082,17 +2082,10 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
-            // RDNA4-only shader lowering is enabled only for exact, verified AMD
-            // adapter IDs on native Windows. Unknown IDs and Wine use the generic path.
-            let (vendor_id, device_id) = host.adapter_ids().unwrap_or_default();
-            let native_windows = !on_wine();
-            let rdna4 = crate::perf_flags::is_rdna4_adapter(vendor_id == 0x1002, device_id) && native_windows;
-            let rx9060 = crate::perf_flags::is_rx9060_adapter(vendor_id == 0x1002, device_id) && native_windows;
-            crate::perf_flags::set_rdna4(rdna4);
-            crate::perf_flags::set_rx9060(rx9060);
-            larp_shader::emit::set_host_rdna4(rdna4);
-            larp_shader::emit::set_host_rx9060(rx9060);
-            tracing::info!(rdna4, rx9060, vendor_id, device_id, "host adapter architecture");
+            // The NVIDIA branch deliberately does not enable RDNA4 / RX 9060
+            // shader paths, even when it is launched on an AMD adapter.
+            larp_shader::emit::set_host_rdna4(false);
+            larp_shader::emit::set_host_rx9060(false);
             Some(host)
         }
         Err(e) => {
