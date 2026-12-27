@@ -199,11 +199,6 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 }
 
 /// The usable file for program `hash` of `stage`.
-/// No AMD RDNA4-specific replacement filtering is used in this branch.
-fn skip_amd_legacy_replacement(_hash: &str) -> bool {
-    false
-}
-
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
@@ -867,14 +862,6 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     if skip_nvidia_shadow_oom(hash, stage) {
-        return None;
-    }
-    if skip_amd_legacy_replacement(hash) {
-        tracing::info!(
-            hash,
-            stage,
-            "AMD RDNA4: ignoring legacy shader replacement; the current translator output is used (LARP_AMD_KEEP_LEGACY_REPLACEMENTS=1 keeps the replacement)"
-        );
         return None;
     }
     let file = file(hash, stage)?;
