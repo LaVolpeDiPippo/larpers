@@ -128,8 +128,8 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        // Skip a pipeline only after AMD's compiler guard has recorded it
-        // crashing in two runs with the same shader/driver fingerprint.
+        // Skip a pipeline only after the optional compiler guard has recorded it
+        // faulting in two runs with the same shader/driver fingerprint.
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             PRELOAD_SKIPPED_POLICY.fetch_add(1, Ordering::Relaxed);
@@ -623,7 +623,7 @@ static PRELOAD_DEFERRED_RAM: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_DEFERRED_GPU: AtomicU64 = AtomicU64::new(0);
 /// Warm pipelines already represented by a verified driver-cache manifest.
 static PRELOAD_SKIPPED_MANIFEST: AtomicU64 = AtomicU64::new(0);
-/// Pipelines intentionally excluded by an AMD workaround or prior-crash quarantine.
+/// Pipelines intentionally excluded by an explicit shader list or prior-crash quarantine.
 static PRELOAD_SKIPPED_POLICY: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(drawn: bool) -> Result<(), PreloadStop> {
@@ -2280,7 +2280,7 @@ fn end_hold() {
 /// count, of which those past the first leave when the hold ends.
 /// LARP_PRELOAD_THREADS (or legacy LARP_PRELOAD_CPU) requests one count
 /// for both pools (low, medium, high, max or a number). The request never
-/// bypasses installed/free-RAM or AMD compiler safety caps.
+/// bypasses the installed/free-RAM safety caps.
 /// Keep a fixed 2 GiB physical-RAM reserve, then budget 768 MiB per
 /// concurrent pipeline compiler. This matches the measured 400–600 MiB
 /// working set with a margin, while allowing a fifth worker on a 16 GiB PC
@@ -2517,8 +2517,9 @@ fn workers() -> bool {
     })
 }
 
-/// Starts one pipeline worker. A worker crashed inside the AMD compiler
-/// never returns; the guard watcher replaces it with a worker in a new slot.
+/// Starts one pipeline worker. When the optional compiler guard is active,
+/// a captured driver-compiler fault is handled by the watcher, which replaces
+/// the worker in a new slot.
 fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
