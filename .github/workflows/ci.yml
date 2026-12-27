@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3]
   pull_request:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -27,7 +27,7 @@ jobs:
           if [ -d linux ]; then
             for f in linux/*.sh linux/*.env; do
               [ -f "$f" ] || continue
-              if LC_ALL=C grep -q $'\r' "$f"; then
+              if LC_ALL=C grep -q $'\\r' "$f"; then
                 echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
                 exit 1
               fi
@@ -43,7 +43,7 @@ jobs:
         run: |
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\\.gz|iso|xvd)$' || true)
           if [ -n "$BAD" ]; then
             echo "::error::Binary or archive files must not be committed to the repository:"
             echo "$BAD"
@@ -60,10 +60,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Parse PowerShell launcher and Zen 5 build script
+      - name: Parse PowerShell build and launcher scripts
         shell: pwsh
         run: |
-          foreach ($file in @('launcher/Start-Larp.ps1', 'scripts/build-zen5.ps1')) {
+          foreach ($file in @('build.ps1', 'scripts/ensure-msvc-buildtools.ps1', 'launcher/Start-Larp.ps1', 'scripts/build-zen5.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
