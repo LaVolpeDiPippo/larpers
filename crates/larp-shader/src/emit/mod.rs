@@ -204,15 +204,11 @@ fn on_wine() -> bool {
 pub const WINDOWS_AMD_DEFAULTS: bool = false;
 
 fn windows_amd_switch_for(
-    value: Option<&str>,
-    is_amd: bool,
-    on_wine: bool,
+    _value: Option<&str>,
+    _is_amd: bool,
+    _on_wine: bool,
 ) -> bool {
-    match value.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => WINDOWS_AMD_DEFAULTS && is_amd && !on_wine,
-    }
+    false
 }
 
 fn windows_amd_switch(name: &str) -> bool {
@@ -742,25 +738,16 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, _host_amd: bool, hash: u64) -> bool {
         match self {
-            // The AMD-only crash workaround is not enabled by this branch.
-            NoLiveQuads::ByHost => false,
-            NoLiveQuads::None => false,
-            NoLiveQuads::All => true,
-            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
+            // Pixel-quad restructuring is an AMD crash workaround and is
+            // disabled in this NVIDIA-targeted branch, even when requested.
+            NoLiveQuads::ByHost | NoLiveQuads::None | NoLiveQuads::All | NoLiveQuads::Named(_) => false,
         }
     }
 
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, _host_amd: bool) -> Option<String> {
-        match self {
-            NoLiveQuads::ByHost => None,
-            NoLiveQuads::None => None,
-            NoLiveQuads::All => Some("all".to_owned()),
-            NoLiveQuads::Named(named) => {
-                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
-            }
-        }
+        None
     }
 }
 
@@ -1587,17 +1574,24 @@ mod no_live_quads_tests {
     }
 
     #[test]
-    fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
-        for off in ["0", "off", "none", " OFF "] {
-            let asked = parse_no_live_quads(Some(off));
-            assert_eq!(asked, NoLiveQuads::None, "{off:?}");
-            assert!(!asked.takes(true, A) && !asked.takes(false, A));
-        }
-        for all in ["1", "on", "all", "All"] {
-            let asked = parse_no_live_quads(Some(all));
-            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
-            assert!(asked.takes(true, A) && asked.takes(false, A));
-            assert!(asked.takes(true, OTHER) && asked.takes(false, OTHER));
+    fn explicit_all_and_named_switches_cannot_enable_the_amd_workaround() {
+        for value in [
+            "0",
+            "off",
+            "none",
+            "1",
+            "on",
+            "all",
+            "43fc2af1f70920f1",
+            "43fc2af1f70920f1,c10e7d95d8266d2a",
+        ] {
+            let asked = parse_no_live_quads(Some(value));
+            for hash in [A, B, C, OTHER] {
+                assert!(!asked.takes(true, hash), "{value}");
+                assert!(!asked.takes(false, hash), "{value}");
+            }
+            assert_eq!(asked.key(true), None, "{value}");
+            assert_eq!(asked.key(false), None, "{value}");
         }
     }
 
@@ -1619,31 +1613,15 @@ mod no_live_quads_tests {
         }
     }
 
-    /// The cache's key holds the switch only where it takes a program.
     #[test]
-    fn the_cache_key_differs_exactly_where_the_translations_do() {
-        let key = |value: Option<&str>, amd: bool| parse_no_live_quads(value).key(amd);
-        assert_eq!(key(None, false), None);
-        assert_eq!(key(Some("0"), false), None);
-        assert_eq!(key(Some("0"), true), None);
-        assert_eq!(key(None, true), None);
-        assert_eq!(key(Some("junk"), true), None);
-        assert_eq!(key(Some("default"), true), key(None, true));
-        assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));
-        assert_eq!(key(Some("1"), true), key(Some("all"), false));
-        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
-        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
-        assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
-        assert_ne!(list, key(None, true));
-        assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
-        for value in [None, Some("0"), Some("all"), Some("c10e7d95d8266d2a"), Some("junk")] {
-            for amd in [false, true] {
-                let asked = parse_no_live_quads(value);
-                let takes_some = [A, B, C, OTHER].into_iter().any(|hash| asked.takes(amd, hash));
-                assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
-            }
+    fn disabled_amd_workaround_never_changes_the_translation_cache_key() {
+        for value in [None, Some("0"), Some("all"), Some("1"), Some("43fc2af1f70920f1"), Some("junk")] {
+            let asked = parse_no_live_quads(value);
+            assert_eq!(asked.key(true), None);
+            assert_eq!(asked.key(false), None);
         }
     }
+
 }
 
 #[cfg(test)]
@@ -1659,14 +1637,13 @@ mod windows_amd_switch_tests {
     }
 
     #[test]
-    fn explicit_overrides_win_without_enabling_other_vendor_defaults() {
+    fn explicit_environment_values_cannot_enable_amd_transforms() {
         for wine in [false, true] {
             for amd in [false, true] {
-                assert!(windows_amd_switch_for(Some(" 1 "), amd, wine));
-                assert!(!windows_amd_switch_for(Some(" 0 "), amd, wine));
+                for value in [None, Some("1"), Some("0"), Some("junk")] {
+                    assert!(!windows_amd_switch_for(value, amd, wine));
+                }
             }
         }
-        assert!(!windows_amd_switch_for(Some("junk"), false, false));
-        assert!(!windows_amd_switch_for(Some("junk"), true, false));
     }
 }
