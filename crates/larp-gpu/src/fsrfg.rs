@@ -263,9 +263,9 @@ struct WaitForPresents {
 /// AMD's presentation path is opt-in while it is being validated. The
 /// launcher leaves it unchecked by default; direct CLI runs require
 /// LARP_FSR_FG_PROXY=1 explicitly.
+/// The AMD-owned FSR swap-chain wrapper is not used in the NVIDIA branch.
 pub(crate) fn proxy_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    false
 }
 
 /// FidelityFX's wrapper context, retained while AMD owns the swap chain.
