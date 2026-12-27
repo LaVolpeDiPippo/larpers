@@ -18,7 +18,7 @@ if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
 }
 $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
 
-function Invoke-LarpBuild([string]$BuildTargetDir, [string]$RustFlags) {
+function Invoke-LarpBuild([string]$BuildTargetDir, [string]$RustFlags, [switch]$SeparateHostTarget) {
     $names = @('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS', 'CARGO_TARGET_DIR', 'LARP_BUILD_ID')
     $previous = @{}
     foreach ($name in $names) {
@@ -35,7 +35,13 @@ function Invoke-LarpBuild([string]$BuildTargetDir, [string]$RustFlags) {
         $env:CARGO_TARGET_DIR = $BuildTargetDir
         $env:LARP_BUILD_ID = $buildId
 
-        & cargo build --release --locked -p larp
+        $cargoArgs = @('build', '--release', '--locked', '-p', 'larp')
+        if ($SeparateHostTarget) {
+            # Keep build scripts and proc-macros on the runner's baseline ISA.
+            # The target-specific rustflags should optimize only the final Zen 5 target.
+            $cargoArgs += @('--target', 'x86_64-pc-windows-msvc')
+        }
+        & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Cargo build failed with exit code $LASTEXITCODE."
         }
@@ -66,7 +72,7 @@ function Get-LarpBuildId([string]$Path) {
 
 $general = Join-Path $TargetDir 'release\larp.exe'
 $zen5TargetDir = Join-Path $TargetDir 'znver5'
-$zen5Built = Join-Path $zen5TargetDir 'release\larp.exe'
+$zen5Built = Join-Path $zen5TargetDir 'x86_64-pc-windows-msvc\release\larp.exe'
 $zen5 = Join-Path $TargetDir 'release\larp-znver5.exe'
 
 Write-Host 'Building the standard x86-64-v3 executable...'
@@ -76,7 +82,7 @@ if ((Get-LarpBuildId $general) -ne $buildId) {
 }
 
 Write-Host 'Building the AMD Zen 5 executable in a separate Cargo target directory...'
-Invoke-LarpBuild $zen5TargetDir '-C target-cpu=znver5'
+Invoke-LarpBuild $zen5TargetDir '-C target-cpu=znver5' -SeparateHostTarget
 if ((Get-LarpBuildId $zen5Built) -ne $buildId) {
     throw 'The Zen 5 executable does not carry this build ID.'
 }
