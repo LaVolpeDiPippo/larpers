@@ -39,7 +39,7 @@ if ($readyInstance) {
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+$principal = New-Object -TypeName System.Security.Principal.WindowsPrincipal -ArgumentList $identity
 $isAdministrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not $isAdministrator) {
@@ -91,7 +91,7 @@ try {
         throw 'Il programma scaricato non presenta una firma Authenticode valida di Microsoft Corporation.'
     }
 
-    $arguments = '--quiet --wait --norestart --nocache --installPath "{0}" --add {1} --add {2}' -f $buildToolsPath, $vcComponent, $sdkComponent
+    $arguments = '--passive --wait --norestart --nocache --installPath "{0}" --add {1} --add {2}' -f $buildToolsPath, $vcComponent, $sdkComponent
     Write-Host 'Installazione dei soli componenti richiesti:'
     Write-Host "  - $vcComponent"
     Write-Host "  - $sdkComponent"
