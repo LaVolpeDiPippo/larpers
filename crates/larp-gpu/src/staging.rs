@@ -237,6 +237,17 @@ impl Staging {
         Piece { buffer: arena.buffer.clone(), offset: at, data: unsafe { arena.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
+    /// submission `number`: the arena is reusable only after that submission
+    /// has finished and no queued piece remains. Nothing for a dedicated buffer.
+    pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        if let Some(i) = arena {
+            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            usage.waiting = usage.waiting.saturating_sub(1);
+            usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
     /// Release excess idle arenas and, under sustained RAM pressure, the
     /// current arena after its in-flight uploads have completed.
     /// Returned D3D12 resources are dropped by the caller outside its lock.
