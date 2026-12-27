@@ -648,6 +648,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let sent_pre_exposure = if runtime.library == ffx::Library::Amd {
+            pre_exposure_override().unwrap_or(title.pre_exposure)
+        } else {
+            title.pre_exposure
+        };
+        audit_inputs(&title, ctx_flags, runtime.library, &host, sent_pre_exposure);
         static INPUTS_REPORTED: AtomicBool = AtomicBool::new(false);
         if !INPUTS_REPORTED.swap(true, Relaxed) {
             tracing::debug!(
@@ -679,9 +685,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             if runtime.library == ffx::Library::Amd {
-                if let Some(pre) = pre_exposure_override() {
-                    d.pre_exposure = pre;
-                }
+                d.pre_exposure = sent_pre_exposure;
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             result = Some(context.record(title.reset != 0, |handle, reset| {
@@ -740,6 +744,20 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
+}
+
+#[cfg(test)]
+mod input_audit_tests {
+    use super::dimensions_cover;
+
+    #[test]
+    fn depth_and_motion_textures_must_cover_their_declared_input_resolution() {
+        assert!(dimensions_cover([1920, 1080], [1712, 960]));
+        assert!(dimensions_cover([2560, 1440], [2560, 1440]));
+        assert!(!dimensions_cover([1712, 960], [1920, 1080]));
+        assert!(!dimensions_cover([2560, 720], [2560, 1440]));
+        assert!(!dimensions_cover([0, 1440], [1, 1]));
+    }
 }
 
 /// The FSR part of the upscaler's report line (diagnostics builds).
