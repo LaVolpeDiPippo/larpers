@@ -63,7 +63,7 @@ jobs:
       - name: Parse PowerShell build and launcher scripts
         shell: pwsh
         run: |
-          foreach ($file in @('build.ps1', 'scripts/ensure-msvc-buildtools.ps1', 'launcher/Start-Larp.ps1', 'scripts/build-zen5.ps1')) {
+          foreach ($file in @('build.ps1', 'scripts/ensure-msvc-buildtools.ps1', 'launcher/Start-Larp.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
@@ -97,12 +97,11 @@ jobs:
         run: ./build.ps1
 
       - name: Upload tested Windows binary (7-day artifact)
-        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/mainv2' || github.ref == 'refs/heads/NVIDIA'))
         uses: actions/upload-artifact@v4
         with:
           name: larp-${{ github.ref_name }}-${{ github.sha }}
           path: |
             target/release/larp.exe
-            target/release/larp-znver5.exe
           retention-days: 7
           if-no-files-found: error
