@@ -326,29 +326,15 @@ $threads = New-Object System.Windows.Forms.ComboBox; $threads.DropDownStyle='Dro
 [void]$threads.Items.AddRange(@('Automatico','low','medium','high','max','4','6','8','12','16','24','32'))
 $threads.SelectedIndex=0; $threads.Location=New-Object System.Drawing.Point(125,548); $threads.Size=New-Object System.Drawing.Size(140,26); $form.Controls.Add($threads)
 $fgHelp = New-Object System.Windows.Forms.Label
-$fgHelp.Text='Frame Generation: gestiscila dal menu F10; su AMD richiede Upscaler = FSR.'
+$fgHelp.Text='Frame Generation: gestiscila dal menu F10; su NVIDIA usa DLSS Frame Generation.'
 $fgHelp.Location=New-Object System.Drawing.Point(282,550)
 $fgHelp.Size=New-Object System.Drawing.Size(590,24)
 $fgHelp.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($fgHelp)
-$fsrFgProxy = New-Object System.Windows.Forms.CheckBox
-$fsrFgProxy.Text='Usa swap chain AMD proprietaria (sperimentale)'
-$fsrFgProxy.Checked=$false
-$fsrFgProxy.Location=New-Object System.Drawing.Point(282,606)
-$fsrFgProxy.Size=New-Object System.Drawing.Size(360,24)
-$fsrFgProxy.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
-$form.Controls.Add($fsrFgProxy)
-$antiLag2 = New-Object System.Windows.Forms.CheckBox
-$antiLag2.Text='AMD Radeon Anti-Lag 2 (pausa automatica con Frame Generation)'
-$antiLag2.Checked=$false
-$antiLag2.Location=New-Object System.Drawing.Point(282,631)
-$antiLag2.Size=New-Object System.Drawing.Size(380,22)
-$antiLag2.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
-$form.Controls.Add($antiLag2)
 $pipelineHoldDrawn = New-Object System.Windows.Forms.CheckBox
 $pipelineHoldDrawn.Text='Avvio rapido: attesa solo pipeline gia'' usate'
 $pipelineHoldDrawn.Checked=$false
-$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,656)
+$pipelineHoldDrawn.Location=New-Object System.Drawing.Point(22,606)
 $pipelineHoldDrawn.Size=New-Object System.Drawing.Size(410,22)
 $pipelineHoldDrawn.ForeColor=[System.Drawing.Color]::FromArgb(220,226,236)
 $form.Controls.Add($pipelineHoldDrawn)
@@ -447,8 +433,7 @@ function Read-Settings {
         DataDirectory=$script:Boxes.DataDirectory.Text.Trim(); ShaderReplaceDirectory=$script:Boxes.ShaderReplaceDirectory.Text.Trim();
         DlssDirectory=$script:Boxes.DlssDirectory.Text.Trim(); FsrDirectory=$script:Boxes.FsrDirectory.Text.Trim();
         Console=$console.SelectedIndex; Input=$inputMode.SelectedIndex; Threads=[string]$threads.SelectedItem; LogMode=$selectedLogMode;
-        FsrExperimentalSwapChain=[bool]$fsrFgProxy.Checked;
-        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked; AntiLag2=[bool]$antiLag2.Checked;
+        PipelineHoldDrawn=[bool]$pipelineHoldDrawn.Checked;
         DescriptorStripes=[int]$descriptorStripes.SelectedIndex; DirectStorageOrdering=$selectedDStorageOrdering }
 }
 function Save-Settings {
@@ -649,15 +634,6 @@ function Start-Larp([bool]$Preload) {
         if (-not $Preload) {
             $log.AppendText("Risoluzione: gestiscila dal menu F10; la scelta viene salvata in settings.ini e applicata al prossimo avvio.`r`n")
         }
-        # AMD's release option is kept in options.ini; the runtime consumes the
-        # same value through LARP_FSR_FG_VERSION. Blank/missing leaves any
-        # caller-provided environment value untouched.
-        $fsrFgVersion = Read-OptionsValue 'fsr_fg_version'
-        if (-not [string]::IsNullOrWhiteSpace($fsrFgVersion)) {
-            $env:LARP_FSR_FG_VERSION = $fsrFgVersion
-            $log.AppendText("AMD FSR Frame Generation provider: $fsrFgVersion (options.ini)." + [Environment]::NewLine)
-        }
-
         # Descriptor lock striping is selected before larp.exe starts. The
         # runtime reads it when each descriptor heap is created, so changing
         # the selection requires starting a new LARP process.
@@ -716,29 +692,17 @@ function Start-Larp([bool]$Preload) {
             else { Remove-Item -Path ("Env:\"+$key) -ErrorAction SilentlyContinue }
         }
 
-        # Frame generation and its provider remain user-editable in the in-game
-        # F10 menu. Never pin them in the launcher environment: that marks both
-        # settings as fixed and prevents turning interpolation on or off there.
-        Remove-Item Env:\LARP_FRAME_GENERATION,Env:\LARP_FRAME_GENERATOR -ErrorAction SilentlyContinue
+        # Frame generation is configured in F10. AMD-only FSR swap-chain
+        # and Anti-Lag extensions are not available in this NVIDIA branch.
+        Remove-Item Env:\LARP_FRAME_GENERATION,Env:\LARP_FRAME_GENERATOR,Env:\LARP_FSR_FG_VERSION,Env:\LARP_FSR_SWAPCHAIN_VERSION,Env:\LARP_FSR_FG_PROXY,Env:\LARP_ANTILAG2 -ErrorAction SilentlyContinue
         if (-not $Preload) {
-            $log.AppendText("Frame Generation: controllo dal menu F10; su AMD richiede Upscaler = FSR.`r`n")
-        }
-        if (-not $Preload -and $settings.FsrExperimentalSwapChain) {
-            $env:LARP_FSR_FG_PROXY='1'
-        } else {
-            Remove-Item Env:\LARP_FSR_FG_PROXY -ErrorAction SilentlyContinue
+            $log.AppendText("Frame Generation: gestiscila dal menu F10; su NVIDIA usa DLSS Frame Generation.`r`n")
         }
 
         if (-not $Preload -and $settings.PipelineHoldDrawn) {
             $env:LARP_PIPELINE_HOLD='drawn'
         } else {
             Remove-Item Env:\LARP_PIPELINE_HOLD -ErrorAction SilentlyContinue
-        }
-
-        if (-not $Preload -and $settings.AntiLag2) {
-            $env:LARP_ANTILAG2='1'
-        } else {
-            Remove-Item Env:\LARP_ANTILAG2 -ErrorAction SilentlyContinue
         }
 
         if ($Preload) {
@@ -912,9 +876,7 @@ if ($null -ne $config) {
     if ($config.PSObject.Properties['Console']) { $console.SelectedIndex=[Math]::Max(0,[Math]::Min(1,[int]$config.Console)) }
     if ($config.PSObject.Properties['Input']) { $inputMode.SelectedIndex=[Math]::Max(0,[Math]::Min(2,[int]$config.Input)) }
     if ($config.PSObject.Properties['Threads']) { $index=$threads.Items.IndexOf([string]$config.Threads); if ($index -ge 0) { $threads.SelectedIndex=$index } }
-    if ($config.PSObject.Properties['FsrExperimentalSwapChain']) { $fsrFgProxy.Checked=[bool]$config.FsrExperimentalSwapChain }
     if ($config.PSObject.Properties['PipelineHoldDrawn']) { $pipelineHoldDrawn.Checked=[bool]$config.PipelineHoldDrawn }
-    if ($config.PSObject.Properties['AntiLag2']) { $antiLag2.Checked=[bool]$config.AntiLag2 }
     if ($config.PSObject.Properties['DescriptorStripes']) {
         $mode = [int]$config.DescriptorStripes
         if ($mode -lt 0 -or $mode -gt 2) { $mode = 0 }
