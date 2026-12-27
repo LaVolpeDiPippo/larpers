@@ -59,6 +59,8 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
+/// Smaller PC-side heaps avoid retaining mostly-empty ReadBack/Shared reserves.
+const SMALL_PC_HEAP: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -99,7 +101,11 @@ impl Kind {
     }
 
     fn heap_size(self) -> u64 {
-        if self == Kind::CardTilesFixed { FIXED_TILE_HEAP } else { HEAP }
+        match self {
+            Kind::CardTilesFixed => FIXED_TILE_HEAP,
+            Kind::ReadBack | Kind::Shared => SMALL_PC_HEAP,
+            Kind::Card | Kind::Upload => HEAP,
+        }
     }
 }
 
@@ -284,12 +290,12 @@ fn second() {
 }
 
 /// Release driver heaps away from the render/present path when possible.
-fn retire_uploads(heaps: Vec<Heap>) {
+fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     use std::sync::{mpsc, OnceLock};
-    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<Heap>>>> = OnceLock::new();
-    let release_all = |batch: Vec<Heap>| {
-        for heap in batch {
-            release(Kind::Upload, Some(heap));
+    static REAPER: OnceLock<Option<mpsc::SyncSender<Vec<(Kind, Heap)>>>> = OnceLock::new();
+    let release_all = |batch: Vec<(Kind, Heap)>| {
+        for (kind, heap) in batch {
+            release(kind, Some(heap));
         }
     };
     let worker = REAPER.get_or_init(|| {
@@ -304,6 +310,46 @@ fn retire_uploads(heaps: Vec<Heap>) {
         },
         None => release_all(heaps),
     }
+}
+
+fn retire_uploads(heaps: Vec<Heap>) {
+    if !heaps.is_empty() {
+        retire_heaps(heaps.into_iter().map(|heap| (Kind::Upload, heap)).collect());
+    }
+}
+
+/// Release one cold, completely empty PC-side spare per pool. This is a
+/// nonblocking sweep: a busy allocator is skipped, and destruction happens
+/// on the heap-release worker rather than the render/submission thread.
+pub(crate) fn trim_idle_pc_spares(now: u64) {
+    let released = {
+        let Ok(mut pools) = POOLS.try_lock() else { return };
+        let mut released = Vec::new();
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            let pool = &mut pools[kind as usize];
+            if !pool.growth.allowed(now) {
+                continue;
+            }
+            let index = pool.heaps.iter().position(|slot| {
+                slot.as_ref().is_some_and(|heap| {
+                    heap.empty() && pc_spare_idle(heap.empty_since, now)
+                })
+            });
+            if let Some(index) = index
+                && let Some(heap) = pool.heaps[index].take()
+            {
+                released.push((kind, heap));
+            }
+        }
+        released
+    };
+    if !released.is_empty() {
+        retire_heaps(released);
+    }
+}
+
+fn pc_spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= UPLOAD_IDLE_MS)
 }
 
 #[track_caller]
@@ -485,7 +531,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             return;
         }
         let quarantine_fixed = kind == Kind::CardTilesFixed && crate::perf_flags::fixed_tile_quarantine();
-        if kind == Kind::Card || retain || quarantine_fixed {
+        if matches!(kind, Kind::Card | Kind::ReadBack | Kind::Shared) || retain || quarantine_fixed {
             h.empty_since = Some(crate::host::now_ms());
         }
         // Never destroy a just-emptied RX 9060 fixed-tile heap in the return
@@ -793,6 +839,23 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod rx9060_fixed_tile_tests {
     use super::{rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices};
+
+    #[test]
+    fn pc_side_spares_expire_after_ten_idle_seconds() {
+        assert!(!pc_spare_idle(None, 20_000));
+        assert!(!pc_spare_idle(Some(10_000), 19_999));
+        assert!(pc_spare_idle(Some(10_000), 20_000));
+        assert!(pc_spare_idle(Some(1), 20_000));
+    }
+
+    #[test]
+    fn system_memory_heaps_are_smaller_than_frame_and_card_heaps() {
+        assert_eq!(Kind::ReadBack.heap_size(), SMALL_PC_HEAP);
+        assert_eq!(Kind::Shared.heap_size(), SMALL_PC_HEAP);
+        assert_eq!(Kind::Upload.heap_size(), HEAP);
+        assert_eq!(Kind::Card.heap_size(), HEAP);
+        assert_eq!(Kind::CardTilesFixed.heap_size(), FIXED_TILE_HEAP);
+    }
 
     #[test]
     fn fixed_tile_heap_is_not_reused_until_its_quarantine_elapses() {
