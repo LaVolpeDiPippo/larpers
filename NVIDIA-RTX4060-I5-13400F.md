@@ -8,7 +8,7 @@ Hardware target:
 
 ## What this branch changes
 
-- CPU detection recognises the i5-13400F hybrid layout and uses a separate worker profile: 8 requested workers for bulk pipeline preparation, 2 background workers in play, and 3 workers for pipelines the render thread is waiting on.
+- CPU detection recognises the i5-13400F hybrid layout and uses a separate worker profile: 8 requested workers while the game is held for bulk pipeline compilation, 2 background workers during gameplay, and up to 3 workers for pipelines the render thread is waiting on.
 - The pipeline manager still caps that request by installed and currently free RAM. With 16 GB installed, no more than 5 pipeline compilers can run at once; the dynamic physical-RAM check may reduce that further.
 - AMD Zen-specific CPU tuning, RDNA4 shader lowering, RX 9060 fixed-tile quarantine, AMD learned pixel-shader fallbacks and the AMD-only asynchronous FSR frame-generation path are disabled/removed from this branch.
 - Generic D3D12 paths remain: memory-budget tracking, residency, streaming, PSO/shader caches, upload batching, command-list reuse and synchronization.
