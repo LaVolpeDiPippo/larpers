@@ -27,7 +27,7 @@ Run from an Administrator PowerShell/CMD opened in the folder containing `larp.e
 .\larp.exe nv-profile
 ```
 
-Remove the custom driver profile with ` .\larp.exe nv-profile --remove ` (without the surrounding spaces).
+Remove the custom driver profile with `.\larp.exe nv-profile --remove`.
 
 ### Background compiler threads (A/B test)
 
