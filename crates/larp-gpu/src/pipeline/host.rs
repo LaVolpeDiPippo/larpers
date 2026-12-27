@@ -1339,11 +1339,7 @@ fn rdna4_root_constants_first_for(is_rx9060: bool, override_value: Option<&str>)
 }
 
 fn rdna4_root_constants_first() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let value = std::env::var("LARP_ROOT_CONSTANTS_FIRST").ok();
-        rdna4_root_constants_first_for(crate::perf_flags::is_rx9060(), value.as_deref())
-    })
+    false
 }
 
 #[cfg(test)]
@@ -1352,12 +1348,9 @@ mod rdna4_root_constants_tests {
     use windows::Win32::Graphics::Direct3D12::*;
 
     #[test]
-    fn root_constants_reordering_is_limited_to_rx9060_and_can_be_disabled() {
-        assert!(rdna4_root_constants_first_for(true, None));
-        assert!(rdna4_root_constants_first_for(true, Some("1")));
-        assert!(!rdna4_root_constants_first_for(true, Some(" 0 ")));
-        assert!(!rdna4_root_constants_first_for(true, Some("off")));
-        assert!(!rdna4_root_constants_first_for(false, None));
+    fn rx9060_root_constants_reordering_is_disabled_in_the_nvidia_branch() {
+        assert!(!rdna4_root_constants_first_for(true, None));
+        assert!(!rdna4_root_constants_first_for(true, Some("1")));
         assert!(!rdna4_root_constants_first_for(false, Some("1")));
     }
 
