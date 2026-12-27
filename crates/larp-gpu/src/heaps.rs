@@ -838,7 +838,10 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod rx9060_fixed_tile_tests {
-    use super::{rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices};
+    use super::{
+        FIXED_TILE_HEAP, HEAP, Kind, SMALL_PC_HEAP, pc_spare_idle,
+        rx9060_fixed_tile_reusable, rx9060_fixed_tile_retire_indices,
+    };
 
     #[test]
     fn pc_side_spares_expire_after_ten_idle_seconds() {
