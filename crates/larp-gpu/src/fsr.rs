@@ -164,12 +164,12 @@ fn resource_audit(title: &ffx::Resource, host: Option<&ID3D12Resource>) -> Resou
         title_size: [title.description.width, title.description.height],
         title_format: title.description.format,
         title_state: title.state,
-        host_size: actual.map(|d| [d.Width, u64::from(d.Height)]),
-        host_format: actual.map(|d| d.Format.0),
-        host_dimension: actual.map(|d| d.Dimension.0),
-        host_samples: actual.map(|d| [d.SampleDesc.Count, d.SampleDesc.Quality]),
-        host_mips: actual.map(|d| d.MipLevels),
-        host_flags: actual.map(|d| d.Flags.0),
+        host_size: actual.as_ref().map(|d| [d.Width, u64::from(d.Height)]),
+        host_format: actual.as_ref().map(|d| d.Format.0),
+        host_dimension: actual.as_ref().map(|d| d.Dimension.0),
+        host_samples: actual.as_ref().map(|d| [d.SampleDesc.Count, d.SampleDesc.Quality]),
+        host_mips: actual.as_ref().map(|d| d.MipLevels),
+        host_flags: actual.as_ref().map(|d| d.Flags.0 as u32),
     }
 }
 
@@ -229,7 +229,7 @@ fn audit_inputs(
             fov_radians = title.fov,
             sharpness = title.sharpness,
             resources = ?contract.resources,
-            resource_order = RESOURCE_NAMES,
+            resource_order = ?RESOURCE_NAMES,
             "FSR native game-input contract"
         );
     }
@@ -239,12 +239,12 @@ fn audit_inputs(
     } else {
         title.render
     };
-    for (index, required) in [(1usize, title.render), (2usize, expected_motion), (0usize, title.render)] {
+    for (index, required) in [(0usize, title.render), (1usize, title.render), (2usize, expected_motion), (OUTPUT, title.upscale)] {
         let Some(resource) = host.get(index).copied().flatten() else { continue };
         // SAFETY: as above; the resource is alive for the recorded dispatch.
         let desc = unsafe { resource.GetDesc() };
         let actual = [desc.Width, u64::from(desc.Height)];
-        if !dimensions_cover(actual, required) {
+        if changed && !dimensions_cover(actual, required) {
             tracing::warn!(
                 resource = RESOURCE_NAMES[index],
                 actual = format_args!("{}x{}", actual[0], actual[1]),
@@ -254,12 +254,12 @@ fn audit_inputs(
         }
     }
 
-    if !title.vectors_scale.iter().all(|v| v.is_finite())
+    if changed && (!title.vectors_scale.iter().all(|v| v.is_finite())
         || !title.jitter.iter().all(|v| v.is_finite())
         || !title.frame_ms.is_finite()
         || !sent_pre_exposure.is_finite()
         || !title.planes.iter().all(|v| v.is_finite())
-        || !title.fov.is_finite()
+        || !title.fov.is_finite())
     {
         tracing::warn!(
             motion_vector_scale = ?title.vectors_scale,
