@@ -94,20 +94,11 @@ pub const SWITCHES: &[&str] = &[
     // The per-program classifier lowering changes whether packed tile flags
     // use R32_UINT, so cached translations must distinguish the override.
     "LARP_CLASSIFIER_UINT",
-    "LARP_BVH_FENCES",
-    "LARP_HEAP_FIRST_LANE",
-    "LARP_COHERENT_VIEWS",
     "LARP_HOST_WAVE",
-    "LARP_JOIN_EDGES",
-    "LARP_LOOP_EXIT",
     "LARP_LOOP_FOLD",
-    "LARP_LOOP_TAILS",
-    "LARP_UNIFORM_FIRST_LANE",
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
-    "LARP_RDNA4_F16",
-    "LARP_RDNA4_FLOAT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
