@@ -2988,8 +2988,8 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught
-/// (default: AMD host only; `LARP_COMPILER_GUARD=0`: not, `=1`: force on).
+/// Whether the driver's compiler crashes are caught. Off by default in
+/// this NVIDIA branch; `LARP_COMPILER_GUARD=1` explicitly opts in.
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
