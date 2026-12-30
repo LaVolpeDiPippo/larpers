@@ -1,7 +1,8 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [switch]$Zen5
+    [switch]$Zen5,
+    [switch]$Blood
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,3 +89,14 @@ if ($buildExitCode -ne 0) {
 }
 
 Write-Host 'Build completata correttamente.'
+
+if ($Blood) {
+    $bloodScript = Join-Path $repo 'scripts\build-blood.ps1'
+    if (-not (Test-Path -LiteralPath $bloodScript -PathType Leaf)) {
+        throw "Blood build script not found: $bloodScript"
+    }
+    & $bloodScript
+    if ($LASTEXITCODE -ne 0) {
+        throw "Blood DLL build failed with exit code $LASTEXITCODE."
+    }
+}

@@ -13,6 +13,9 @@
 
 mod tables;
 
+#[cfg(windows)]
+mod blood_imdct;
+
 use std::sync::OnceLock;
 
 use tables::*;
@@ -460,6 +463,15 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
         heap.resize(2 * m, 0f64);
         heap.split_at_mut(m)
     };
+    // Blood is an opt-in CPU backend. The Rust implementation remains the
+    // canonical fallback and is used whenever the DLL is absent or rejects
+    // the supplied buffers.
+    #[cfg(windows)]
+    if blood_imdct::enabled()
+        && blood_imdct::try_run(input, out, scale, re, &mut im[..m], rotations)
+    {
+        return;
+    }
     let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.

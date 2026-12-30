@@ -1,0 +1,37 @@
+namespace larp_blood_imdct
+
+test "128-sample transform accepts caller buffers and writes the expected impulse response" {
+    let input: Vec<f32> = Vec.filled(128u64, 0.0f32)
+    input[0] = 1.0f32
+    let output: Vec<f32> = Vec.filled(128u64, 77.0f32)
+    let re: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    let im: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    let pre_re: Vec<f64> = Vec.filled(64u64, 1.0f64)
+    let pre_im: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    let post_re: Vec<f64> = Vec.filled(64u64, 1.0f64)
+    let post_im: Vec<f64> = Vec.filled(64u64, 0.0f64)
+    let reversed: Vec<u16> = Vec.filled(64u64, 0u16)
+    let twiddle_re: Vec<f64> = Vec.filled(63u64, 1.0f64)
+    let twiddle_im: Vec<f64> = Vec.filled(63u64, 0.0f64)
+    for i in 0u64..64u64 { reversed[i] = i.to_u16() }
+
+    let result = imdct_half(
+        input,
+        mut output,
+        1.0f32,
+        mut re,
+        mut im,
+        pre_re,
+        pre_im,
+        post_re,
+        post_im,
+        reversed,
+        twiddle_re,
+        twiddle_im,
+    )
+    assert result == 1u32
+    for i in 0u64..64u64 {
+        assert output[2u64 * i] == 0.0f32
+        assert output[2u64 * i + 1u64] == 1.0f32
+    }
+}

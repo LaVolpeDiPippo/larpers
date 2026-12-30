@@ -1,0 +1,8 @@
+Package {
+    name: "larp_blood_imdct"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: ["larp_blood_imdct_half"]
+    }
+}

@@ -1,0 +1,98 @@
+namespace larp_blood_imdct
+
+/// Blood implementation of LARP's table-driven XMA inverse transform.
+///
+/// The caller owns every buffer. No allocation, I/O, task, or GPU service is
+/// used in this function. Returns 1 on success and 0 for an unsupported or
+/// malformed buffer set; the Rust host falls back to its native implementation.
+@export("larp_blood_imdct_half")
+pub fn imdct_half(
+    input: [f32],
+    mut output: [f32],
+    scale: f32,
+    mut re: [f64],
+    mut im: [f64],
+    pre_re: [f64],
+    pre_im: [f64],
+    post_re: [f64],
+    post_im: [f64],
+    reversed: [u16],
+    twiddle_re: [f64],
+    twiddle_im: [f64],
+) -> u32 {
+    let n = input.len()
+    if n != 128u64 && n != 256u64 && n != 512u64 { return 0u32 }
+    let m = n / 2u64
+    if output.len() != n
+        || re.len() != m
+        || im.len() != m
+        || pre_re.len() != m
+        || pre_im.len() != m
+        || post_re.len() != m
+        || post_im.len() != m
+        || reversed.len() != m
+        || twiddle_re.len() != m - 1u64
+        || twiddle_im.len() != m - 1u64 {
+        return 0u32
+    }
+
+    // Pre-rotation and bit-reversal permutation, matching Rotations::new.
+    for k in 0u64..m {
+        let to = reversed[k].to_u64()
+        if to >= m { return 0u32 }
+        let a = input[2u64 * k].to_f64()
+        let b = input[n - 1u64 - 2u64 * k].to_f64()
+        let c = pre_re[k]
+        let s = pre_im[k]
+        re[to] = a * c - b * s
+        im[to] = a * s + b * c
+    }
+
+    // Iterative radix-2 DIT FFT. Each stage's twiddles are precomputed by
+    // Rust once per subframe size; the hot loop performs no trigonometry.
+    let len = 2u64
+    let twiddle_base = 0u64
+    while len <= m {
+        let half = len / 2u64
+        let block_count = m / len
+        let block = 0u64
+        while block < block_count {
+            let base = block * len
+            let j = 0u64
+            while j < half {
+                let left = base + j
+                let right = left + half
+                let twiddle = twiddle_base + j
+                let ar = re[left]
+                let ai = im[left]
+                let br = re[right]
+                let bi = im[right]
+                let cr = twiddle_re[twiddle]
+                let ci = twiddle_im[twiddle]
+                let tr = br * cr - bi * ci
+                let ti = br * ci + bi * cr
+                re[right] = ar - tr
+                im[right] = ai - ti
+                re[left] = ar + tr
+                im[left] = ai + ti
+                j += 1u64
+            }
+            block += 1u64
+        }
+        twiddle_base += half
+        len *= 2u64
+    }
+
+    // Post-rotation and output permutation.
+    for k in 0u64..m {
+        let real = re[k]
+        let imag = im[k]
+        let c = post_re[k]
+        let s = post_im[k]
+        let wr = real * c - imag * s
+        let wi = real * s + imag * c
+        output[n - 1u64 - 2u64 * k] = wr.to_f32() * scale
+        output[2u64 * k] = -wi.to_f32() * scale
+    }
+    1u32
+}
