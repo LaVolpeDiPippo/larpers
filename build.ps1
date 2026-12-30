@@ -88,8 +88,6 @@ if ($buildExitCode -ne 0) {
     throw "Build terminata con codice $buildExitCode."
 }
 
-Write-Host 'Build completata correttamente.'
-
 if ($Blood) {
     $bloodScript = Join-Path $repo 'scripts\build-blood.ps1'
     if (-not (Test-Path -LiteralPath $bloodScript -PathType Leaf)) {
@@ -100,3 +98,5 @@ if ($Blood) {
         throw "Blood DLL build failed with exit code $LASTEXITCODE."
     }
 }
+
+Write-Host 'Build completata correttamente.'

@@ -1497,6 +1497,35 @@ mod tests {
         }
     }
 
+    /// Explicit validation of the optional Blood DLL against the same direct-sum reference.
+    ///
+    /// Run with LARP_BLOOD_DLL pointing at target/release/larp_blood.dll and
+    /// `cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a separately built Blood DLL"]
+    fn blood_imdct_matches_the_direct_sum_when_requested() {
+        for n in [128usize, 256, 512] {
+            let input: Vec<f32> = (0..n).map(|i| ((i * 7919) % 97) as f32 - 48.0).collect();
+            let mut output = vec![0.0f32; n];
+            let m = n / 2;
+            let mut re = vec![0.0f64; m];
+            let mut im = vec![0.0f64; m];
+            let rotations = Rotations::new(n);
+            assert!(
+                blood_imdct::try_run(&input, &mut output, 1.0, &mut re, &mut im, &rotations),
+                "Blood DLL did not load or rejected the {n}-sample transform"
+            );
+            let reference = imdct_reference(&input);
+            for (actual, expected) in output.iter().zip(&reference) {
+                assert!(
+                    (actual - expected).abs() < 1e-2 * (1.0 + expected.abs()),
+                    "Blood IMDCT n {n}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
     /// The transform as it was before [`Rotations`]: every rotation worked
     /// out again on each call, the FFT on two fresh buffers.
     fn imdct_half_untabled(input: &[f32], out: &mut [f32], scale: f32) {

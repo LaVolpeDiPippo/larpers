@@ -72,11 +72,14 @@ the Rust transform is used.
 On a Windows x64 machine with Blood installed:
 
 1. Run `blood test blood\imdct`.
-2. Run `cargo test --release -p larp-formats fast_imdct_matches_the_direct_sum` with
-   `LARP_BLOOD_IMDCT=1` and `LARP_BLOOD_DLL` pointing to the generated DLL. This checks the
-   Blood path against the existing direct-sum reference for all supported transform sizes.
-3. Compare `xma_throughput` and in-game frametimes with Blood disabled/enabled, interleaving runs.
-4. Keep Blood enabled only if the DLL path passes correctness and improves measured end-to-end
+2. Run the forced DLL test with `LARP_BLOOD_DLL` pointing to the generated DLL:
+   `cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored --nocapture`.
+   Unlike the normal fallback test, this fails when the DLL cannot be loaded and checks all
+   supported transform sizes against the direct-sum reference.
+3. Run the regular `fast_imdct_matches_the_direct_sum` test with `LARP_BLOOD_IMDCT=1` set
+   to verify the normal opt-in dispatch path.
+4. Compare `xma_throughput` and in-game frametimes with Blood disabled/enabled, interleaving runs.
+5. Keep Blood enabled only if the DLL path passes correctness and improves measured end-to-end
    performance without regressions.
 
 No GPU-facing code has been moved to Blood because the D3D12 backend, COM interfaces, resource
