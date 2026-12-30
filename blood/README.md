@@ -6,6 +6,9 @@ It is loaded as an optional native DLL by the Rust XMA decoder.
 ## Scope
 
 - Ported: the table-driven radix-2 IMDCT hot loop in `crates/larp-formats/src/xma.rs`.
+  Its FFT butterfly stages use Blood's `std.simd.f64x4` (four double-precision butterflies
+  per iteration) on the x86-64-v3 build; the two narrowest stages and the bit-reversed
+  pre/post rotations remain scalar.
 - Kept in Rust: audio packet parsing, VLC decoding, channel state, window overlap, PCM conversion,
   DirectStorage, shader translation, D3D12/COM, hooks, and all other runtime code.
 - ABI: one C-ABI export with caller-owned slices. The Blood function allocates no heap memory,
