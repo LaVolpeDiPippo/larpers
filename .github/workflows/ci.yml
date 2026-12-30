@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3, main_vu]
   pull_request:
-    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3]
+    branches: [main, amd-test, linux-test, larp, vodka, rx9060-r5-stability, mainv2, mainv3, main_vu]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -63,7 +63,7 @@ jobs:
       - name: Parse PowerShell build and launcher scripts
         shell: pwsh
         run: |
-          foreach ($file in @('build.ps1', 'scripts/ensure-msvc-buildtools.ps1', 'launcher/Start-Larp.ps1', 'scripts/build-zen5.ps1')) {
+          foreach ($file in @('build.ps1', 'scripts/ensure-msvc-buildtools.ps1', 'launcher/Start-Larp.ps1', 'scripts/build-zen5.ps1', 'scripts/build-blood.ps1')) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile(
@@ -80,6 +80,28 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Blood v0.0.28 (verified Windows release)
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'blood-install.ps1'
+          $installerUrl = 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1'
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installer -UseBasicParsing
+          $installRoot = Join-Path $env:RUNNER_TEMP 'blood-install'
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or
+              -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --yes --no-progress
+          }
+          $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
+          if (Test-Path -LiteralPath $llvmBin -PathType Container) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          & $installer -Version '0.0.28' -InstallRoot $installRoot -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "Blood installer failed with exit code $LASTEXITCODE." }
+          $bloodExe = Join-Path $installRoot 'bin\blood.exe'
+          if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) { throw "Blood executable missing: $bloodExe" }
+          "$installRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "BLOOD_EXE=$bloodExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -92,9 +114,17 @@ jobs:
       - name: Check diagnostics feature build
         run: cargo check -p larp --features diagnostics
 
-      - name: Build x86-64-v3 and Zen 5 release binaries
+      - name: Build x86-64-v3, Zen 5 and Blood IMDCT backends
         shell: pwsh
-        run: ./scripts/build-zen5.ps1
+        run: ./build.ps1 -Zen5 -Blood
+
+      - name: Compare Blood IMDCT against the Rust reference
+        shell: pwsh
+        run: |
+          $env:LARP_BLOOD_IMDCT = '1'
+          $env:LARP_BLOOD_DLL = (Resolve-Path 'target/release/larp_blood.dll').Path
+          cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Blood IMDCT reference test failed with exit code $LASTEXITCODE." }
 
       - name: Upload tested Windows binary (7-day artifact)
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/mainv2')

@@ -42,6 +42,7 @@ type FarProc = Option<unsafe extern "system" fn() -> isize>;
 unsafe extern "system" {
     fn LoadLibraryW(path: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> FarProc;
+    fn FreeLibrary(module: *mut c_void) -> i32;
 }
 
 pub(super) fn enabled() -> bool {
@@ -76,7 +77,12 @@ fn load() -> Option<BloodImdctHalf> {
         return None;
     }
 
-    let symbol = unsafe { GetProcAddress(module, b"larp_blood_imdct_half\0".as_ptr()) }?;
+    let Some(symbol) = (unsafe {
+        GetProcAddress(module, b"larp_blood_imdct_half\0".as_ptr())
+    }) else {
+        unsafe { FreeLibrary(module) };
+        return None;
+    };
     Some(unsafe {
         std::mem::transmute::<unsafe extern "system" fn() -> isize, BloodImdctHalf>(symbol)
     })

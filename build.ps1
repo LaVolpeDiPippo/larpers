@@ -51,6 +51,15 @@ else {
     $buildCommand = 'cargo build --release -p larp'
 }
 
+if ($Blood) {
+    $bloodScript = Join-Path $repo 'scripts\build-blood.ps1'
+    if (-not (Test-Path -LiteralPath $bloodScript -PathType Leaf)) {
+        throw "Blood build script not found: $bloodScript"
+    }
+    # Keep Blood inside the same VsDevCmd-configured child environment as Rust.
+    $buildCommand = '{0} && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $buildCommand, $bloodScript
+}
+
 # VsDevCmd configures PATH, INCLUDE and LIB for this child process only.
 # No machine/user environment variables are changed permanently.
 $cmdFile = Join-Path $env:TEMP ('larp-build-{0}.cmd' -f [Guid]::NewGuid().ToString('N'))
@@ -88,15 +97,5 @@ if ($buildExitCode -ne 0) {
     throw "Build terminata con codice $buildExitCode."
 }
 
-if ($Blood) {
-    $bloodScript = Join-Path $repo 'scripts\build-blood.ps1'
-    if (-not (Test-Path -LiteralPath $bloodScript -PathType Leaf)) {
-        throw "Blood build script not found: $bloodScript"
-    }
-    & $bloodScript
-    if ($LASTEXITCODE -ne 0) {
-        throw "Blood DLL build failed with exit code $LASTEXITCODE."
-    }
-}
 
 Write-Host 'Build completata correttamente.'
