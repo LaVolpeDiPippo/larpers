@@ -123,3 +123,47 @@ pub fn imdct_half(
     }
     1u32
 }
+
+/// SIMD window overlap used after each XMA inverse transform.
+/// The two halves are disjoint in each 8-sample iteration: every source
+/// is read before either destination half is written.
+@export("larp_blood_window_overlap")
+pub fn window_overlap(mut block: [f32], window: [f32]) -> u32 {
+    let n = block.len()
+    if n != window.len()
+        || (n != 128u64 && n != 256u64 && n != 512u64) {
+        return 0u32
+    }
+
+    let pairs = n / 2u64
+    let k = 0u64
+    while k < pairs {
+        let back = n - k - 8u64
+        let s0 = std.simd.f32x8.load_slice(block, k)
+        let wi = std.simd.f32x8.load_slice(window, k)
+        let s1a = std.simd.f32x8.load_slice(block, back).to_array()
+        let wja = std.simd.f32x8.load_slice(window, back).to_array()
+        let s1 = std.simd.f32x8.from_array([
+            s1a[7], s1a[6], s1a[5], s1a[4],
+            s1a[3], s1a[2], s1a[1], s1a[0],
+        ])
+        let wj = std.simd.f32x8.from_array([
+            wja[7], wja[6], wja[5], wja[4],
+            wja[3], wja[2], wja[1], wja[0],
+        ])
+
+        let front = s0 * wj - s1 * wi
+        let reverse_back = (s0 * wi + s1 * wj).to_array()
+        let back_values = std.simd.f32x8.from_array([
+            reverse_back[7], reverse_back[6],
+            reverse_back[5], reverse_back[4],
+            reverse_back[3], reverse_back[2],
+            reverse_back[1], reverse_back[0],
+        ])
+
+        front.store_slice(mut block, k)
+        back_values.store_slice(mut block, back)
+        k += 8u64
+    }
+    1u32
+}

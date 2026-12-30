@@ -59,7 +59,18 @@ pub(super) fn enabled() -> bool {
     })
 }
 
-fn load() -> Option<BloodImdctHalf> {
+type BloodWindowOverlap =
+    unsafe extern "C" fn(*mut f32, usize, *const f32, usize) -> u32;
+
+/// The module is intentionally held for process lifetime. Its address is
+/// stored as usize so the cached API is Sync and can live in OnceLock.
+struct BloodApi {
+    _module: usize,
+    imdct: Option<BloodImdctHalf>,
+    window_overlap: Option<BloodWindowOverlap>,
+}
+
+fn load() -> Option<BloodApi> {
     let candidate = match std::env::var_os("LARP_BLOOD_DLL").filter(|value| !value.is_empty()) {
         Some(path) => PathBuf::from(path),
         None => std::env::current_exe()
@@ -70,27 +81,49 @@ fn load() -> Option<BloodImdctHalf> {
     let path = std::fs::canonicalize(candidate).ok()?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
 
-    // Keep the module loaded for the process lifetime: Blood owns runtime
-    // state in the DLL, and this function pointer is cached globally.
     let module = unsafe { LoadLibraryW(wide.as_ptr()) };
     if module.is_null() {
         return None;
     }
 
-    let Some(symbol) = (unsafe {
-        GetProcAddress(module, b"larp_blood_imdct_half\0".as_ptr())
-    }) else {
+    // Exports are optional independently so a DLL built by an older revision
+    // still provides IMDCT while the new overlap export falls back to Rust.
+    let imdct = unsafe { GetProcAddress(module, b"larp_blood_imdct_half\0".as_ptr()) }
+        .map(|symbol| unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, BloodImdctHalf>(symbol)
+        });
+    let window_overlap =
+        unsafe { GetProcAddress(module, b"larp_blood_window_overlap\0".as_ptr()) }.map(
+            |symbol| unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, BloodWindowOverlap>(
+                    symbol,
+                )
+            },
+        );
+
+    if imdct.is_none() && window_overlap.is_none() {
         unsafe { FreeLibrary(module) };
         return None;
-    };
-    Some(unsafe {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, BloodImdctHalf>(symbol)
+    }
+
+    Some(BloodApi {
+        _module: module as usize,
+        imdct,
+        window_overlap,
     })
 }
 
+fn api() -> Option<&'static BloodApi> {
+    static API: OnceLock<Option<BloodApi>> = OnceLock::new();
+    API.get_or_init(load).as_ref()
+}
+
 fn function() -> Option<BloodImdctHalf> {
-    static FUNCTION: OnceLock<Option<BloodImdctHalf>> = OnceLock::new();
-    *FUNCTION.get_or_init(load)
+    api()?.imdct
+}
+
+fn window_function() -> Option<BloodWindowOverlap> {
+    api()?.window_overlap
 }
 
 pub(super) fn try_run(
@@ -151,4 +184,19 @@ pub(super) fn try_run(
             rotations.twiddle_im.len(),
         ) == 1
     }
+}
+
+/// Runs the optional Blood window-overlap kernel; false keeps the Rust fallback.
+pub(super) fn try_window_overlap(block: &mut [f32], window: &[f32]) -> bool {
+    let n = block.len();
+    if !matches!(n, 128 | 256 | 512) || window.len() != n {
+        return false;
+    }
+
+    let Some(run) = window_function() else {
+        return false;
+    };
+
+    // The exported Blood function revalidates both lengths before SIMD loads.
+    unsafe { run(block.as_mut_ptr(), n, window.as_ptr(), window.len()) == 1 }
 }

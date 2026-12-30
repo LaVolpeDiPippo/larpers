@@ -1,17 +1,19 @@
 # Blood CPU backend (experimental)
 
-This directory contains a deliberately small Blood port of the XMA inverse transform (IMDCT).
+This directory contains small, opt-in Blood CPU kernels used by the XMA audio decoder.
 It is loaded as an optional native DLL by the Rust XMA decoder.
 
 ## Scope
 
-- Ported: the table-driven radix-2 IMDCT hot loop in `crates/larp-formats/src/xma.rs`.
-  Its FFT butterfly stages use Blood's `std.simd.f64x4` (four double-precision butterflies
-  per iteration) on the x86-64-v3 build; the two narrowest stages and the bit-reversed
-  pre/post rotations remain scalar.
-- Kept in Rust: audio packet parsing, VLC decoding, channel state, window overlap, PCM conversion,
+- Ported: the table-driven radix-2 IMDCT hot loop and the symmetric XMA window-overlap kernel
+  in `crates/larp-formats/src/xma.rs`.
+- IMDCT FFT butterfly stages use `std.simd.f64x4` (four double-precision butterflies per
+  iteration); the two narrowest stages and the bit-reversed pre/post rotations remain scalar.
+- Window overlap uses `std.simd.f32x8` (eight sample pairs per iteration), including a reversed
+  lane permutation for the mirrored half.
+- Kept in Rust: audio packet parsing, VLC decoding, channel state, PCM conversion,
   DirectStorage, shader translation, D3D12/COM, hooks, and all other runtime code.
-- ABI: one C-ABI export with caller-owned slices. The Blood function allocates no heap memory,
+- ABI: two C-ABI exports with caller-owned slices. Both Blood kernels allocate no heap memory,
   starts no tasks, performs no I/O, and does not call GPU APIs.
 - Fallback: if the DLL is unavailable, has the wrong export, or rejects a buffer layout, Rust
   executes the original implementation.
@@ -78,7 +80,8 @@ On a Windows x64 machine with Blood installed:
 2. Run the forced DLL test with `LARP_BLOOD_DLL` pointing to the generated DLL:
    `cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored --nocapture`.
    Unlike the normal fallback test, this fails when the DLL cannot be loaded and checks all
-   supported transform sizes against the direct-sum reference.
+   supported transform sizes against the direct-sum reference and the window-overlap export
+  against its scalar reference.
 3. Run the regular `fast_imdct_matches_the_direct_sum` test with `LARP_BLOOD_IMDCT=1` set
    to verify the normal opt-in dispatch path.
 4. Compare `xma_throughput` and in-game frametimes with Blood disabled/enabled, interleaving runs.

@@ -1369,6 +1369,10 @@ fn windows() -> &'static [Vec<f32>; 3] {
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
+    #[cfg(windows)]
+    if blood_imdct::enabled() && blood_imdct::try_window_overlap(block, window) {
+        return;
+    }
     let len = block.len() / 2;
     for k in 0..len {
         let (i, j) = (k, 2 * len - 1 - k);
@@ -1521,6 +1525,31 @@ mod tests {
                 assert!(
                     (actual - expected).abs() < 1e-2 * (1.0 + expected.abs()),
                     "Blood IMDCT n {n}: {actual} vs {expected}"
+                );
+            }
+
+            // Force the second Blood export too, comparing it with the
+            // original scalar FFmpeg-style overlap formula.
+            let mut input_block: Vec<f32> =
+                (0..n).map(|i| ((i * 17 % 101) as f32 - 50.0) * 0.125).collect();
+            let window: Vec<f32> =
+                (0..n).map(|i| (i * 13 % 97) as f32 * 0.015625).collect();
+            let mut expected_block = input_block.clone();
+            for k in 0..n / 2 {
+                let j = n - 1 - k;
+                let (s0, s1) = (input_block[k], input_block[j]);
+                let (wi, wj) = (window[k], window[j]);
+                expected_block[k] = s0 * wj - s1 * wi;
+                expected_block[j] = s0 * wi + s1 * wj;
+            }
+            assert!(
+                blood_imdct::try_window_overlap(&mut input_block, &window),
+                "Blood window-overlap export did not load or rejected {n} samples"
+            );
+            for (actual, expected) in input_block.iter().zip(&expected_block) {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "Blood window overlap n {n}: {actual} vs {expected}"
                 );
             }
         }

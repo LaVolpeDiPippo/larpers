@@ -35,3 +35,33 @@ test "128-sample transform accepts caller buffers and writes the expected impuls
         assert output[2u64 * i + 1u64] == 1.0f32
     }
 }
+
+test "SIMD window overlap matches the scalar formula for every XMA block size" {
+    for n in [128u64, 256u64, 512u64] {
+        let block: Vec<f32> = Vec.filled(n, 0.0f32)
+        let window: Vec<f32> = Vec.filled(n, 0.0f32)
+        let expected: Vec<f32> = Vec.filled(n, 0.0f32)
+
+        for i in 0u64..n {
+            block[i] = ((i * 17u64 % 101u64).to_f32() - 50.0f32) * 0.125f32
+            window[i] = (i * 13u64 % 97u64).to_f32() * 0.015625f32
+            expected[i] = block[i]
+        }
+
+        for k in 0u64..(n / 2u64) {
+            let j = n - 1u64 - k
+            let s0 = block[k]
+            let s1 = block[j]
+            let wi = window[k]
+            let wj = window[j]
+            expected[k] = s0 * wj - s1 * wi
+            expected[j] = s0 * wi + s1 * wj
+        }
+
+        let result = window_overlap(mut block, window)
+        assert result == 1u32
+        for i in 0u64..n {
+            assert (block[i] - expected[i]).abs() < 0.00001f32
+        }
+    }
+}

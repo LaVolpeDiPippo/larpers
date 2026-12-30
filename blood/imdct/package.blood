@@ -3,6 +3,6 @@ Package {
     src: "src"
     caps: []
     ffi: Ffi {
-        symbols: ["larp_blood_imdct_half"]
+        symbols: ["larp_blood_imdct_half", "larp_blood_window_overlap"]
     }
 }
