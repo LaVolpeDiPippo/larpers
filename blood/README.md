@@ -13,10 +13,13 @@ It is loaded as an optional native DLL by the Rust XMA decoder.
   lane permutation for the mirrored half.
 - Kept in Rust: audio packet parsing, VLC decoding, channel state, PCM conversion,
   DirectStorage, shader translation, D3D12/COM, hooks, and all other runtime code.
+- BCPack rANS and BC7 decompression remain in Rust: their existing AVX2/POPCNT and BMI2 paths
+  are already architecture-specific, so replacing them without measured evidence could regress.
+  Texture detiling also remains Rust because its hot path is memory-copy/parallelism bound.
 - ABI: two C-ABI exports with caller-owned slices. Both Blood kernels allocate no heap memory,
-  starts no tasks, performs no I/O, and does not call GPU APIs.
-- Fallback: if the DLL is unavailable, has the wrong export, or rejects a buffer layout, Rust
-  executes the original implementation.
+  start no tasks, perform no I/O, and call no GPU APIs.
+- Fallback is per export: if the DLL or a specific export is unavailable, or rejects a buffer
+  layout, that operation executes the original Rust implementation.
 
 This is not a claim that Blood is faster. Rust already caches the trigonometric tables and uses
 stack scratch for the supported 128/256/512-sample transforms. The port is opt-in so it can be
@@ -46,6 +49,12 @@ To build only the DLL after the Rust runtime is already built:
 .\scripts\build-blood.ps1
 ```
 
+The generic x86-64-v3 DLL is always built. With `-Zen5 -Blood`, the builder also probes the
+ installed Clang and, when it supports `znver5`, produces
+ `target\release\larp_blood_znver5.dll`. The launcher selects it only after the same CPU/OS
+ feature check that selects `larp-znver5.exe`; otherwise it keeps the portable DLL.
+ Clang added `-march=znver5` support in LLVM 19, so older toolchains safely skip this extra DLL.
+
 The Blood package's focused test is:
 
 ```powershell
@@ -66,11 +75,11 @@ uses the Rust path unless the environment is explicitly configured.
 
 The runtime also supports these environment variables:
 
-- `LARP_BLOOD_IMDCT=1`: enable the Blood IMDCT path.
+- `LARP_BLOOD_IMDCT=1`: enable both Blood XMA CPU kernels (IMDCT and window overlap).
 - `LARP_BLOOD_DLL=<absolute path>`: override the DLL location.
 
-The DLL is loaded at most once and remains loaded for the process lifetime. If it cannot be loaded,
-the Rust transform is used.
+The DLL is loaded at most once and remains loaded for the process lifetime. Each unavailable
+export independently falls back to its Rust implementation.
 
 ## Validation still required
 

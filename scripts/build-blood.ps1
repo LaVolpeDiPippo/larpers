@@ -61,34 +61,74 @@ New-Item -ItemType Directory -Force -Path $target | Out-Null
 $dll = Join-Path $target 'larp_blood.dll'
 $header = Join-Path $target 'larp_blood.h'
 
-Push-Location -LiteralPath $package
-try {
-    Write-Host 'Loading and checking the Blood IMDCT package...'
-    & $BloodExe load --stage-only .
-    if ($LASTEXITCODE -ne 0) { throw "blood load failed with exit code $LASTEXITCODE." }
-
-    & $BloodExe check .
-    if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit code $LASTEXITCODE." }
-
-    & $BloodExe lint .
-    if ($LASTEXITCODE -ne 0) { throw "blood lint failed with exit code $LASTEXITCODE." }
-
-    & $BloodExe test .
-    if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
-
-    Write-Host 'Building the opt-in Blood XMA IMDCT DLL (Windows x64)...'
-    & $BloodExe build larp_blood_imdct --emit cdylib --emit-header $header --target x86_64-pc-windows-msvc -o $dll
+function Invoke-BloodNativeBuild([string]$OutputDll, [string]$OutputHeader, [string]$CpuProfile) {
+    $env:BLOOD_CPU = $CpuProfile
+    Write-Host "Building Blood XMA DLL for Clang CPU profile '$CpuProfile'..."
+    & $BloodExe build larp_blood_imdct --emit cdylib --emit-header $OutputHeader --target x86_64-pc-windows-msvc -o $OutputDll
     if ($LASTEXITCODE -ne 0) {
-        throw "Blood DLL build failed with exit code $LASTEXITCODE."
+        throw "Blood DLL build for '$CpuProfile' failed with exit code $LASTEXITCODE."
+    }
+    if (-not (Test-Path -LiteralPath $OutputDll -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $OutputHeader -PathType Leaf)) {
+        throw "Blood did not produce the DLL and C header for '$CpuProfile'."
+    }
+}
+
+$previousBloodCpu = [Environment]::GetEnvironmentVariable('BLOOD_CPU', 'Process')
+try {
+    Push-Location -LiteralPath $package
+    try {
+        Write-Host 'Loading and checking the Blood XMA package...'
+        & $BloodExe load --stage-only .
+        if ($LASTEXITCODE -ne 0) { throw "blood load failed with exit code $LASTEXITCODE." }
+
+        & $BloodExe check .
+        if ($LASTEXITCODE -ne 0) { throw "blood check failed with exit code $LASTEXITCODE." }
+
+        & $BloodExe lint .
+        if ($LASTEXITCODE -ne 0) { throw "blood lint failed with exit code $LASTEXITCODE." }
+
+        & $BloodExe test .
+        if ($LASTEXITCODE -ne 0) { throw "blood test failed with exit code $LASTEXITCODE." }
+
+        # This is the safe, portable profile used when the launcher cannot
+        # verify that the host supports the Zen 5 executable.
+        Invoke-BloodNativeBuild $dll $header 'x86-64-v3'
+
+        if ($env:LARP_BUILD_ZEN5 -eq '1') {
+            $zen5Dll = Join-Path $target 'larp_blood_znver5.dll'
+            $zen5Header = Join-Path $target 'larp_blood_znver5.h'
+            Remove-Item -LiteralPath $zen5Dll, $zen5Header -Force -ErrorAction SilentlyContinue
+
+            $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+            if ($null -eq $clang) {
+                throw 'clang.exe disappeared before the Zen 5 target probe.'
+            }
+
+            # LLVM added -march=znver5 in LLVM 19. Older Clang versions may
+            # still build the portable DLL, but must not be asked for znver5.
+            $probeOutput = '' | & $clang.Source --target=x86_64-pc-windows-msvc -march=znver5 -x c -fsyntax-only - 2>&1
+            $clangSupportsZen5 = ($LASTEXITCODE -eq 0)
+            if ($clangSupportsZen5) {
+                Invoke-BloodNativeBuild $zen5Dll $zen5Header 'znver5'
+                Write-Host "Zen 5 Blood DLL: $zen5Dll"
+            }
+            else {
+                Write-Warning 'Installed Clang does not recognize -march=znver5; only the portable x86-64-v3 Blood DLL was built. Install LLVM 19 or newer for the Zen 5 DLL.'
+            }
+        }
+    }
+    finally {
+        Pop-Location
     }
 }
 finally {
-    Pop-Location
-}
-
-if (-not (Test-Path -LiteralPath $dll -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $header -PathType Leaf)) {
-    throw 'Blood did not produce both larp_blood.dll and its C header.'
+    if ($null -eq $previousBloodCpu) {
+        Remove-Item Env:BLOOD_CPU -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:BLOOD_CPU = $previousBloodCpu
+    }
 }
 
 Write-Host "Blood DLL: $dll"

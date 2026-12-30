@@ -118,9 +118,12 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -Zen5 -Blood
 
-      - name: Compare Blood IMDCT against the Rust reference
+      - name: Compare Blood XMA kernels against the Rust references
         shell: pwsh
         run: |
+          if (-not (Test-Path 'target/release/larp_blood_znver5.dll')) {
+            throw 'The Zen 5 Blood DLL was not produced by the -Zen5 -Blood build.'
+          }
           $env:LARP_BLOOD_IMDCT = '1'
           $env:LARP_BLOOD_DLL = (Resolve-Path 'target/release/larp_blood.dll').Path
           cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored --nocapture

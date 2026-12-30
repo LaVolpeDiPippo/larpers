@@ -99,6 +99,17 @@ function Get-LaunchExecutable([string]$Configured) {
     }
 
     $script:Zen5SelectionReason = 'CPU Zen 5 e istruzioni OS verificate: uso larp-znver5.exe.'
+    $bloodEnabled = ([string]$env:LARP_BLOOD_IMDCT).Trim().ToLowerInvariant() -in @('1','true','on')
+    if ($bloodEnabled -and -not [string]::IsNullOrWhiteSpace($env:LARP_BLOOD_ZEN5_DLL)) {
+        $bloodZen5Dll = $env:LARP_BLOOD_ZEN5_DLL
+        if (Test-Path -LiteralPath $bloodZen5Dll -PathType Leaf) {
+            $env:LARP_BLOOD_DLL = (Resolve-Path -LiteralPath $bloodZen5Dll).Path
+            $script:Zen5SelectionReason += ' Uso anche la DLL Blood ottimizzata per Zen 5.'
+        }
+        else {
+            $script:Zen5SelectionReason += ' DLL Blood Zen 5 assente: uso la DLL generica.'
+        }
+    }
     return $zen5
 }
 

@@ -57,7 +57,10 @@ if ($Blood) {
         throw "Blood build script not found: $bloodScript"
     }
     # Keep Blood inside the same VsDevCmd-configured child environment as Rust.
-    $buildCommand = '{0} && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{1}"' -f $buildCommand, $bloodScript
+    # The Blood builder always creates a portable x86-64-v3 DLL and, when this
+    # build also has a Zen 5 runtime, adds a separately guarded znver5 DLL.
+    $bloodZen5 = if ($Zen5) { '1' } else { '0' }
+    $buildCommand = '{0} && set LARP_BUILD_ZEN5={1} && powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{2}"' -f $buildCommand, $bloodZen5, $bloodScript
 }
 
 # VsDevCmd configures PATH, INCLUDE and LIB for this child process only.
