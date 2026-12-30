@@ -87,9 +87,16 @@ jobs:
           $installerUrl = 'https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.ps1'
           Invoke-WebRequest -Uri $installerUrl -OutFile $installer -UseBasicParsing
           $installRoot = Join-Path $env:RUNNER_TEMP 'blood-install'
-          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or
-              -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
-            choco install llvm --yes --no-progress
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          $needsLlvm = ($null -eq $clang) -or
+            ($null -eq (Get-Command lld-link.exe -ErrorAction SilentlyContinue))
+          if (-not $needsLlvm) {
+            $probeOutput = '' | & $clang.Source --target=x86_64-pc-windows-msvc -march=znver5 -x c -fsyntax-only - 2>&1
+            $needsLlvm = ($LASTEXITCODE -ne 0)
+          }
+          if ($needsLlvm) {
+            # Ensure CI has a Clang new enough to target Zen 5, not merely any LLVM on PATH.
+            choco install llvm --yes --no-progress --force
           }
           $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
           if (Test-Path -LiteralPath $llvmBin -PathType Container) {
@@ -99,6 +106,10 @@ jobs:
           # The installer is a PowerShell script: failures throw; LASTEXITCODE is not applicable.
           $bloodExe = Join-Path $installRoot 'bin\blood.exe'
           if (-not (Test-Path -LiteralPath $bloodExe -PathType Leaf)) { throw "Blood executable missing: $bloodExe" }
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if ($null -eq $clang) { throw 'Clang is required to build the Blood DLL.' }
+          $probeOutput = '' | & $clang.Source --target=x86_64-pc-windows-msvc -march=znver5 -x c -fsyntax-only - 2>&1
+          if ($LASTEXITCODE -ne 0) { throw 'CI LLVM toolchain does not recognize -march=znver5.' }
           "$installRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "BLOOD_EXE=$bloodExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 

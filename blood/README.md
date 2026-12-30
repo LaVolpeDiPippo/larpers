@@ -94,8 +94,11 @@ On a Windows x64 machine with Blood installed:
 3. Run the regular `fast_imdct_matches_the_direct_sum` test with `LARP_BLOOD_IMDCT=1` set
    to verify the normal opt-in dispatch path.
 4. Compare `xma_throughput` and in-game frametimes with Blood disabled/enabled, interleaving runs.
-5. Keep Blood enabled only if the DLL path passes correctness and improves measured end-to-end
-   performance without regressions.
+5. Compare the isolated kernels without the full decoder's VLC and packet costs:
+   `cargo test --release -p larp-formats blood_xma_kernel_throughput -- --ignored --nocapture`.
+   It prints Rust/Blood nanoseconds and speedup for each IMDCT and overlap size.
+6. Keep Blood enabled only if both isolated kernels and end-to-end XMA decode improve on the target
+   machine without regressions.
 
 No GPU-facing code has been moved to Blood because the D3D12 backend, COM interfaces, resource
 lifetimes, and queue/fence integration are host-specific. Blood's `pkg/gpu` is a backend-neutral
