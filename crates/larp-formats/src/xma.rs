@@ -472,6 +472,22 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     {
         return;
     }
+    imdct_half_rust(input, out, scale, rotations, re, im);
+}
+
+/// The canonical table-driven Rust transform, kept separate so the ignored
+/// Blood microbenchmark can compare both kernels with identical tables and
+/// caller-owned scratch buffers (without the opt-in dispatcher in the way).
+fn imdct_half_rust(
+    input: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    rotations: &Rotations,
+    re: &mut [f64],
+    im: &mut [f64],
+) {
+    let n = input.len();
+    let m = n / 2;
     let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
@@ -1373,10 +1389,15 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     if blood_imdct::enabled() && blood_imdct::try_window_overlap(block, window) {
         return;
     }
+    window_overlap_rust(block, window);
+}
+
+/// Scalar Rust reference and fallback for the window-overlap kernel.
+fn window_overlap_rust(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     for k in 0..len {
         let (i, j) = (k, 2 * len - 1 - k);
-        let (s0, s1) = (block[i], block[2 * len - 1 - k]);
+        let (s0, s1) = (block[i], block[j]);
         let (wi, wj) = (window[i], window[j]);
         block[i] = s0 * wj - s1 * wi;
         block[j] = s0 * wi + s1 * wj;
@@ -1886,6 +1907,110 @@ mod tests {
             best_dec = best_dec.min(started.elapsed().as_secs_f64() * 1e9 / decode_rounds as f64);
         }
         println!("xma: read_frame {best_walk:.1} ns/frame | vlc {best_vlc:.2} ns/sym | decode {best_dec:.0} ns/frame");
+    }
+
+    /// Focused A/B benchmark of the two optional Blood XMA kernels against
+    /// the exact table-driven Rust fallbacks. Requires the Blood DLL.
+    ///
+    /// Run with LARP_BLOOD_DLL pointing at target/release/larp_blood.dll:
+    /// `cargo test --release -p larp-formats blood_xma_kernel_throughput -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "benchmark; requires the Blood DLL"]
+    fn blood_xma_kernel_throughput() {
+        const SAMPLES: usize = 5;
+        const ROUNDS: usize = 20_000;
+
+        for n in [128usize, 256, 512] {
+            let input = noise(n, 0x9e37_79b9_7f4a_7c15 ^ n as u64);
+            let scale = 2.0 / n as f32 / 32768.0;
+            let rotations = Rotations::new(n);
+            let mut rust_output = vec![0.0f32; n];
+            let mut blood_output = vec![0.0f32; n];
+            let mut rust_scratch = [0.0f64; FRAME_SAMPLES];
+            let mut blood_re = vec![0.0f64; n / 2];
+            let mut blood_im = vec![0.0f64; n / 2];
+
+            assert!(
+                blood_imdct::try_run(
+                    &input,
+                    &mut blood_output,
+                    scale,
+                    &mut blood_re,
+                    &mut blood_im,
+                    &rotations,
+                ),
+                "Blood IMDCT DLL unavailable for {n} samples"
+            );
+
+            let mut rust_ns = f64::MAX;
+            for _ in 0..SAMPLES {
+                let started = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    let (re, im) = rust_scratch.split_at_mut(n / 2);
+                    imdct_half_rust(&input, &mut rust_output, scale, &rotations, re, im);
+                    std::hint::black_box(&rust_output);
+                }
+                rust_ns = rust_ns.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+            }
+
+            let mut blood_ns = f64::MAX;
+            for _ in 0..SAMPLES {
+                let started = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    assert!(blood_imdct::try_run(
+                        &input,
+                        &mut blood_output,
+                        scale,
+                        &mut blood_re,
+                        &mut blood_im,
+                        &rotations,
+                    ));
+                    std::hint::black_box(&blood_output);
+                }
+                blood_ns = blood_ns.min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+            }
+            println!(
+                "XMA IMDCT n={n}: Rust {rust_ns:.1} ns | Blood {blood_ns:.1} ns | {:.2}x",
+                rust_ns / blood_ns
+            );
+
+            let seed_block: Vec<f32> = noise(n, 0xd1b5_4a32_d192_ed03 ^ n as u64);
+            let window: Vec<f32> = (0..n)
+                .map(|i| ((i as f64 + 0.5) * std::f64::consts::PI / (2.0 * n as f64)).sin() as f32)
+                .collect();
+            let mut rust_block = seed_block.clone();
+            let mut blood_block = seed_block.clone();
+            assert!(blood_imdct::try_window_overlap(&mut blood_block, &window));
+
+            let mut rust_overlap_ns = f64::MAX;
+            for _ in 0..SAMPLES {
+                let started = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    rust_block.copy_from_slice(&seed_block);
+                    window_overlap_rust(&mut rust_block, &window);
+                    std::hint::black_box(&rust_block);
+                }
+                rust_overlap_ns = rust_overlap_ns
+                    .min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+            }
+
+            let mut blood_overlap_ns = f64::MAX;
+            for _ in 0..SAMPLES {
+                let started = std::time::Instant::now();
+                for _ in 0..ROUNDS {
+                    blood_block.copy_from_slice(&seed_block);
+                    assert!(blood_imdct::try_window_overlap(&mut blood_block, &window));
+                    std::hint::black_box(&blood_block);
+                }
+                blood_overlap_ns = blood_overlap_ns
+                    .min(started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64);
+            }
+            println!(
+                "XMA overlap n={n}: Rust {rust_overlap_ns:.1} ns | Blood {blood_overlap_ns:.1} ns | {:.2}x",
+                rust_overlap_ns / blood_overlap_ns
+            );
+        }
     }
 
     /// Windowed MDCT blocks of a signal, put back together the way the
