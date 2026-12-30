@@ -58,24 +58,51 @@ pub fn imdct_half(
         let block = 0u64
         while block < block_count {
             let base = block * len
-            let j = 0u64
-            while j < half {
-                let left = base + j
-                let right = left + half
-                let twiddle = twiddle_base + j
-                let ar = re[left]
-                let ai = im[left]
-                let br = re[right]
-                let bi = im[right]
-                let cr = twiddle_re[twiddle]
-                let ci = twiddle_im[twiddle]
-                let tr = br * cr - bi * ci
-                let ti = br * ci + bi * cr
-                re[right] = ar - tr
-                im[right] = ai - ti
-                re[left] = ar + tr
-                im[left] = ai + ti
-                j += 1u64
+            if half >= 4u64 {
+                // AVX2 f64x4: four independent butterflies per iteration.
+                // All four arrays are contiguous in this stage, and every
+                // power-of-two half >= 4 is divisible by four.
+                let j = 0u64
+                while j < half {
+                    let left = base + j
+                    let right = left + half
+                    let twiddle = twiddle_base + j
+                    let ar = std.simd.f64x4.load_slice(re, left)
+                    let ai = std.simd.f64x4.load_slice(im, left)
+                    let br = std.simd.f64x4.load_slice(re, right)
+                    let bi = std.simd.f64x4.load_slice(im, right)
+                    let cr = std.simd.f64x4.load_slice(twiddle_re, twiddle)
+                    let ci = std.simd.f64x4.load_slice(twiddle_im, twiddle)
+                    let tr = br * cr - bi * ci
+                    let ti = br * ci + bi * cr
+                    (ar - tr).store_slice(mut re, right)
+                    (ai - ti).store_slice(mut im, right)
+                    (ar + tr).store_slice(mut re, left)
+                    (ai + ti).store_slice(mut im, left)
+                    j += 4u64
+                }
+            } else {
+                // The first two FFT stages are too narrow to fill an AVX2
+                // register; keep their original scalar butterfly path.
+                let j = 0u64
+                while j < half {
+                    let left = base + j
+                    let right = left + half
+                    let twiddle = twiddle_base + j
+                    let ar = re[left]
+                    let ai = im[left]
+                    let br = re[right]
+                    let bi = im[right]
+                    let cr = twiddle_re[twiddle]
+                    let ci = twiddle_im[twiddle]
+                    let tr = br * cr - bi * ci
+                    let ti = br * ci + bi * cr
+                    re[right] = ar - tr
+                    im[right] = ai - ti
+                    re[left] = ar + tr
+                    im[left] = ai + ti
+                    j += 1u64
+                }
             }
             block += 1u64
         }
