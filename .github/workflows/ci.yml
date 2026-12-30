@@ -100,6 +100,8 @@ jobs:
           }
           $llvmBin = Join-Path $env:ProgramFiles 'LLVM\bin'
           if (Test-Path -LiteralPath $llvmBin -PathType Container) {
+            # GITHUB_PATH affects later steps; prepend PATH here for this step too.
+            $env:PATH = $llvmBin + ';' + $env:PATH
             $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
           & $installer -Version '0.0.28' -InstallRoot $installRoot -NoPathUpdate -SkipDoctor
@@ -125,7 +127,7 @@ jobs:
       - name: Check diagnostics feature build
         run: cargo check -p larp --features diagnostics
 
-      - name: Build x86-64-v3, Zen 5 and Blood IMDCT backends
+      - name: Build x86-64-v3, Zen 5 and Blood XMA backends
         shell: pwsh
         run: ./build.ps1 -Zen5 -Blood
 

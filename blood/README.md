@@ -90,7 +90,7 @@ On a Windows x64 machine with Blood installed:
    `cargo test --release -p larp-formats blood_imdct_matches_the_direct_sum_when_requested -- --ignored --nocapture`.
    Unlike the normal fallback test, this fails when the DLL cannot be loaded and checks all
    supported transform sizes against the direct-sum reference and the window-overlap export
-  against its scalar reference.
+   against its scalar reference.
 3. Run the regular `fast_imdct_matches_the_direct_sum` test with `LARP_BLOOD_IMDCT=1` set
    to verify the normal opt-in dispatch path.
 4. Compare `xma_throughput` and in-game frametimes with Blood disabled/enabled, interleaving runs.
